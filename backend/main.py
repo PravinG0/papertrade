@@ -58,28 +58,59 @@ class ConnectionManager:
 
     def __init__(self) -> None:
         self.active_connections: dict[WebSocket, Optional[int]] = {}
+        self.market_selections = {}
+        self.send_locks = {}
 
     async def connect(self, websocket: WebSocket, user_id: Optional[int]) -> None:
         await websocket.accept()
         self.active_connections[websocket] = user_id
+        self.send_locks[websocket] = asyncio.Lock()
         logger.info("WebSocket terminal client connected. Total clients: %d", len(self.active_connections))
 
     def disconnect(self, websocket: WebSocket) -> None:
         if websocket in self.active_connections:
             self.active_connections.pop(websocket, None)
+            self.market_selections.pop(websocket,None)
+            self.send_locks.pop(websocket,None)
             logger.info("WebSocket terminal client disconnected. Remaining: %d", len(self.active_connections))
 
     async def broadcast(self, message: dict[str, Any]) -> None:
-        for connection, owner_id in list(self.active_connections.items()):
-            if message.get("type") == "ORDER_UPDATE" and (owner_id is None or owner_id != message.get("user_id")):
-                continue
+        async def deliver(connection):
             try:
-                await connection.send_json(message)
+                await self.send(connection,message)
             except Exception:
                 self.disconnect(connection)
+                try: await asyncio.wait_for(connection.close(code=1011),timeout=1)
+                except Exception: pass
+        await asyncio.gather(*(deliver(c) for c, owner in list(self.active_connections.items())
+            if message.get('type')!='ORDER_UPDATE' or owner is not None and owner==message.get('user_id')))
+
+    async def send(self, connection, message):
+        lock=self.send_locks.get(connection)
+        if lock is None: return
+        async with lock:
+            await asyncio.wait_for(connection.send_json(message),timeout=2)
 
 
 ws_manager = ConnectionManager()
+
+
+async def _market_push_loop():
+    from market_push import snapshot
+    while True:
+        await asyncio.sleep(1)
+        now=datetime.now(ZoneInfo('Asia/Kolkata'))
+        async def send(connection,wanted):
+            try:
+                rows=[] if replay_engine.is_replaying else snapshot(angel_service.stream,wanted,now,get_session_bounds,configured_mcx_bounds,settings.BROKER_QUOTE_MAX_AGE_SECONDS)
+                await ws_manager.send(connection,{'type':'MARKET_QUOTES','quotes':rows})
+            except Exception:
+                ws_manager.disconnect(connection)
+                try: await asyncio.wait_for(connection.close(code=1011),timeout=1)
+                except Exception: pass
+        if ws_manager.market_selections:
+            await asyncio.gather(*(send(c,w) for c,w in list(ws_manager.market_selections.items())))
+
 
 
 async def _on_paper_trading_change(user_id: Optional[int] = None) -> None:
@@ -207,7 +238,16 @@ async def lifespan(app: FastAPI):
     _mtm_task = asyncio.create_task(_periodic_mtm_loop())
     from mcx_ai import monitor_loop, scheduler_loop
     from shadow_engine import monitor_shadow_loop
-    mcx_tasks = [asyncio.create_task(monitor_loop()), asyncio.create_task(scheduler_loop()), asyncio.create_task(monitor_shadow_loop())]
+    mcx_tick_monitor=None
+    if settings.CLOUD_PRODUCTION:
+        from mcx_exit_monitor import McxExitMonitor
+        mcx_tick_monitor=McxExitMonitor(angel_service)
+    mcx_tasks = [asyncio.create_task(monitor_loop(mcx_tick_monitor)), asyncio.create_task(scheduler_loop()), asyncio.create_task(monitor_shadow_loop()), asyncio.create_task(_market_push_loop())]
+    if mcx_tick_monitor: mcx_tasks.append(asyncio.create_task(mcx_tick_monitor.run()))
+    if settings.CLOUD_PRODUCTION:
+        from exit_monitor import ExitMonitor
+        exit_monitor=ExitMonitor(paper_engine,angel_service)
+        mcx_tasks.append(asyncio.create_task(exit_monitor.run()))
     if getattr(settings, "ENABLE_KEEP_ALIVE", True):
         asyncio.create_task(keep_alive_manager.start())
     yield
@@ -334,6 +374,9 @@ class ReportGenerateRequest(BaseModel):
 async def websocket_terminal_endpoint(websocket: WebSocket, token: Optional[str] = Query(None)):
     """Real-time streaming tick feed for options chain, MTM, and order updates."""
     user_id: Optional[int] = None
+    if settings.CLOUD_PRODUCTION and websocket.headers.get('origin') != 'https://papertrade-ebon.vercel.app':
+        await websocket.close(code=1008)
+        return
     if settings.CLOUD_PRODUCTION and not token:
         await websocket.close(code=1008)
         return
@@ -352,21 +395,35 @@ async def websocket_terminal_endpoint(websocket: WebSocket, token: Optional[str]
         spots = await angel_service.get_spot_indices()
         state = await paper_engine.get_state(user_id=user_id) if user_id is not None else None
         replay = replay_engine.get_state()
-        await websocket.send_json({
+        await ws_manager.send(websocket,{
             "type": "INIT",
             "indices": spots,
             "trading_state": state,
             "replay_state": replay,
         })
         while True:
-            msg = await websocket.receive_text()
-            if msg == "ping":
-                await websocket.send_text("pong")
+            if token: decode_access_token(token)
+            try: msg=await asyncio.wait_for(websocket.receive_text(),timeout=30)
+            except asyncio.TimeoutError: continue
+            if msg == 'ping':
+                async with ws_manager.send_locks[websocket]:
+                    await asyncio.wait_for(websocket.send_text('pong'),timeout=2)
+                continue
+            if user_id is not None and len(msg)<=24000:
+                import json
+                from market_push import selection
+                try:
+                    request=json.loads(msg)
+                    if isinstance(request,dict) and request.get('type')=='MARKET_SUBSCRIBE':
+                        ws_manager.market_selections[websocket]=selection(request.get('contracts'),scrip_master,datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat())
+                except (ValueError,TypeError): continue
     except (WebSocketDisconnect, asyncio.CancelledError):
         ws_manager.disconnect(websocket)
     except Exception as exc:
         logger.debug("WebSocket exception: %s", exc)
         ws_manager.disconnect(websocket)
+        try: await websocket.close(code=1008)
+        except Exception: pass
 
 
 # ── System & Status Endpoints ────────────────────────────────────────────────
@@ -449,6 +506,12 @@ async def require_market_access(user: Optional[UserModel] = Depends(get_optional
 @app.get('/api/broker/quota')
 async def broker_quota_status(current_user: UserModel = Depends(get_current_user)):
     return await angel_service.quota_status()
+
+
+@app.get('/api/gemini/quota')
+async def gemini_quota_status(current_user: UserModel = Depends(get_current_user)):
+    from gemini_gateway import token_status
+    return await token_status()
 
 
 @app.get("/api/indices", dependencies=[Depends(require_market_access)])
@@ -611,6 +674,22 @@ async def place_mcx_paper_endpoint(
         raise HTTPException(404, "MCX research disabled")
     if current_user is None:
         raise HTTPException(401, "Sign in required")
+    from mcx_market import prior_manual_order
+    from order_integrity import request_identity
+    request_id = payload.get('request_id')
+    if settings.CLOUD_PRODUCTION and not request_id:
+        raise HTTPException(400, 'A unique MCX order request_id is required.')
+    fingerprint = None
+    if request_id is not None:
+        if not isinstance(request_id, str) or not 8 <= len(request_id) <= 80:
+            raise HTTPException(400, 'Invalid request_id')
+        try:
+            _, fingerprint = request_identity(current_user.id, request_id, {k:v for k,v in payload.items() if k != 'request_id'})
+            previous = await prior_manual_order(current_user.id, request_id, fingerprint)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(409, str(exc))
+        if previous is not None:
+            return previous
     if not settings.MCX_SPECIFICATIONS_VERIFIED or not settings.MCX_CALENDAR_VERIFIED:
         raise HTTPException(409, "Verify MCX specifications and exchange calendar before paper execution.")
     from mcx_market import place_mcx_paper_order, calculate_mcx_charges
@@ -650,12 +729,13 @@ async def place_mcx_paper_endpoint(
         def guard(data):
             now=datetime.now(ZoneInfo('Asia/Kolkata'))
             if not session_active(now) or near_close(now): raise ValueError('MCX entry window closed')
+            if not angel_service._quote_is_current(q,settings.BROKER_QUOTE_MAX_AGE_SECONDS): raise ValueError('MCX executable quote expired before wallet lock')
             if data.get('positions'): raise ValueError('MCX already has an open primary position')
             risk=long_risk(entry,sl,qty,lambda b,s:calculate_mcx_charges(b,s)['total_charges'])
             pnl=sum(float(t.get('net_pnl') or 0) for t in data.get('trades',[]) if (d:=parse_time(t.get('closed_at'))) and d.date()==now.date())
             cash=float(data['cash_balance']); start=cash-pnl
             if risk>cash*settings.MCX_MAX_RISK_PCT/100 or max(0,-pnl)+risk>start*settings.MCX_MAX_DAILY_LOSS_PCT/100: raise ValueError('MCX risk budget exceeded')
-        return await place_mcx_paper_order(current_user.id, contract, lots, entry, sl, tgt, datetime.now(ZoneInfo("Asia/Kolkata")),guard=guard)
+        return await place_mcx_paper_order(current_user.id, contract, lots, entry, sl, tgt, datetime.now(ZoneInfo("Asia/Kolkata")),guard=guard,request_id=request_id,fingerprint=fingerprint)
     except (ValueError,TypeError) as exc:
         raise HTTPException(400, str(exc))
 
@@ -666,9 +746,15 @@ async def squareoff_mcx_endpoint(current_user: Optional[UserModel] = Depends(get
         raise HTTPException(401, "Sign in required")
     from mcx_market import get_mcx_paper_state, settle_mcx_positions
     state = await get_mcx_paper_state(current_user.id)
-    tokens = [("MCX", str(p["token"])) for p in state.get("positions", []) if p.get("token")]
+    from mcx_exit_monitor import exact_contract, fresh_bid
+    await angel_service.ensure_contracts()
+    now=datetime.now(ZoneInfo('Asia/Kolkata'))
+    contracts=scrip_master.mcx_contracts()
+    positions=[p for p in state['positions'] if exact_contract(p,contracts,now)]
+    tokens = [('MCX',str(p['token'])) for p in positions]
     if not tokens:
-        return {"settled": 0}
+        if state['positions']: raise HTTPException(409,'Exact MCX contract unavailable; positions remain unresolved.')
+        return {'settled':0}
     from mcx_ai import session_active
     if not session_active(datetime.now(ZoneInfo('Asia/Kolkata'))): raise HTTPException(409,'MCX session closed; positions remain open pending verified recovery.')
     angel_service.stream.watch(tokens,priority=True)
@@ -676,13 +762,10 @@ async def squareoff_mcx_endpoint(current_user: Optional[UserModel] = Depends(get
     from adaptive_memory import number, parse_time
     bids = {}
     ids = set()
-    for p in state['positions']:
-        q=quotes.get(str(p['token']))
-        if q and angel_service._quote_is_current(q,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
-            bid=number(((q.get('depth') or {}).get('buy') or [{}])[0].get('price'))
-            stamp=angel_service._parse_exchange_quote_time(q); entered=parse_time(p.get('entered_at'))
-            if bid and bid>0 and stamp and entered and stamp>=entered:
-                bids[str(p['token'])]=bid; ids.add(p['id'])
+    for p in positions:
+        bid=fresh_bid(p,quotes.get(str(p['token'])),angel_service,settings.BROKER_QUOTE_MAX_AGE_SECONDS)
+        if bid is not None:
+            bids[str(p['token'])]=bid;ids.add(p['id'])
     if not bids: raise HTTPException(503,"No fresh executable MCX bid; positions remain open")
     return await settle_mcx_positions(current_user.id,bids,force_squareoff=True,eligible_ids=ids)
 

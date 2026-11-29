@@ -14,6 +14,7 @@ import WelcomeGuide from './components/WelcomeGuide';
 import BottomNav from './components/BottomNav';
 import { useAuth } from './context/AuthContext';
 import sound from './utils/audio';
+import {setMarketSender,receiveMarketQuotes} from './utils/marketStream';
 import {
   getStatus,
   getIndices,
@@ -275,14 +276,16 @@ export default function App() {
         ws = new WebSocket(wsUrl);
 
         ws.onopen = () => {
-          // Connected cleanly to streaming feed
+          if(isMounted) setMarketSender(msg=>{if(ws?.readyState===WebSocket.OPEN)ws.send(JSON.stringify(msg));});
         };
 
         ws.onmessage = (event) => {
           if (!isMounted) return;
           try {
             const data = JSON.parse(event.data);
-            if (data.type === 'INIT') {
+            if (data.type === 'MARKET_QUOTES') {
+              receiveMarketQuotes(data.quotes);
+            } else if (data.type === 'INIT') {
               if (data.trading_state?.portfolio) setPortfolio(data.trading_state.portfolio);
               if (Array.isArray(data.trading_state?.positions)) setPositions(data.trading_state.positions);
               if (Array.isArray(data.trading_state?.recent_closed_positions)) setClosedPositions(data.trading_state.recent_closed_positions);
@@ -337,6 +340,7 @@ export default function App() {
 
         ws.onclose = () => {
           if (isMounted) {
+            setMarketSender(null); receiveMarketQuotes([]);
             reconnectTimer = setTimeout(connectWs, 3000);
           }
         };
@@ -355,6 +359,7 @@ export default function App() {
 
     return () => {
       isMounted = false;
+      setMarketSender(null); receiveMarketQuotes([]);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws) {
         // Disarm handlers so aborted connections don't log error in Firefox
@@ -747,7 +752,7 @@ export default function App() {
             onTradeChanged={(msg) => { if (msg) showToast(msg, 'success'); syncTradingState(); }} />
         </section>
 
-        {activeTab === 'mcx' && <Suspense fallback={<div className="p-4 text-slate-500">Loading MCX…</div>}><McxResearch signedIn={Boolean(user)} /></Suspense>}
+        {activeTab === 'mcx' && <Suspense fallback={<div className="p-4 text-slate-500">Loading MCX…</div>}><McxResearch key={user?.id || "guest"} userId={user?.id} signedIn={Boolean(user)} /></Suspense>}
         {/* Tab 3: P&L Journal & Calendar Heatmap */}
         {activeTab === 'pnl' && (
           <div className="max-w-6xl mx-auto">

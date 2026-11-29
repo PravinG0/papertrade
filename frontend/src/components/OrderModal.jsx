@@ -71,6 +71,10 @@ export default function OrderModal({
       setError('Contract lot size unavailable; refresh the option chain.');
       return;
     }
+    if (isBuy && !(price>0 && slNum>0 && slNum<price && tgtNum>price)) {
+      setError("A valid protective stop below entry and target above entry are required.");
+      return;
+    }
     if (!hasSufficientMargin) {
       setError('Insufficient virtual capital margin available.');
       return;

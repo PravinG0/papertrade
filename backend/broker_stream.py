@@ -79,7 +79,11 @@ class BrokerStream:
         self.position_priorities={}
         self.last_pong=0.
         self.latency_samples=[]
+        self.tick_listeners=[]
         self.bars={}  # provisional observed OHLC only, never supplied to AI historical validation
+        self.observed_completed={}
+        self.reconciled_bars=0
+        self.observed_mismatches=0
 
     def watch(self, pairs, persistent=False, priority=False):
         now=time.time()
@@ -114,6 +118,9 @@ class BrokerStream:
         if previous and (q['_feed_epoch']<previous['_feed_epoch'] or (q['_feed_epoch']==previous['_feed_epoch'] and q['_sequence']<=previous['_sequence'])): return False
         self.quotes[key]=q
         self._observe_bars(key,q)
+        for listener in tuple(self.tick_listeners):
+            try: listener(key,q)
+            except Exception: LOG.exception('Broker tick listener failed')
         self.ticks+=1; self.last_frame=time.time()
         self.latency_samples.append(max(0,self.last_frame-q['_feed_epoch']))
         self.latency_samples=self.latency_samples[-500:]
@@ -133,9 +140,28 @@ class BrokerStream:
             epoch=int(bucket.timestamp()); p=q['ltp']; key2=(key,frame)
             b=self.bars.get(key2)
             if not b or b['time']!=epoch:
+                if b and b['time']<epoch:
+                    observations=self.observed_completed.setdefault(key2,[])
+                    observations.append(b.copy()); del observations[:-16]
                 self.bars[key2]={'time':epoch,'open':p,'high':p,'low':p,'close':p,'volume':0,'provisional':True}
             else:
                 b['high']=max(b['high'],p); b['low']=min(b['low'],p); b['close']=p
+
+    def reconcile_completed(self,exchange,token,interval,rows):
+        """Compare observed partial OHLC with authoritative REST; never promote observations."""
+        frame={'ONE_MINUTE':'1m','FIVE_MINUTE':'5m','FIFTEEN_MINUTE':'15m','ONE_HOUR':'1h','ONE_DAY':'1d'}.get(interval)
+        if not frame: return
+        key=((exchange,str(token)),frame)
+        official={r['time']:r for r in rows}
+        keep=[]
+        for observed in self.observed_completed.get(key,[]):
+            bar=official.get(observed['time'])
+            if not bar: keep.append(observed); continue
+            self.reconciled_bars+=1
+            if any(abs(observed[k]-bar[k])>0.000001 for k in ('open','high','low','close')):
+                self.observed_mismatches+=1
+        if keep: self.observed_completed[key]=keep
+        else: self.observed_completed.pop(key,None)
 
     def current_bar(self,exchange,token,frame):
         if not self.get(exchange,token): return None
@@ -147,7 +173,7 @@ class BrokerStream:
         return {'enabled':self.enabled,'connected':self.connected,'subscribed':len(self.active),'ticks':self.ticks,
                 'last_tick_age_seconds':round(time.time()-self.last_frame,2) if self.last_frame else None,
                 'p95_transport_seconds':round(samples[int((len(samples)-1)*.95)],3) if samples else None,
-                'reconnects':self.reconnects,'error':self.error}
+                'reconnects':self.reconnects,'error':self.error,'observed_bars_reconciled':self.reconciled_bars,'observed_ohlc_differences':self.observed_mismatches}
 
     async def _subscription(self, ws, keys, action):
         groups=defaultdict(lambda:defaultdict(list))
@@ -165,7 +191,7 @@ class BrokerStream:
                 headers={'Authorization':self.service._jwt_token,'x-api-key':self.service.api_key,
                          'x-client-code':self.service.client_code,'x-feed-token':self.service._feed_token}
                 async with connect(URL,additional_headers=headers,open_timeout=15,close_timeout=3,ping_interval=None,max_size=65536) as ws:
-                    self.connected=True; self.error=None; self.quotes.clear(); self.active.clear(); self.bars.clear()
+                    self.connected=True; self.error=None; self.quotes.clear(); self.active.clear(); self.bars.clear(); self.observed_completed.clear()
                     self.last_pong=time.monotonic(); last_ping=0.; last_sync=0.; last_rx=time.monotonic()
                     while True:
                         now=time.monotonic()
@@ -176,6 +202,8 @@ class BrokerStream:
                                 self.quotes.pop(key,None)
                                 for k in list(self.bars):
                                     if k[0]==key: self.bars.pop(k,None)
+                                for k in list(self.observed_completed):
+                                    if k[0]==key: self.observed_completed.pop(k,None)
                             if added: await self._subscription(ws,added,1); self.active|=added
                             last_sync=now
                         if now-last_ping>=25: await ws.send('ping'); last_ping=now

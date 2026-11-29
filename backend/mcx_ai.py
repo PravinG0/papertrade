@@ -342,19 +342,29 @@ async def history(uid, limit=30, offset=0):
     return {'debates':debates[offset:offset+limit],'total':len(debates)}
 
 
-async def monitor_once():
+async def monitor_once(tick_monitor=None):
     from angel_service import angel_service as service
     from config import settings
     now=datetime.now(IST)
-    if not session_active(now): return
+    from mcx_exit_monitor import exact_contract, fresh_bid
+    from mcx_market import mark_mcx_exit_due,position_due
+    from scrip_master import scrip_master
+    active=session_active(now)
+    if active: await service.ensure_contracts()
+    contracts=scrip_master.mcx_contracts() if active else []
     work=[]; tokens=set()
     for ledger in ('paper','champion','challenger'):
         for key in await keys(f'mcx-{ledger}:'):
             uid=int(key.split(':')[1]); state=await get_mcx_paper_state(uid,ledger=ledger)
             positions=state['positions']
             if not positions: continue
+            if any(position_due(p,now) and not p.get('exit_intent') for p in positions):
+                await mark_mcx_exit_due(uid,ledger,now)
+                positions=(await get_mcx_paper_state(uid,ledger=ledger))['positions']
             work.append((uid,ledger,positions))
-            tokens.update(str(p['token']) for p in positions)
+            tokens.update(str(p['token']) for p in positions if exact_contract(p,contracts,now))
+    if tick_monitor: tick_monitor.refresh(work)
+    if not active: return
     # Bounded broker requests. Each position uses a fresh executable bid, not stale LTP.
     quotes={}
     for start in range(0,len(tokens),50):
@@ -364,21 +374,19 @@ async def monitor_once():
     for uid,ledger,positions in work:
         bids={}; ids=set()
         for p in positions:
-            q=quotes.get(str(p['token']))
-            if q and service._quote_is_current(q,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
-                bid=number(((q.get('depth') or {}).get('buy') or [{}])[0].get('price'))
-                stamp=service._parse_exchange_quote_time(q); entered=parse_time(p.get('entered_at'))
-                if bid and bid>0 and stamp and entered and stamp>=entered:
-                    bids[str(p['token'])]=bid; ids.add(p['id'])
+            if not exact_contract(p,contracts,now): continue
+            bid=fresh_bid(p,quotes.get(str(p['token'])),service,settings.BROKER_QUOTE_MAX_AGE_SECONDS)
+            if bid is not None:
+                bids[str(p['token'])]=bid; ids.add(p['id'])
         if bids: await settle_mcx_positions(uid,bids,ledger=ledger,eligible_ids=ids,due_only=True)
 
 
-async def monitor_loop():
+async def monitor_loop(tick_monitor=None):
     while True:
-        try: await monitor_once()
+        try: await monitor_once(tick_monitor)
         except asyncio.CancelledError: raise
         except Exception: logger.exception('MCX position monitor failed; no fabricated exits')
-        await asyncio.sleep(3)
+        await asyncio.sleep(3 if session_active(datetime.now(IST)) else 30)
 
 
 async def scheduler_loop():

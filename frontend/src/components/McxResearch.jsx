@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createChart, CandlestickSeries } from 'lightweight-charts';
 import api from '../api';
+import {useMarketQuotes,overlayQuote,hasStreamQuote,stampQuote} from '../utils/marketStream';
 import McxDebatePanel, { McxHistory } from './McxDebatePanel';
 
 const FRAMES = ['1m', '5m', '15m', '1h', '1d'];
@@ -38,17 +39,33 @@ function FutureChart({ rows }) {
   return <div ref={element} className="min-w-0 w-full" style={{ height: 290 }} aria-label="Historical Crude Oil futures candles in IST" />;
 }
 
-export default function McxResearch({ signedIn }) {
+export default function McxResearch({ signedIn, userId }) {
   const [future, setFuture] = useState('');
   const [expiry, setExpiry] = useState('');
   const [frame, setFrame] = useState('5m');
-  const [market, setMarket] = useState(null);
+  const [baseMarket, setMarket] = useState(null);
+  const contracts=[baseMarket?.future,...(baseMarket?.options||[])].filter(Boolean);
+  const quotes=useMarketQuotes(contracts,signedIn&&baseMarket?.session_status==='OPEN');
+  const streaming=contracts.length>0&&contracts.every(c=>hasStreamQuote(c,quotes));
+  const streamRef=useRef(false);streamRef.current=streaming;
+  const market=baseMarket?.session_status==='OPEN'?{...baseMarket,future:overlayQuote(baseMarket.future,quotes),options:baseMarket.options.map(c=>overlayQuote(c,quotes))}:baseMarket;
   const [meta, setMeta] = useState(null);
   const [marketError, setMarketError] = useState('');
   const [chartError, setChartError] = useState('');
   const [tab,setTab] = useState('trade');
   const [mcxPaper, setMcxPaper] = useState(null);
   const [orderMsg, setOrderMsg] = useState('');
+  const storageKey=userId==null?null:`tl-mcx-pending:${userId}`;
+  const pendingBuy = useRef(null), buyBusy = useRef(false);
+  const [pendingRequest,setPendingRequest]=useState(()=>{
+    try {return storageKey?JSON.parse(sessionStorage.getItem(storageKey)):null;} catch {return null;}
+  });
+  if (!buyBusy.current) pendingBuy.current=pendingRequest;
+  function rememberPending(value){
+    pendingBuy.current=value;setPendingRequest(value);
+    try {if(storageKey){if(value)sessionStorage.setItem(storageKey,JSON.stringify(value));else sessionStorage.removeItem(storageKey);}}catch{}
+  }
+  const [buying, setBuying] = useState(false);
 
   const loadMcxPaper = async () => {
     if (!signedIn) return;
@@ -57,12 +74,24 @@ export default function McxResearch({ signedIn }) {
   useEffect(() => { if (!signedIn) return; let active=true,timer; async function refresh(){try{const r=await api.get('/mcx/paper/state');if(active)setMcxPaper(r.data);}catch{}finally{if(active)timer=setTimeout(refresh,10000);}}refresh();return()=>{active=false;clearTimeout(timer);}; }, [signedIn]);
 
   const handleMcxBuy = async (sym) => {
-    setOrderMsg('');
+    if (buyBusy.current) return;
+    if (pendingBuy.current && pendingBuy.current.symbol !== sym) {
+      setOrderMsg('Retry the previous uncertain order first to confirm its outcome.'); return;
+    }
+    const wasPending=Boolean(pendingBuy.current);
+    buyBusy.current = true;
+    if (!pendingBuy.current) rememberPending({symbol: sym, lots: 1, request_id: crypto.randomUUID()}); setBuying(true); setOrderMsg('');
     try {
-      const r = await api.post('/mcx/paper/order', { symbol: sym, lots: 1 });
+      const r = await api.post('/mcx/paper/order', pendingBuy.current);
+      rememberPending(null);
       setOrderMsg(`Filled MCX paper BUY 1 lot ${sym} @ ₹${r.data?.position?.entry_price}`);
       await loadMcxPaper();
-    } catch (e) { setOrderMsg(errorText(e)); }
+    } catch (e) {
+      // Unknown outcome (network/5xx): retain request ID so retry cannot double-fill.
+      const status = e?.response?.status;
+      if (!wasPending && status === 400) rememberPending(null);
+      setOrderMsg(errorText(e) + (pendingBuy.current ? ' Retry the same contract to confirm the order.' : ''));
+    } finally { buyBusy.current = false; setBuying(false); }
   };
 
   const handleMcxSquareoff = async () => {
@@ -81,9 +110,9 @@ export default function McxResearch({ signedIn }) {
       controller = new AbortController();
       try {
         const r = await api.get('/mcx/market', { params: { ...(future ? { future } : {}), ...(expiry ? { expiry } : {}) }, signal: controller.signal, timeout: 35000 });
-        if (!disposed) { setMarket(r.data); setMarketError(''); }
+        if (!disposed) { setMarket({...r.data,future:stampQuote(r.data.future),options:(r.data.options||[]).map(c=>stampQuote(c))}); setMarketError(''); }
       } catch (e) { if (!disposed) { setMarket(null); setMarketError(errorText(e)); } }
-      finally { if (!disposed) timer = setTimeout(load, 5000); }
+      finally { if (!disposed) timer = setTimeout(load, streamRef.current ? 20000 : 5000); }
     }
     load();
     return () => { disposed = true; clearTimeout(timer); controller?.abort(); };
@@ -109,7 +138,7 @@ export default function McxResearch({ signedIn }) {
   return <section className="max-w-7xl mx-auto space-y-4 text-ink">
     <header className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2"><span className="text-xs font-bold text-cyan-800 bg-cyan-50 rounded-full px-3 py-1">CLOUD V6.1 · MCX</span><span className="text-xs font-bold text-amber-900 bg-amber-100 rounded-full px-3 py-1">Isolated MCX Paper Wallet</span></div>
+        <div className="flex flex-wrap items-center gap-2"><span className="text-xs font-bold text-cyan-800 bg-cyan-50 rounded-full px-3 py-1">CLOUD V6.2.1 · MCX</span><span className="text-xs font-bold text-amber-900 bg-amber-100 rounded-full px-3 py-1">Isolated MCX Paper Wallet</span></div>
       </div>
       <h1 className="text-2xl font-bold mt-3 text-ink">Crude Oil (MCX)</h1>
       <p className="mt-1 text-sm text-slate-300">Live MCX CRUDEOIL futures & options (contract master lot sizes). Isolated from your NSE index wallet.</p>
@@ -142,6 +171,7 @@ export default function McxResearch({ signedIn }) {
           {!!mcxPaper.positions?.length && <button type="button" onClick={handleMcxSquareoff} className="px-2.5 py-1 rounded bg-rose-600 text-white font-semibold">Square Off MCX</button>}
         </div>
         {mcxPaper.positions?.some(p=>p.exit_due) && <p role="alert" className="bg-amber-50 text-amber-900 rounded p-2">Square-off due. Open positions remain unresolved until a fresh executable bid is available. Check feed and contract expiry.</p>}
+        {pendingRequest && <button type="button" disabled={buying} onClick={()=>handleMcxBuy(pendingRequest.symbol)} className="p-2 rounded bg-amber-100 text-amber-900 font-semibold">Check / retry pending order: {pendingRequest.symbol}</button>}
         {orderMsg && <div className="p-2 rounded bg-cyan-50 text-cyan-900 font-medium">{orderMsg}</div>}
         {!!mcxPaper.positions?.length && (
           <div className="overflow-x-auto"><table className="w-full text-left whitespace-nowrap"><thead><tr className="text-slate-400"><th className="p-1.5">Symbol</th><th className="p-1.5">Qty</th><th className="p-1.5">Entry</th><th className="p-1.5">LTP</th><th className="p-1.5">SL/Tgt</th><th className="p-1.5">P&amp;L</th></tr></thead><tbody>{mcxPaper.positions.map(p => <tr key={p.id} className="border-t"><td className="p-1.5 font-medium">{p.symbol}</td><td className="p-1.5">{p.quantity}</td><td className="p-1.5">₹{price(p.entry_price)}</td><td className="p-1.5">₹{price(p.ltp)} {p.quote_stale && <span className="text-amber-700">Stale</span>}</td><td className="p-1.5">{price(p.stop_loss)} / {price(p.target)}</td><td className={`p-1.5 font-bold ${p.unrealized_pnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>₹{price(p.unrealized_pnl)}</td></tr>)}</tbody></table></div>
@@ -151,7 +181,7 @@ export default function McxResearch({ signedIn }) {
     <div className="bg-white rounded-2xl border p-4">
       <h2 className="font-bold text-ink">MCX options · {market?.selected_expiry || '—'}</h2>
       <p className="text-xs text-amber-900 mt-2">{market?.warning || 'Contract mapping and settlement model are not yet verified.'} The displayed strike window is centered on the selected futures price.</p>
-      <div className="overflow-x-auto mt-3"><table className="w-full text-xs text-left whitespace-nowrap"><thead className="bg-slate-900 text-slate-300"><tr>{['Contract','Type','Strike','LTP','Bid','Ask','OI','Lot','Tick','Feed','Trade'].map(v => <th className="p-2" key={v}>{v}</th>)}</tr></thead><tbody>{(market?.options || []).map(c => <tr key={c.symbol} className="border-t"><td className="p-2 font-medium text-ink">{c.symbol}</td><td className="p-2">{c.option_type}</td><td className="p-2">{price(c.strike)}</td><td className="p-2">{price(c.ltp)}</td><td className="p-2">{price(c.bid)}</td><td className="p-2">{price(c.ask)}</td><td className="p-2">{integer(c.oi)}</td><td className="p-2">{integer(c.lot_size)}</td><td className="p-2">{price(c.tick_size)}</td><td className="p-2">{c.transport || 'unavailable'}</td><td className="p-2"><button type="button" disabled={!c.ask || !market?.manual_execution_enabled} onClick={() => handleMcxBuy(c.symbol)} className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold disabled:opacity-40">Buy 1</button></td></tr>)}</tbody></table></div>
+      <div className="overflow-x-auto mt-3"><table className="w-full text-xs text-left whitespace-nowrap"><thead className="bg-slate-900 text-slate-300"><tr>{['Contract','Type','Strike','LTP','Bid','Ask','OI','Lot','Tick','Feed','Trade'].map(v => <th className="p-2" key={v}>{v}</th>)}</tr></thead><tbody>{(market?.options || []).map(c => <tr key={c.symbol} className="border-t"><td className="p-2 font-medium text-ink">{c.symbol}</td><td className="p-2">{c.option_type}</td><td className="p-2">{price(c.strike)}</td><td className="p-2">{price(c.ltp)}</td><td className="p-2">{price(c.bid)}</td><td className="p-2">{price(c.ask)}</td><td className="p-2">{integer(c.oi)}</td><td className="p-2">{integer(c.lot_size)}</td><td className="p-2">{price(c.tick_size)}</td><td className="p-2">{c.transport || 'unavailable'}</td><td className="p-2"><button type="button" disabled={buying || (!pendingBuy.current && (!c.ask || c.stale || !market?.manual_execution_enabled || market?.session_status!=='OPEN')) || (pendingBuy.current && pendingBuy.current.symbol !== c.symbol)} onClick={() => handleMcxBuy(c.symbol)} className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold disabled:opacity-40">Buy 1</button></td></tr>)}</tbody></table></div>
       {!market?.options?.length && <p className="text-sm text-slate-300 mt-3">No current option quotes to display.</p>}
     </div>
     </div>

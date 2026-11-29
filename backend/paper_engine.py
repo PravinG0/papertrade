@@ -208,6 +208,7 @@ class PaperEngine:
                     order = json.loads(row.payload)
                     if order.get("replay") or not str(order.get("timestamp", "")).startswith(self._today_date()):
                         await session.delete(row)
+                        await finish_pending(session,order,{**order,'status':'EXPIRED','expired_time':self._now_ist()})
                     else:
                         restored_orders[row.id] = order
                 await session.commit()
@@ -220,6 +221,7 @@ class PaperEngine:
                 logger.info("Restored %d active paper positions from DB.", len(trades))
         except Exception as exc:
             logger.warning("Could not restore active positions from DB: %s", exc)
+            if settings.CLOUD_PRODUCTION: raise
 
     async def get_state(self, user_id: Optional[int] = None, *, include_history: bool = True) -> dict[str, Any]:
         """Return full (or lightweight aggregate when include_history=False) snapshot of trading account."""
@@ -249,9 +251,12 @@ class PaperEngine:
                 if row["status"] == "ACTIVE":
                     cached = self.active_positions.get(row["id"])
                     if cached and cached.get("user_id") == user_id:
-                        for key in ("current_ltp", "ltp", "live_price", "unrealized_pnl", "pnl", "quote_stale"):
+                        for key in ("current_ltp", "ltp", "live_price", "unrealized_pnl", "pnl", "quote_stale", "exit_due"):
                             if key in cached:
                                 row[key] = cached[key]
+                    from exit_monitor import exit_due
+                    now=datetime.now(IST)
+                    row['exit_due']=bool(row.get('exit_due') or exit_due(row,now,get_session_bounds(now)))
                     row["stale_prior_day"] = str(row.get("created_at", ""))[:10] < today_str
                     user_positions.append(row)
                 elif row["status"] == "CLOSED":
@@ -558,6 +563,18 @@ class PaperEngine:
             if not require_pending:
                 old=await prior_response(session,order.get('_idempotency_key'),order.get('_fingerprint'))
                 if old: return old
+            if settings.CLOUD_PRODUCTION and not (ai_evidence and ai_evidence.get('auto_executed')):
+                from adaptive_store import guard_manual_fill
+                reason = await guard_manual_fill(session, uid, {**order, 'fill_price': fill_price})
+                if reason:
+                    rejected = {**order, 'status':'REJECTED', 'reject_reason':reason}
+                    if require_pending:
+                        pending = await session.get(PendingOrderModel, order['order_id'])
+                        if pending is not None and pending.user_id == uid:
+                            await session.delete(pending)
+                            await finish_pending(session, order, rejected)
+                            await session.commit()
+                    return rejected
             if ai_evidence:
                 from adaptive_store import guard_auto_fill
                 from adaptive_memory import trend_rejection
@@ -734,6 +751,13 @@ class PaperEngine:
                 if cached and cached.get("user_id") == uid:
                     self.active_positions.pop(pos_id, None)
                 return not_found
+            # A durable earlier trigger takes precedence over later sampled triggers.
+            from exit_monitor import PREFIX
+            intent=await session.get(AppKVModel,PREFIX+pos_id)
+            if intent:
+                data=json.loads(intent.value)
+                if data.get('state')=='EXIT_DUE':
+                    reason=data['reason'] if data['reason']!='SESSION_EXIT_DUE' else 'AUTO_SQUAREOFF_315PM'
             price = exit_price
             if price is None or not math.isfinite(price) or price <= 0 or round(price, 2) <= 0:
                 return {"status": "ERROR", "message": "Invalid exit price."}
@@ -760,6 +784,9 @@ class PaperEngine:
             wallet_event(session,pos_id,'EXIT',uid,before,port.cash_balance,now,
                          symbol=trade.symbol,quantity=quantity,exit_price=exit_p,charges=charges,
                          realized_pnl=realized,released_premium=premium,reason=reason)
+            if intent and data.get('state')=='EXIT_DUE':
+                data.update(state='SETTLED',settled_at=now,exit_price=exit_p)
+                intent.value=json.dumps(data,allow_nan=False)
             port.margin_used = await self._active_margin(session, uid)
             port.updated_at = now
             record = trade.to_dict()
@@ -834,6 +861,15 @@ class PaperEngine:
                 db_trade = await session.get(PaperTradeModel, pos_id)
                 if db_trade is None or db_trade.user_id != user_id or db_trade.status != "ACTIVE":
                     return {"status": "ERROR", "message": "Position no longer active."}
+                if settings.CLOUD_PRODUCTION:
+                    if db_trade.side != 'BUY':
+                        return {'status':'ERROR','message':'Legacy short exposure: exit only.'}
+                    if stop_loss is not None and (stop_loss <= 0 or (db_trade.stop_loss is not None and stop_loss < db_trade.stop_loss)):
+                        return {'status':'ERROR','message':'Cannot remove or widen an existing protective stop.'}
+                    new_stop=stop_loss if stop_loss is not None else db_trade.stop_loss
+                    new_target=target if target is not None else db_trade.target
+                    if new_target is not None and (new_target<=db_trade.entry_price or (new_stop is not None and new_target<=new_stop)):
+                        return {'status':'ERROR','message':'Target must exceed entry and stop.'}
                 if stop_loss is not None:
                     db_trade.stop_loss = round(stop_loss, 2)
                 if target is not None:

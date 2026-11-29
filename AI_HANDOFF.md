@@ -34,3 +34,10 @@
 - **Fixes during merge:** Fixed `HTTP_403` retry loop in `angel_service.py` so rate-limit penalties preserve `HTTP_403` instead of raising `QuotaExceeded`; updated `OptionChain.jsx` badge to show `Market Closed · Closing Prices` when `data_source === 'closed'`.
 - **Verified offline tests:** `423 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `28 passed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,597` modules) passed.
 - **Rollback:** `git checkout backup-pre-v62` (pre-V6.2 commit `bf279b9`). No production DB migrations or wallet resets applied.
+
+---
+## V6.2.1 Stability Merge (`backup-pre-v621` rollback checkpoint at `a7838c5`)
+- **Merged V6.2.1 stability fixes** onto `main` (`a7838c5`), preserving `HTTP_403`/`HTTP_429` immediate break and `Market Closed · Closing Prices` display.
+- **New modules & wiring:** `exit_monitor.py` & `mcx_exit_monitor.py` (tick-triggered durable exit intents), `completed_cache.py` (bounded completed historical candle cache in `app_kv`), `broker_stream.py` (observed candle reconciliation), `token_budget.py` & `/api/gemini/quota` (Gemini input-token reservations), `market_push.py` & `marketStream.js` (browser WS quote streaming with stale protection), manual NSE monetary risk controls, and MCX manual order idempotency.
+- **Verified offline tests:** `447 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules) passed.
+- **Safety gates:** `V62_AUTO_EXECUTION_VERIFIED=false`, `V6_AUTO_EXECUTION_ENABLED=false`, `MCX_AUTO_EXECUTION_ENABLED=false`, `NSE_SHADOW_ENABLED=false`, `MCX_SHADOW_ENABLED=false`. No production DB migrations or wallet resets applied.

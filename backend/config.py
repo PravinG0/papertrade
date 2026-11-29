@@ -110,6 +110,7 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = Field(default="")
     GEMINI_MAX_REQUESTS_PER_MINUTE: int = Field(default=8, ge=1)
     GEMINI_MAX_REQUESTS_PER_DAY: int = Field(default=300, ge=1)
+    GEMINI_MAX_INPUT_TOKENS_PER_MINUTE: int = Field(default=100000, ge=1)
     GEMINI_MAX_CONCURRENT: int = Field(default=2, ge=1)
     GEMINI_MODEL: str = Field(default="gemini-3.8-flash")
 

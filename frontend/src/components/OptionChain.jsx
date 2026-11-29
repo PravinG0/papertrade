@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { getOptionChain, getExpiries } from '../api';
+import {useMarketQuotes,overlayQuote,hasStreamQuote,stampQuote} from '../utils/marketStream';
 
 export default function OptionChain({
   selectedIndex = 'NIFTY',
@@ -25,7 +26,7 @@ export default function OptionChain({
   onSelectContract = () => {},
   onExecuteBasket = null,
 }) {
-  const [chain, setChain] = useState([]);
+  const [baseChain, setChain] = useState([]);
   const [advanced, setAdvanced] = useState(() => {
     try {
       return localStorage.getItem('tl_chain_advanced') === '1';
@@ -41,6 +42,11 @@ export default function OptionChain({
       return !v;
     });
   const [chainMeta, setChainMeta] = useState({ data_source: null, lot_size: null, vix: null });
+  const contracts=baseChain.flatMap(r=>[r.ce,r.pe]).filter(c=>c?.token);
+  const quotes=useMarketQuotes(contracts,chainMeta.data_source==='live');
+  const fullyStreaming=contracts.length>0&&contracts.every(c=>hasStreamQuote(c,quotes));
+  const streamRef=useRef(false);streamRef.current=fullyStreaming;
+  const chain=chainMeta.data_source==='live'?baseChain.map(r=>({...r,ce:overlayQuote(r.ce,quotes),pe:overlayQuote(r.pe,quotes)})):baseChain;
   const spotRef = useRef(spotPrice);
   spotRef.current = spotPrice;
   const [loading, setLoading] = useState(false);
@@ -132,16 +138,19 @@ export default function OptionChain({
 
   // Fetch option chain
   const chainBusy = useRef(false);
+  const generation=useRef(0);
   const fetchChain = useCallback(async () => {
     if (chainBusy.current) return;
     chainBusy.current = true;
+    const ticket=++generation.current;
     setLoading(true);
     setError(null);
     try {
       const res = await getOptionChain(selectedIndex, strikeCount, selectedExpiry);
+      if(ticket!==generation.current) return;
       const data = res.data?.chain || res.data?.data || res.data || [];
       if (Array.isArray(data)) {
-        setChain(data);
+        setChain(data.map(r=>({...r,ce:stampQuote(r.ce),pe:stampQuote(r.pe)})));
         setChainMeta({
           data_source: res.data?.data_source || 'live',
           lot_size: res.data?.lot_size || null,
@@ -149,20 +158,21 @@ export default function OptionChain({
         });
       }
     } catch (err) {
+      if(ticket!==generation.current) return;
       console.warn('Failed to fetch option chain from backend:', err);
       // Never invent fake random option prices on feed failure; mark stale and show unavailability notice.
       setChainMeta((m) => ({ ...m, data_source: 'offline' }));
       setError('Option chain data unavailable. Check backend connection or Angel One market feed.');
     } finally {
-      chainBusy.current = false;
-      setLoading(false);
+      if(ticket===generation.current){chainBusy.current = false;setLoading(false);}
     }
   }, [selectedIndex, strikeCount, selectedExpiry]);
 
   useEffect(() => {
-    fetchChain();
-    const timer = setInterval(fetchChain, 5000);
-    return () => clearInterval(timer);
+    generation.current++;chainBusy.current=false;setChain([]);setChainMeta({data_source:null,lot_size:null,vix:null});
+    fetchChain();let last=Date.now();
+    const timer=setInterval(()=>{if(!streamRef.current||Date.now()-last>=30000){last=Date.now();fetchChain();}},5000);
+    return ()=>{clearInterval(timer);generation.current++;chainBusy.current=false;};
   }, [fetchChain]);
 
   // Compute calculated ATM and max OI for bars
@@ -248,7 +258,7 @@ export default function OptionChain({
               className="flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wide bg-emerald-950/60 border border-emerald-700/50 text-emerald-300"
               title="Real Angel One quotes"
             >
-              ● Live{chainMeta.vix ? ` · VIX ${chainMeta.vix}` : ''}
+              {fullyStreaming?'● WebSocket · Live':'● Broker snapshot / fallback'}{chainMeta.vix ? ` · VIX ${chainMeta.vix}` : ''}
             </div>
           )}
 
@@ -329,13 +339,15 @@ export default function OptionChain({
               θ Theta
             </button>
             <button
+              disabled
+              aria-disabled="true"
               onClick={() => setBasketMode(!basketMode)}
               className={`px-2 py-1 rounded font-semibold transition-all border-l border-slate-800 flex items-center gap-1 ${
                 basketMode || basketLegs.length > 0
                   ? 'bg-purple-600 text-white shadow-md'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="Multi-Leg Strategy Basket Builder"
+              title="Basket execution disabled until per-leg protective risk controls are verified"
             >
               <ShoppingBag size={11} />
               <span>Basket{basketLegs.length > 0 ? ` (${basketLegs.length})` : ''}</span>
@@ -573,13 +585,14 @@ export default function OptionChain({
                                       optionType: 'CE',
                                       side: 'BUY',
                                       ltp: ceLtp,
-                                      bid: ce.bid || ceLtp,
-                                      ask: ce.ask || ceLtp,
+                                      bid: ce.bid,
+                                      ask: ce.ask,
                                       lotSize,
                                       expiry: selectedExpiry,
                                     })
                                   }
                                   className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-all active:scale-95"
+                                  disabled={chainMeta.data_source!=='live' || ce.stale || !(ce.ask>0 && ce.bid>0)}
                                   title={`Buy ${selectedIndex} ${strike} CE`}
                                 >
                                   BUY
@@ -599,6 +612,7 @@ export default function OptionChain({
                                     })
                                   }
                                   className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-600/80 hover:bg-rose-500 text-white shadow transition-all active:scale-95"
+                                  disabled
                                   title={`Sell ${selectedIndex} ${strike} CE`}
                                 >
                                   SELL
@@ -661,13 +675,14 @@ export default function OptionChain({
                                       optionType: 'PE',
                                       side: 'BUY',
                                       ltp: peLtp,
-                                      bid: pe.bid || peLtp,
-                                      ask: pe.ask || peLtp,
+                                      bid: pe.bid,
+                                      ask: pe.ask,
                                       lotSize,
                                       expiry: selectedExpiry,
                                     })
                                   }
                                   className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-all active:scale-95"
+                                  disabled={chainMeta.data_source!=='live' || pe.stale || !(pe.ask>0 && pe.bid>0)}
                                   title={`Buy ${selectedIndex} ${strike} PE`}
                                 >
                                   BUY
@@ -687,6 +702,7 @@ export default function OptionChain({
                                     })
                                   }
                                   className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-600/80 hover:bg-rose-500 text-white shadow transition-all active:scale-95"
+                                  disabled
                                   title={`Sell ${selectedIndex} ${strike} PE`}
                                 >
                                   SELL

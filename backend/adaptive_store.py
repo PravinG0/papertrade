@@ -148,3 +148,49 @@ async def guard_auto_fill(db, user_id, order, now=None):
             if last_closed and (now - last_closed).total_seconds() < streak_cd * 60:
                 return f'Consecutive stop-loss cooldown active ({streak_limit} losses; wait {streak_cd}m).'
     return None
+
+
+async def guard_manual_fill(db, user_id, order, now=None):
+    """Shared monetary budgets for manual fills, inside the portfolio lock.
+
+    AI-only confidence and automatic trade counts do not apply to manual orders.
+    Manual orders still require a protective stop, fee-adjusted target and cooldown.
+    """
+    from shadow_engine import DEFAULT_RISK_CONFIG
+    from risk_budget import long_risk, budget_rejection
+    from paper_engine import calculate_trade_charges
+    now = (now or datetime.now(IST)).astimezone(IST)
+    risk_row = await db.get(AppKVModel, f'risk-config:{user_id}')
+    cfg = {**DEFAULT_RISK_CONFIG, **(object_json(risk_row.value) if risk_row else {})}
+    active = (await db.scalars(select(PaperTradeModel).where(PaperTradeModel.user_id == user_id,
+                PaperTradeModel.status == 'ACTIVE'))).all()
+    closed = (await db.scalars(select(PaperTradeModel).where(PaperTradeModel.user_id == user_id,
+                PaperTradeModel.status == 'CLOSED', func.substr(PaperTradeModel.closed_at,1,10) >= (now.date()-timedelta(days=1)).isoformat()))).all()
+    if any(r.side != 'BUY' for r in active):
+        return 'Existing short exposure cannot be safely budgeted.'
+    if len(active) >= int(cfg['max_concurrent_positions']):
+        return 'Maximum concurrent positions reached.'
+    try:
+        entry, stop, target, qty = (float(order['fill_price']),float(order['stop_loss']),float(order['target']),int(order['quantity']))
+        if not 0 < stop < entry < target:
+            return 'A protective stop and target are required.'
+        def fees(b,s,u): return calculate_trade_charges(b,s,underlying=u)['total_charges']
+        risk=long_risk(entry,stop,qty,lambda b,s:fees(b,s,order['underlying']))
+        opened=sum(long_risk(r.entry_price,r.stop_loss,r.quantity,lambda b,s:fees(b,s,r.underlying)) for r in active)
+        today=[r for r in closed if (d:=parse_time(r.closed_at)) and d.date()==now.date()]
+        pnl=sum(r.realized_pnl or 0 for r in today)
+        reward=(target-entry)*qty-fees(entry*qty,target*qty,order['underlying'])
+        reason=budget_rejection(cfg,risk,opened,pnl,reward,cfg['min_confidence'])
+        if reason: return reason
+        streak=int(cfg['max_consecutive_losses']); cooldown=int(cfg['loss_streak_cooldown_minutes'])
+        ordered=sorted(today,key=lambda r:parse_time(r.closed_at))
+        if streak>0 and cooldown>0 and len(ordered)>=streak and all(r.realized_pnl<0 for r in ordered[-streak:]):
+            if (now-parse_time(ordered[-1].closed_at)).total_seconds()<cooldown*60:
+                return 'Consecutive-loss cooldown active.'
+        for r in closed:
+            stamp=parse_time(r.closed_at)
+            if stamp and r.underlying==order['underlying'] and r.strike==order['strike'] and r.option_type==order['option_type'] and (now-stamp).total_seconds()<int(cfg['repeat_strike_cooldown_minutes'])*60:
+                return 'Repeat-strike cooldown active.'
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return 'Invalid or incomplete risk evidence; manual fill blocked.'
+    return None

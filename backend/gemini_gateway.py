@@ -3,6 +3,9 @@ Local limits are conservative operator settings, not Google project entitlements
 """
 import asyncio
 import hashlib
+import time
+from token_budget import estimated_input, reserve, reconcile, summary
+from api_quota import QuotaExceeded
 from api_quota import RollingQuota
 from config import settings
 
@@ -16,14 +19,44 @@ def _storage():
 quota=RollingQuota(_limits,storage=_storage if settings.CLOUD_PRODUCTION else None)
 _gate=asyncio.Semaphore(max(1,settings.GEMINI_MAX_CONCURRENT))
 
+async def _reserve_tokens(kwargs):
+    amount=estimated_input(kwargs.get('contents'),kwargs.get('config'))
+    async with quota.lock:
+        if quota.storage:
+            async with quota.storage() as data:
+                ident=reserve(data,time.time(),amount,settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
+        else:
+            ident=reserve(quota.state,time.time(),amount,settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
+    if ident is None: raise QuotaExceeded('Gemini local input-token minute budget exhausted.')
+    return ident
+
+async def _reconcile_tokens(ident,response):
+    usage=getattr(response,'usage_metadata',None)
+    count=getattr(usage,'prompt_token_count',None)
+    async with quota.lock:
+        if quota.storage:
+            async with quota.storage() as data: reconcile(data,ident,count)
+        else: reconcile(quota.state,ident,count)
+
+async def token_status():
+    if quota.storage:
+        from mcx_storage import read
+        data=await read(_key,dict)
+    else: data=quota.state
+    return summary(data,settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
+
 async def generate(client,**kwargs):
     async with _gate:
         await quota.acquire('gemini',max_wait=0)
+        ident=await _reserve_tokens(kwargs)
         try:
             if hasattr(client,'aio'):
-                return await client.aio.models.generate_content(**kwargs)
-            # Compatibility with synchronous test doubles.
-            return await asyncio.to_thread(client.models.generate_content,**kwargs)
+                response=await client.aio.models.generate_content(**kwargs)
+            else:
+                # Compatibility with synchronous test doubles.
+                response=await asyncio.to_thread(client.models.generate_content,**kwargs)
+            await _reconcile_tokens(ident,response)
+            return response
         except Exception as exc:
             code=getattr(exc,'code',None) or getattr(exc,'status_code',None)
             if str(code)=='429' or 'RESOURCE_EXHAUSTED' in str(exc):

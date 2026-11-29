@@ -114,10 +114,13 @@ def quote_view(contract, quote):
     result = asdict(contract)
     quote = quote or {}
     depth = quote.get('depth') or {}
+    from quote_time import parse_exchange_quote_time
+    timestamp=parse_exchange_quote_time(quote)
     result.update(ltp=quote.get('ltp'), bid=((depth.get('buy') or [{}])[0]).get('price'),
                   ask=((depth.get('sell') or [{}])[0]).get('price'), oi=quote.get('opnInterest'),
                   volume=quote.get('tradeVolume'), transport=quote.get('_transport'),
-                  exchange_timestamp=quote.get('exchFeedTime'), status='live' if quote else 'unavailable')
+                  exchange_timestamp=timestamp.isoformat() if timestamp else None,
+                  age_seconds=(datetime.now(IST)-timestamp).total_seconds() if timestamp else None, status='live' if quote else 'unavailable')
     return result
 
 
@@ -200,7 +203,7 @@ async def get_mcx_paper_state(user_id: int, *, ledger="paper") -> dict:
     data = await read(ledger_key(user_id, ledger), _empty_mcx_ledger)
     now = datetime.now(IST)
     from adaptive_memory import parse_time
-    positions = [{**p, 'exit_due':position_due(p,now), 'quote_stale': not (parse_time(p.get('last_monitored_at')) and 0<=(now-parse_time(p.get('last_monitored_at'))).total_seconds()<=10)} for p in data.get("positions", [])]
+    positions = [{**p, 'exit_due':bool(p.get('exit_intent') or position_due(p,now)), 'quote_stale': not (parse_time(p.get('last_monitored_at')) and 0<=(now-parse_time(p.get('last_monitored_at'))).total_seconds()<=10)} for p in data.get("positions", [])]
     trades = data.get("trades", [])
     realized = round(sum(float(t.get("net_pnl") or 0) for t in trades), 2)
     unrealized = round(sum(float(p.get("unrealized_pnl") or 0) for p in positions), 2)
@@ -216,6 +219,22 @@ async def get_mcx_paper_state(user_id: int, *, ledger="paper") -> dict:
     }
 
 
+def manual_order_response(data, request_id, fingerprint):
+    if not request_id:
+        return None
+    record = data.get('manual_requests', {}).get(request_id)
+    if record is None:
+        return None
+    if record['fingerprint'] != fingerprint:
+        raise ValueError('Request ID already used with different order parameters.')
+    return record['response']
+
+
+async def prior_manual_order(user_id, request_id, fingerprint):
+    from mcx_storage import read
+    return manual_order_response(await read(ledger_key(user_id, 'paper'), _empty_mcx_ledger), request_id, fingerprint)
+
+
 async def place_mcx_paper_order(
     user_id: int,
     contract: CommodityContract,
@@ -224,11 +243,17 @@ async def place_mcx_paper_order(
     stop_loss: float,
     target: float,
     now: datetime,
-    *, ledger="paper", debate_id=None, guard=None,
+    *, ledger="paper", debate_id=None, guard=None, request_id=None, fingerprint=None,
 ) -> dict:
     """Execute an isolated MCX CRUDEOIL option BUY CE/PE paper trade."""
     import uuid
     from mcx_storage import edit
+    if request_id and (ledger != 'paper' or debate_id or not fingerprint):
+        raise ValueError('Invalid manual order identity')
+    if request_id:
+        previous = await prior_manual_order(user_id, request_id, fingerprint)
+        if previous is not None:
+            return previous
     if contract.option_type not in ("CE", "PE"):
         raise ValueError("Only MCX CRUDEOIL BUY CE / BUY PE option orders are supported.")
     if contract.expiry <= now.astimezone(IST).date().isoformat():
@@ -247,6 +272,9 @@ async def place_mcx_paper_order(
     cost = round(entry_price * qty, 2)
 
     async with edit(ledger_key(user_id, ledger), _empty_mcx_ledger) as data:
+        previous = manual_order_response(data, request_id, fingerprint)
+        if previous is not None:
+            return previous
         if debate_id and any(p.get('debate_id') == debate_id for p in data.get('positions', []) + data.get('trades', [])):
             raise ValueError("MCX debate already executed in this wallet")
         if guard:
@@ -279,7 +307,12 @@ async def place_mcx_paper_order(
         data["cash_balance"] = round(cash - cost, 2)
         data.setdefault('wallet_events',[]).append({'position_id':pos['id'],'event':'ENTRY','cash_before':cash,'cash_after':data['cash_balance'],'cash_delta':-cost,'timestamp':pos['entered_at']})
         data.setdefault("positions", []).insert(0, pos)
-    return {"status": "FILLED", "position": pos, "cash_balance": data["cash_balance"]}
+        response = {"status": "FILLED", "position": dict(pos), "cash_balance": data["cash_balance"]}
+        if request_id:
+            data.setdefault('manual_requests', {})[request_id] = {'fingerprint': fingerprint, 'response': response}
+    from mcx_exit_monitor import notify_position
+    notify_position(user_id,ledger,pos)
+    return response
 
 
 async def settle_mcx_positions(user_id: int, quotes_by_token: dict[str, float], *, force_squareoff: bool = False, ledger="paper", eligible_ids=None, now=None, due_only=False) -> dict:
@@ -301,7 +334,9 @@ async def settle_mcx_positions(user_id: int, quotes_by_token: dict[str, float], 
             sell_val = float(ltp) * qty
             p["unrealized_pnl"] = round(sell_val - buy_val, 2)
             reason = None
-            if force_squareoff or (due_only and position_due(p, now)):
+            if p.get('exit_intent'):
+                reason=p['exit_intent']['reason']
+            elif force_squareoff or (due_only and position_due(p, now)):
                 reason = "MCX_SESSION_SQUAREOFF"
             elif ltp <= float(p["stop_loss"]):
                 reason = "STOP_LOSS_HIT"
@@ -321,6 +356,14 @@ async def settle_mcx_positions(user_id: int, quotes_by_token: dict[str, float], 
                 remaining.append(p)
         data["positions"] = remaining
     return {"settled": settled, "cash_balance": data["cash_balance"]}
+
+
+async def mark_mcx_exit_due(uid,ledger,now):
+    from mcx_storage import edit
+    async with edit(ledger_key(uid,ledger),_empty_mcx_ledger) as data:
+        for p in data.get('positions',[]):
+            if position_due(p,now) and not p.get('exit_intent'):
+                p['exit_intent']={'reason':'MCX_SESSION_SQUAREOFF','observed_at':now.isoformat(),'symbol':p['symbol']}
 
 
 def ledger_key(user_id, ledger):

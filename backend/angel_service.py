@@ -22,7 +22,6 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import httpx
-import pyotp
 
 from config import INDEX_CONFIG, get_session_bounds, is_trading_day, normalize_index_symbol, settings
 from broker_stream import BrokerStream
@@ -76,6 +75,7 @@ class AngelService:
 
         # In-memory caches
         self._candle_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._completed_candles = {}
         self._last_valid_candles: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._quote_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._spot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -203,6 +203,7 @@ class AngelService:
             self._last_auth_attempt = now
 
             try:
+                import pyotp  # required for live authentication, not offline market-data validation
                 totp_code = pyotp.TOTP(self.totp_secret).now()
                 payload = {
                     "clientcode": self.client_code,
@@ -674,10 +675,23 @@ class AngelService:
 
         angel_interval = INTERVAL_MAP.get(interval.lower(), INTERVAL_MAP.get(interval, "FIVE_MINUTE"))
         cache_key = f"{spec['exchange']}_{spec['token']}_{angel_interval}_{range_period.lower()}"
+        if contract is not None:
+            cache_key += f"_{contract.symbol}_{contract.expiry}"
         ttl = self._candle_ttl(angel_interval)
         now = time.time()
+        use_completed = settings.CLOUD_PRODUCTION and self.is_configured() and range_period.lower() not in ('1d','today')
+        if use_completed:
+            from completed_cache import current, MINUTES
+            from mcx_market import historical_mcx_bounds
+            from config import get_session_bounds
+            bounds_fn = historical_mcx_bounds if spec['exchange']=='MCX' else get_session_bounds
+            entry = self._completed_candles.get(cache_key)
+            if entry and angel_interval in MINUTES and current(entry[1],datetime.now(IST),angel_interval,bounds_fn):
+                last_ist=datetime.fromtimestamp(entry[1][-1]['time'],IST).strftime('%Y-%m-%d %H:%M IST')
+                return {'candles':[c.copy() for c in entry[1]],'source':'cached','last_candle_ist':last_ist,
+                        'cached_age_seconds':round(max(0,now-entry[0]),1),'error':None,'error_code':None,'reason':None,'completed_only':True}
 
-        if cache_key in self._candle_cache:
+        if not use_completed and cache_key in self._candle_cache:
             c_time, c_candles = self._candle_cache[cache_key]
             age = max(0.0, now - c_time)
             if age < ttl and c_candles and cache_key in self._last_valid_candles:
@@ -775,6 +789,29 @@ class AngelService:
                 "reason": None,
             }
 
+        # Restore only broker-completed derived evidence. Storage failures fall back to REST.
+        use_completed=settings.CLOUD_PRODUCTION and not one_day
+        if use_completed:
+            from completed_cache import load, current, completed, MINUTES
+            from mcx_market import historical_mcx_bounds
+            from config import get_session_bounds
+            bounds_fn=historical_mcx_bounds if spec['exchange']=='MCX' else get_session_bounds
+            if angel_interval not in MINUTES: use_completed=False
+        if use_completed and cache_key not in self._last_valid_candles:
+            try:
+                stored=await load(cache_key)
+                if stored:
+                    rows=completed(stored['rows'],datetime.fromtimestamp(stored['fetched'],IST),angel_interval,bounds_fn)
+                    if rows:
+                        entry=(stored['fetched'],rows)
+                        self._last_valid_candles[cache_key]=entry
+                        self._completed_candles[cache_key]=entry
+                        if current(rows,datetime.now(IST),angel_interval,bounds_fn):
+                            return {'candles':[c.copy() for c in rows],'source':'cached',
+                                    'last_candle_ist':datetime.fromtimestamp(rows[-1]['time'],IST).strftime('%Y-%m-%d %H:%M IST'),
+                                    'cached_age_seconds':round(max(0,time.time()-entry[0]),1),'error':None,'error_code':None,'reason':None,'completed_only':True}
+            except Exception:
+                logger.warning('Completed candle cache read failed; using broker historical path')
         # Respect active broker rate-limit cooldown
         cooldown_rem = self._candle_cooldown_until - time.time()
         if cooldown_rem > 0:
@@ -807,8 +844,10 @@ class AngelService:
             bounds = configured_mcx_bounds(now_dt)
             end = datetime.combine(now_dt.date(), bounds[1], IST) if bounds else now_dt
         else:
-            start_t = "09:15"
-            end = now_dt.replace(hour=15, minute=30)
+            from config import get_session_bounds
+            bounds=get_session_bounds(now_dt)
+            start_t=bounds[0].strftime('%H:%M') if bounds else '09:15'
+            end=datetime.combine(now_dt.date(),bounds[1],IST) if bounds else now_dt
         full_from_date = (now_dt - timedelta(days=days)).strftime("%Y-%m-%d ") + start_t
         to_date = min(now_dt, end).strftime("%Y-%m-%d %H:%M")
 
@@ -844,6 +883,7 @@ class AngelService:
                         await asyncio.sleep(wait)
                     self._last_candle_ts = time.time()
                     client = await self.get_http_client()
+                    requested_at=time.time()
                     resp = await self._broker_post(
                         "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData",
                         json=payload,
@@ -918,14 +958,28 @@ class AngelService:
                     last_reason = f"Angel One returned empty or invalid historical candles for {sym_norm}."
                     break
 
-                if incremental_from is not None and prev_entry:
+                if use_completed:
+                    # Never promote a previously captured partial bar merely because time elapsed.
+                    from completed_cache import completed, save, current
+                    incoming=completed(parsed,datetime.fromtimestamp(requested_at,IST),angel_interval,bounds_fn)
+                    old=self._completed_candles.get(cache_key)
+                    candles=self._merge_candles(old[1],incoming,one_day=False,angel_interval=angel_interval) if incremental_from and old else incoming
+                    if not current(candles,datetime.now(IST),angel_interval,bounds_fn):
+                        return _stale_or_unavailable('Latest completed broker candle not yet available.', 'COMPLETED_BAR_PENDING')
+                    self._completed_candles[cache_key]=(requested_at,candles)
+                    self.stream.reconcile_completed(spec['exchange'],spec['token'],angel_interval,incoming)
+                    try: await save(cache_key,candles,requested_at)
+                    except Exception: logger.warning('Completed candle cache persistence failed')
+                elif incremental_from is not None and prev_entry:
                     candles = self._merge_candles(prev_entry[1], parsed, one_day=one_day, angel_interval=angel_interval)
                 else:
                     candles = parsed
-
                 is_fresh, _, last_ist, stale_note = self._assess_candle_freshness(candles, angel_interval, spec["exchange"])
+                if use_completed: is_fresh=True
                 now_ts = time.time()
                 self._last_valid_candles[cache_key] = (now_ts, candles)
+                for cache in (self._last_valid_candles,self._candle_cache,self._completed_candles):
+                    while len(cache)>64: cache.pop(next(iter(cache)))
                 if is_fresh:
                     self._candle_cache[cache_key] = (now_ts, candles)
                     return {
@@ -1191,21 +1245,8 @@ class AngelService:
 
     @staticmethod
     def _parse_exchange_quote_time(item: dict[str, Any]) -> Optional[datetime]:
-        """Parse SmartAPI FULL quote exchange feed/trade timestamp if present."""
-        raw = item.get("exchFeedTime") or item.get("exchTradeTime")
-        if not raw or not isinstance(raw, str):
-            return None
-        s = raw.strip()
-        for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
-            try:
-                return datetime.strptime(s, fmt).replace(tzinfo=IST)
-            except ValueError:
-                continue
-        try:
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-            return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
-        except ValueError:
-            return None
+        from quote_time import parse_exchange_quote_time
+        return parse_exchange_quote_time(item)
 
     def _is_quote_valid_and_fresh(self, token: str, item: Optional[dict[str, Any]], max_age_seconds: float = 15.0):
         if not item:
@@ -1371,6 +1412,9 @@ class AngelService:
             return {
                 "symbol": c.symbol if c else f"{sym_norm}{strike}{ot}",
                 "token": c.token if c else None,
+                "exchange": c.exchange if c else None,
+                "exchange_timestamp": self._parse_exchange_quote_time(q).isoformat() if q and self._parse_exchange_quote_time(q) else None,
+                "age_seconds": (datetime.now(IST)-self._parse_exchange_quote_time(q)).total_seconds() if q and self._parse_exchange_quote_time(q) else None,
                 "strike": strike,
                 "option_type": ot,
                 "ltp": ltp,
