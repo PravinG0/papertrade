@@ -62,6 +62,7 @@ api.auth = auth;
 
 // Market Feed Endpoints
 export const getStatus = () => api.get('/status');
+export const getBrokerQuota = () => api.get('/broker/quota');
 
 export const getIndices = () => api.get('/indices');
 
@@ -97,16 +98,16 @@ export const getExpiries = (symbol = 'NIFTY') =>
 export const getTradingState = (lightweight = false) =>
   api.get('/trading/state', lightweight ? { params: { include_history: false } } : undefined);
 
-export const placeOrder = (orderData) => api.post('/trading/order', orderData, { timeout: 45000 });
+export const placeOrder = (orderData) => api.post('/trading/order', {...orderData, request_id: orderData.request_id || crypto.randomUUID()}, { timeout: 45000 });
 
 export const cancelOrder = (id) =>
   api.post(`/trading/order/${id}/cancel`).catch(() => api.delete(`/trading/order/${id}`));
 
 export const exitPosition = (id) =>
-  api.post(`/trading/position/${id}/exit`).catch(() => api.post('/trading/exit', { position_id: id }));
+  api.post(`/trading/position/${id}/exit`);
 
 export const exitAllPositions = () =>
-  api.post('/trading/exit-all').catch(() => api.post('/trading/positions/exit-all'));
+  api.post('/trading/exit-all');
 
 export const updateStopLoss = (id, slPrice) =>
   api.post(`/trading/position/${id}/stoploss`, { stop_loss: Number(slPrice) })

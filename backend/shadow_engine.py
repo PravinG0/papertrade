@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import uuid
 from datetime import datetime
 from typing import Any, Optional
@@ -48,8 +49,8 @@ def _empty_ledger() -> dict[str, Any]:
     return {
         "champion_capital": 1000000.0,
         "challenger_capital": 1000000.0,
-        "opportunities": [],   # bounded latest 250 recorded proposals (accepted + rejected)
-        "champion_trades": [], # bounded latest 250
+        "opportunities": [],   # retain all proposals
+        "champion_trades": [],
         "challenger_trades": [],
     }
 
@@ -58,13 +59,10 @@ async def _load_kv(session, key: str, default: dict[str, Any]) -> dict[str, Any]
     row = await session.get(AppKVModel, key)
     if not row or not row.value:
         return json.loads(json.dumps(default))
-    try:
-        data = json.loads(row.value)
-        if isinstance(data, dict):
-            return data
-    except (ValueError, TypeError):
-        pass
-    return json.loads(json.dumps(default))
+    data = json.loads(row.value)
+    if not isinstance(data,dict):
+        raise ValueError('Invalid stored research/risk data; refusing overwrite.')
+    return data
 
 
 async def _save_kv(session, key: str, data: dict[str, Any]) -> None:
@@ -122,7 +120,7 @@ def _wallet_stats(trades: list[dict[str, Any]], initial_capital: float = 1000000
     eq = initial_capital
     peak = initial_capital
     max_dd = 0.0
-    for t in closed:
+    for t in sorted(closed,key=lambda t: str(t.get("closed_at") or "")):
         eq += float(t.get("net_pnl") or 0)
         peak = max(peak, eq)
         max_dd = max(max_dd, peak - eq)
@@ -146,119 +144,113 @@ def _wallet_stats(trades: list[dict[str, Any]], initial_capital: float = 1000000
 
 
 async def record_debate_opportunity(user_id: Optional[int], session_obj: Any) -> None:
-    """Record accepted & rejected AI debate proposals for Shadow / Champion-vs-Challenger tracking."""
-    if user_id is None:
-        return
+    """Preserve every proposal; only create a hypothetical fill with verified live evidence."""
+    if user_id is None: return
+    from config import settings, get_session_bounds
+    from mcx_storage import edit
+    from adaptive_memory import parse_time
+    from angel_service import angel_service
+    from quant_engine import option_validation
+    original = getattr(session_obj,'original_judge_proposal',None) or {}
+    verdict = str(original.get('verdict') or getattr(session_obj,'original_judge_verdict',None) or 'NO_TRADE').upper()
+    quant = getattr(session_obj,'quantitative_validation',None) or {}
+    eligible = bool(quant.get('eligible')) and verdict in ('BUY CE','BUY PE')
+    opp = {'id':f'opp-{uuid.uuid4().hex[:10]}','debate_id':session_obj.id,'timestamp':session_obj.timestamp,
+           'symbol':session_obj.symbol,'original_verdict':verdict,'original_proposal':original,
+           'final_verdict':session_obj.judge.verdict,'challenger_eligible':eligible,'reasons':list(quant.get('reasons') or []),
+           'confidence':original.get('confidence'), 'regime':getattr(session_obj.market_snapshot,'market_regime','UNKNOWN')}
+    base=None
     try:
-        orig_verdict = str(
-            getattr(session_obj, "original_judge_verdict", None) or session_obj.judge.verdict or "NO_TRADE"
-        ).upper()
-        qv = getattr(session_obj, "quantitative_validation", None) or {}
-        chall_ok = bool(qv.get("eligible")) and orig_verdict in ("BUY CE", "BUY PE")
-        reasons = list(qv.get("reasons") or [])
-        opt_info = qv.get("option") or {}
-        entry = float(opt_info.get("entry_price") or session_obj.judge.entry_price or 0.0)
-        sl = float(session_obj.judge.stop_loss or 0.0)
-        tgt = float(session_obj.judge.target or 0.0)
-        qty = int(opt_info.get("quantity") or 65)
-        contract_sym = opt_info.get("symbol") or f"{session_obj.symbol}{int(session_obj.judge.recommended_strike or 0)}{orig_verdict[-2:] if orig_verdict in ('BUY CE', 'BUY PE') else ''}"
-
-        opp = {
-            "id": f"opp-{uuid.uuid4().hex[:10]}",
-            "debate_id": session_obj.id,
-            "timestamp": session_obj.timestamp,
-            "symbol": session_obj.symbol,
-            "original_verdict": orig_verdict,
-            "final_verdict": session_obj.judge.verdict,
-            "challenger_eligible": chall_ok,
-            "reasons": reasons[:6],
-            "contract": contract_sym,
-            "entry_price": round(entry, 2),
-            "stop_loss": round(sl, 2),
-            "target": round(tgt, 2),
-            "quantity": qty,
-            "confidence": int(session_obj.judge.confidence or 0),
-            "regime": getattr(session_obj.market_snapshot, "market_regime", "UNKNOWN"),
-        }
-
-        async with _user_lock(user_id):
-            async with async_session_factory() as db:
-                ledger = await _load_kv(db, f"shadow-ledger:{user_id}", _empty_ledger())
-                ledger["opportunities"] = ([opp] + ledger.get("opportunities", []))[:250]
-
-                if orig_verdict in ("BUY CE", "BUY PE") and 0 < sl < entry < tgt and qty > 0:
-                    base_trade = {
-                        "id": f"shd-{uuid.uuid4().hex[:10]}",
-                        "debate_id": session_obj.id,
-                        "symbol": contract_sym,
-                        "underlying": session_obj.symbol,
-                        "option_type": orig_verdict[-2:],
-                        "quantity": qty,
-                        "entry_price": round(entry, 2),
-                        "stop_loss": round(sl, 2),
-                        "target": round(tgt, 2),
-                        "status": "OPEN",
-                        "entered_at": datetime.now(IST).isoformat(),
-                        "net_pnl": 0.0,
-                        "charges": 0.0,
-                        "exit_reason": None,
-                        "exit_price": None,
-                    }
-                    # Champion tracks original AI BUY proposals (max 10 open)
-                    champ_open = sum(1 for t in ledger["champion_trades"] if t.get("status") == "OPEN")
-                    if champ_open < 10:
-                        ledger["champion_trades"] = ([dict(base_trade, engine="champion")] + ledger["champion_trades"])[:250]
-
-                    # Challenger tracks V6 quant-approved proposals only
-                    if chall_ok:
-                        chall_open = sum(1 for t in ledger["challenger_trades"] if t.get("status") == "OPEN")
-                        if chall_open < 10:
-                            ledger["challenger_trades"] = ([dict(base_trade, id=f"shd-{uuid.uuid4().hex[:10]}", engine="challenger")] + ledger["challenger_trades"])[:250]
-
-                await _save_kv(db, f"shadow-ledger:{user_id}", ledger)
-                await db.commit()
-    except Exception as exc:
-        logger.debug("Shadow opportunity record skipped: %s", exc)
+        if settings.NSE_SHADOW_ENABLED and verdict in ('BUY CE','BUY PE') and session_obj.symbol=='NIFTY':
+            now=datetime.now(IST); bounds=get_session_bounds(now); stamp=parse_time(session_obj.timestamp)
+            if not bounds or not bounds[0]<=now.time()<bounds[1] or not stamp or not 0<=(now-stamp).total_seconds()<=settings.QUANT_MAX_VERDICT_AGE_SECONDS:
+                raise ValueError('Snapshot or session not current')
+            expiry=session_obj.market_snapshot.option_expiry
+            strike=float(original['recommended_strike']); original_entry=float(original['entry_price'])
+            sl=float(original['stop_loss']); tgt=float(original['target'])
+            if not expiry or not 0<sl<original_entry<tgt: raise ValueError('Original risk geometry invalid')
+            quote=await angel_service.get_option_quote('NIFTY',strike,verdict[-2:],expiry=expiry)
+            if not quote or quote.get('expiry')!=expiry: raise ValueError('Exact option quote unavailable')
+            entry=float(quote['ask']); qty=int(quote['lot_size']); bid=float(quote['bid'])
+            if not 0<bid<=entry or not 0<sl<entry<tgt or qty<=0: raise ValueError('Fresh executable quote/risk invalid')
+            validation=option_validation(quote,entry,sl,tgt,qty,datetime.now(IST),lambda b,s:calculate_trade_charges(b,s)['total_charges'],settings.QUANT_MIN_NET_RR,settings.QUANT_MAX_SPREAD_PCT)
+            quote_stamp=parse_time(quote.get('exchange_timestamp'))
+            if not quote_stamp or not 0<=(datetime.now(IST)-quote_stamp).total_seconds()<=settings.BROKER_QUOTE_MAX_AGE_SECONDS: raise ValueError('Stale research quote')
+            base={'debate_id':session_obj.id,'symbol':quote['symbol'],'underlying':'NIFTY','option_type':verdict[-2:],
+                  'strike':strike,'expiry':expiry,'quantity':qty,'entry_price':entry,'stop_loss':sl,'target':tgt,
+                  'status':'OPEN','entered_at':datetime.now(IST).isoformat(),'net_pnl':0.,'charges':0.,'exit_reason':None,
+                  'exit_price':None,'verified_entry':True,'entry_quote_timestamp':quote_stamp.isoformat()}
+            opp.update(contract=base['symbol'],entry_price=entry,stop_loss=sl,target=tgt,quantity=qty,
+                       challenger_eligible=eligible and validation['eligible'],research_status='PRICED')
+        else: opp['research_status']='DISABLED_OR_NO_TRADE'
+    except (ValueError,TypeError,KeyError,OverflowError) as exc:
+        opp.update(research_status='UNPRICED',research_reason=str(exc))
+    async with edit(f'shadow-ledger:{user_id}',_empty_ledger) as ledger:
+        if any(o.get('debate_id')==session_obj.id for o in ledger.get('opportunities',[])): return
+        ledger.setdefault('opportunities',[]).insert(0,opp)
+        if base:
+            for strategy in ('champion','challenger'):
+                if strategy=='challenger' and not opp['challenger_eligible']: continue
+                rows=ledger.setdefault(strategy+'_trades',[])
+                active=[t for t in rows if t.get('status')=='OPEN']
+                capital=float(ledger.get(strategy+'_capital',1_000_000))+sum(float(t.get('net_pnl') or 0) for t in rows if t.get('status')=='CLOSED')
+                reserve=sum(float(t['entry_price'])*int(t['quantity']) for t in active)
+                if len(active)<10 and capital-reserve >= base['entry_price']*base['quantity']:
+                    rows.insert(0,{**base,'id':f'shd-{uuid.uuid4().hex[:10]}','engine':strategy})
 
 
-async def update_shadow_positions(user_id: int, quotes_by_symbol: dict[str, float]) -> int:
-    """Settle open shadow trades against genuine live quotes (never fabricated prices)."""
-    if not quotes_by_symbol:
-        return 0
-    settled = 0
-    async with _user_lock(user_id):
-        async with async_session_factory() as db:
-            ledger = await _load_kv(db, f"shadow-ledger:{user_id}", _empty_ledger())
-            now_str = datetime.now(IST).isoformat()
-            for bucket in ("champion_trades", "challenger_trades"):
-                for t in ledger.get(bucket, []):
-                    if t.get("status") != "OPEN":
-                        continue
-                    ltp = quotes_by_symbol.get(t.get("symbol"))
-                    if ltp is None or ltp <= 0:
-                        continue
-                    reason = None
-                    if ltp <= float(t["stop_loss"]):
-                        reason = "STOP_LOSS_HIT"
-                    elif ltp >= float(t["target"]):
-                        reason = "TARGET_HIT"
-                    if reason:
-                        qty = int(t["quantity"])
-                        buy_val = float(t["entry_price"]) * qty
-                        sell_val = float(ltp) * qty
-                        chg = float(calculate_trade_charges(buy_val, sell_val)["total_charges"])
-                        net = round((sell_val - buy_val) - chg, 2)
-                        t["status"] = "CLOSED"
-                        t["exit_price"] = round(float(ltp), 2)
-                        t["exit_reason"] = reason
-                        t["closed_at"] = now_str
-                        t["charges"] = round(chg, 2)
-                        t["net_pnl"] = net
-                        settled += 1
-            if settled:
-                await _save_kv(db, f"shadow-ledger:{user_id}", ledger)
-                await db.commit()
+async def update_shadow_positions(user_id: int, quotes_by_position: dict[str, float]) -> int:
+    """Settle verified research entries only. Legacy questionable fills remain untouched."""
+    from mcx_storage import edit
+    from config import get_session_bounds
+    from adaptive_memory import parse_time
+    if not quotes_by_position: return 0
+    now=datetime.now(IST); bounds=get_session_bounds(now)
+    if not bounds or not bounds[0]<=now.time()<bounds[1]: return 0
+    from datetime import timedelta
+    cutoff=datetime.combine(now.date(),bounds[1],IST)-timedelta(minutes=15)
+    settled=0
+    async with edit(f'shadow-ledger:{user_id}',_empty_ledger) as ledger:
+        for bucket in ('champion_trades','challenger_trades'):
+            for t in ledger.get(bucket,[]):
+                if t.get('status')!='OPEN' or not t.get('verified_entry'): continue
+                px=quotes_by_position.get(t['id'])
+                if px is None or not math.isfinite(px) or px<=0: continue
+                entered=parse_time(t.get('entered_at'))
+                if not entered: continue
+                reason=('SESSION_SQUAREOFF' if now>=cutoff or entered.date()<now.date() else
+                        'STOP_LOSS_HIT' if px<=float(t['stop_loss']) else 'TARGET_HIT' if px>=float(t['target']) else None)
+                if not reason: continue
+                qty=int(t['quantity']); buy=float(t['entry_price'])*qty; sell=px*qty
+                fee=float(calculate_trade_charges(buy,sell)['total_charges'])
+                t.update(status='CLOSED',exit_price=round(px,2),exit_reason=reason,closed_at=now.isoformat(),charges=fee,net_pnl=round(sell-buy-fee,2))
+                settled+=1
     return settled
+
+
+async def monitor_shadow_user(user_id):
+    from mcx_storage import read
+    from angel_service import angel_service
+    data=await read(f'shadow-ledger:{user_id}',_empty_ledger)
+    open_trades=[t for bucket in ('champion_trades','challenger_trades') for t in data.get(bucket,[]) if t.get('status')=='OPEN' and t.get('verified_entry')]
+    if not open_trades: return 0
+    # Same executable-quote service as primary positions, keyed to exact dated contracts.
+    prices=await angel_service.executable_prices(open_trades)
+    return await update_shadow_positions(user_id,prices)
+
+
+async def monitor_shadow_loop():
+    from mcx_storage import keys
+    from config import get_session_bounds
+    while True:
+        try:
+            now=datetime.now(IST); bounds=get_session_bounds(now)
+            if bounds and bounds[0]<=now.time()<bounds[1]:
+                for key in await keys('shadow-ledger:'):
+                    await monitor_shadow_user(int(key.split(':')[1]))
+        except asyncio.CancelledError: raise
+        except Exception: logger.exception('Shadow monitor cycle failed')
+        await asyncio.sleep(3)
 
 
 async def get_shadow_summary(user_id: Optional[int]) -> dict[str, Any]:
@@ -288,5 +280,8 @@ async def get_shadow_summary(user_id: Optional[int]) -> dict[str, Any]:
         "challenger": _wallet_stats(chall_trades, float(ledger.get("challenger_capital", 1000000.0))),
         "recent_opportunities": opps[:20],
         "recent_trades": (chall_trades[:10] + champ_trades[:10])[:20],
+        "legacy_unverified_count": sum(not t.get("verified_entry") for t in champ_trades+chall_trades),
+        "verified_champion": _wallet_stats([t for t in champ_trades if t.get("verified_entry")]),
+        "verified_challenger": _wallet_stats([t for t in chall_trades if t.get("verified_entry")]),
         "shared_debate_note": "Shared AI debate with independent Champion (original AI) and Challenger (V6 quant-validated) virtual research wallets. Isolated from primary paper wallet.",
     }

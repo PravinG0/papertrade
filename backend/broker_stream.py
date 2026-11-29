@@ -76,16 +76,18 @@ class BrokerStream:
         self.active=set()
         self.changed=asyncio.Event()
         self.priorities=set()
+        self.position_priorities={}
         self.last_pong=0.
         self.latency_samples=[]
         self.bars={}  # provisional observed OHLC only, never supplied to AI historical validation
 
-    def watch(self, pairs, persistent=False):
+    def watch(self, pairs, persistent=False, priority=False):
         now=time.time()
         for exchange,token in pairs:
             if exchange in EXCHANGE:
                 key=(exchange,str(token)); self.wanted[key]=now
                 if persistent: self.priorities.add(key)
+                if priority: self.position_priorities[key]=now
         self.ensure_running()
 
     def ensure_running(self):
@@ -95,7 +97,8 @@ class BrokerStream:
     def desired(self):
         now=time.time()
         self.wanted={k:v for k,v in self.wanted.items() if k in self.priorities or now-v<60}
-        ordered=sorted(self.wanted,key=lambda k:(k not in self.priorities,-self.wanted[k]))
+        self.position_priorities={k:v for k,v in self.position_priorities.items() if now-v<30}
+        ordered=sorted(self.wanted,key=lambda k:(k not in self.position_priorities,k not in self.priorities,-self.wanted[k]))
         return set(ordered[:self.limit])
 
     def get(self, exchange, token, max_age=3.):

@@ -1,7 +1,7 @@
 """Account-scoped SQLAlchemy persistence for adaptive memory and automatic trade guards."""
 from datetime import datetime, timedelta
 from sqlalchemy import select, func, or_
-from adaptive_memory import IST, build_memory, execution_rejection, object_json, trend_rejection
+from adaptive_memory import IST, build_memory, execution_rejection, object_json, trend_rejection, parse_time
 from config import settings
 from quant_engine import calibration_summary
 from database import (AppKVModel, DailyReportModel, PaperTradeModel, DebateRecordModel,
@@ -118,6 +118,25 @@ async def guard_auto_fill(db, user_id, order, now=None):
     max_conc = int(risk_cfg.get('max_concurrent_positions', 0) or 0)
     if max_conc > 0 and active_count >= max_conc:
         return f'Max concurrent positions ({max_conc}) reached.'
+
+    from risk_budget import long_risk, budget_rejection
+    active_rows = (await db.execute(select(PaperTradeModel).where(
+        PaperTradeModel.user_id==user_id, PaperTradeModel.status=='ACTIVE'))).scalars().all()
+    if any(r.side!='BUY' for r in active_rows):
+        return 'Existing short exposure cannot be safely budgeted.'
+    from paper_engine import calculate_trade_charges
+    try:
+        def cost(entry,stop,qty,underlying):
+            return long_risk(entry, stop, qty, lambda b,s: calculate_trade_charges(b,s,underlying=underlying)['total_charges'])
+        risk = cost(order['fill_price'], order.get('stop_loss'), order['quantity'], order['underlying'])
+        open_risk = sum(cost(r.entry_price, r.stop_loss, r.quantity, r.underlying) for r in active_rows)
+        target = float(order.get('target') or 0)
+        entry = float(order['fill_price']); qty = int(order['quantity'])
+        reward = (target-entry)*qty - calculate_trade_charges(entry*qty,target*qty,underlying=order['underlying'])['total_charges']
+        rejection = budget_rejection(risk_cfg,risk,open_risk,daily_pnl,reward,order.get('confidence'))
+        if rejection: return rejection
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return 'Risk inputs missing or invalid; automatic fill blocked.'
 
     streak_limit = int(risk_cfg.get('max_consecutive_losses', 0) or 0)
     streak_cd = int(risk_cfg.get('loss_streak_cooldown_minutes', 45) or 0)

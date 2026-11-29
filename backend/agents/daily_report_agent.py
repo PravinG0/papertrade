@@ -43,6 +43,8 @@ from database import (
     ist_now_str,
 )
 
+from gemini_gateway import generate as generate_gemini
+
 logger = logging.getLogger("daily_report_agent")
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -395,8 +397,7 @@ class DailyReportAgent:
         for model_name in models_to_try:
             try:
                 response = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._client.models.generate_content,
+                    generate_gemini(self._client,
                         model=model_name,
                         contents=user_prompt,
                         config=genai_types.GenerateContentConfig(

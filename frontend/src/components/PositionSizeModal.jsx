@@ -87,9 +87,9 @@ export default function PositionSizeModal({
                 className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-ink font-bold focus:outline-none focus:border-cyan-500"
               >
                 <option value="NIFTY">NIFTY 50 (Lot 25)</option>
-                <option value="BANKNIFTY">BANK NIFTY (Lot 15)</option>
-                <option value="FINNIFTY">FINNIFTY (Lot 25)</option>
-                <option value="SENSEX">SENSEX (Lot 10)</option>
+
+
+
               </select>
             </div>
 

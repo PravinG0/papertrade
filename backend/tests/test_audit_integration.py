@@ -26,7 +26,10 @@ def order(**kw):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side,exit_price',[('BUY',90),('BUY',110),('SELL',90),('SELL',110)])
-async def test_net_cash_conservation_after_exit(side,exit_price):
+async def test_net_cash_conservation_after_exit(side,exit_price,monkeypatch):
+    from config import settings
+    if side == 'SELL':
+        monkeypatch.setattr(settings, 'ALLOW_SHORT_OPTIONS', True)
     uid=await create_user();e=PaperEngine();await e.reset_portfolio(user_id=uid)
     f=await e.place_order(order(side=side),uid,enforce_hours=False)
     assert f['status']=='EXECUTED'
@@ -133,9 +136,11 @@ async def test_account_schedulers_have_separate_status_and_state(monkeypatch):
     registry=SchedulerRegistry()
     try:
         await registry.start(user_id=a,symbol='NIFTY',immediate=False)
-        await registry.start(user_id=b,symbol='BANKNIFTY',immediate=False)
+        await registry.start(user_id=b,symbol='NIFTY',immediate=False,interval_minutes=10)
+        with pytest.raises(ValueError):
+            await registry.start(user_id=b,symbol='BANKNIFTY',immediate=False)
         assert registry.get_status(a)['symbol']=='NIFTY'
-        assert registry.get_status(b)['symbol']=='BANKNIFTY'
+        assert registry.get_status(b)['interval_minutes']==10
         assert not registry.get_status(None)['is_running']
         await registry.stop(a)
         assert not registry.get_status(a)['is_running'] and registry.get_status(b)['is_running']

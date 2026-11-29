@@ -2,11 +2,9 @@ import React from 'react';
 import { Activity, Layers, Calendar, LineChart, Droplet } from 'lucide-react';
 
 const ITEMS = [
-  { id: 'terminal', label: 'Terminal', icon: Activity },
-  { id: 'oi', label: 'Analysis', icon: Layers },
+  { id: 'terminal', label: 'NIFTY 50', icon: Activity },
   { id: 'pnl', label: 'Journal', icon: Calendar },
-  { id: 'mcx', label: 'MCX', icon: Droplet },
-  { id: 'payoff', label: 'Strategy', icon: LineChart },
+  { id: 'mcx', label: 'Crude Oil', icon: Droplet },
 ];
 
 /** Phone-only tab bar fixed to the bottom of the screen (thumb reach). */
@@ -17,7 +15,7 @@ export default function BottomNav({ activeTab, setActiveTab, positionsCount = 0 
       style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
       aria-label="Main navigation"
     >
-      <ul className="grid grid-cols-5">
+      <ul className="grid grid-cols-3">
         {ITEMS.map(({ id, label, icon: Icon }) => {
           const active = activeTab === id;
           return (

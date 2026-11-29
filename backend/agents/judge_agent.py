@@ -29,6 +29,8 @@ from debate_schemas import (
     MarketSnapshot,
 )
 
+from gemini_gateway import generate as generate_gemini
+
 logger = logging.getLogger("judge_agent")
 
 _JUDGE_SYSTEM_PROMPT = """\
@@ -95,8 +97,7 @@ class JudgeAgent:
             for model_name in models_to_try:
                 try:
                     response = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            self._client.models.generate_content,
+                        generate_gemini(self._client,
                             model=model_name,
                             contents=user_prompt,
                             config=genai_types.GenerateContentConfig(

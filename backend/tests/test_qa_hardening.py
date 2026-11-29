@@ -312,8 +312,13 @@ async def test_qa21_qa22_qa23_and_http_endpoints():
     # Place BUY and SELL orders (QA-23)
     f_buy = await pe.place_order(_sample_order(side="BUY"), user_id=user.id, enforce_hours=False)
     await pe.exit_position(f_buy["position_id"], exit_price=110.0, user_id=user.id)
-    f_sell = await pe.place_order(_sample_order(side="SELL", option_type="PE"), user_id=user.id, enforce_hours=False)
-    await pe.exit_position(f_sell["position_id"], exit_price=125.0, user_id=user.id)  # loss on SELL
+    prev_short = settings.ALLOW_SHORT_OPTIONS
+    try:
+        settings.ALLOW_SHORT_OPTIONS = True
+        f_sell = await pe.place_order(_sample_order(side="SELL", option_type="PE"), user_id=user.id, enforce_hours=False)
+        await pe.exit_position(f_sell["position_id"], exit_price=125.0, user_id=user.id)  # loss on SELL
+    finally:
+        settings.ALLOW_SHORT_OPTIONS = prev_short
 
     # QA-23 long-only enforcement
     prev_short = settings.ALLOW_SHORT_OPTIONS

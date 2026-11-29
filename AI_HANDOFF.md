@@ -25,3 +25,12 @@
   - `MCX_OPTION_FUTURE_MAP={"2026-12-16":"CRUDEOIL18DEC26FUT","2027-01-15":"CRUDEOIL19JAN27FUT","2027-02-17":"CRUDEOIL19FEB27FUT"}`
   - `MCX_SPECIFICATIONS_VERIFIED=true`, `MCX_CALENDAR_VERIFIED=true`, `MCX_SHADOW_ENABLED=true` (while keeping `MCX_AUTO_EXECUTION_ENABLED=false`).
 - **Remaining Limitations:** Render Free can sleep on HTTP inactivity (outbound WS does not prevent spin-down); `scikit-learn` optional for offline `research_ml.py`; live NSE session auto-execution validation pending next NSE open (`09:15–15:30 IST`).
+
+---
+## V6.2 Stability Merge (`backup-pre-v62` rollback checkpoint)
+- **Merged V6.2 stability candidate** onto `main` while preserving all post-V6.1 production fixes (`3ee403e`, `bce2903`, `c47652c`, `bf279b9` after-hours closing prices).
+- **Active instruments:** Restricted new NSE analysis/orders/replay/schedulers to `NIFTY` 50 (`MCX` remains `CRUDEOIL`). Removed `OI & Greeks`, `Strategy Payoff`, quick scalper, hardcoded-lot calculator, and portfolio reset from active UI; retained backend OI/Greeks for AI agents.
+- **Safety & Quotas:** Added `api_quota.py` (`_broker_post` gateway + `/api/broker/quota` + `BrokerQuotaPanel.jsx`), `gemini_gateway.py`, `order_integrity.py` (request idempotency & audit), `risk_budget.py`, `CLOUD_PRODUCTION` DB/short-option/auto-execution gates (`V62_AUTO_EXECUTION_VERIFIED=false`).
+- **Fixes during merge:** Fixed `HTTP_403` retry loop in `angel_service.py` so rate-limit penalties preserve `HTTP_403` instead of raising `QuotaExceeded`; updated `OptionChain.jsx` badge to show `Market Closed · Closing Prices` when `data_source === 'closed'`.
+- **Verified offline tests:** `423 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `28 passed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,597` modules) passed.
+- **Rollback:** `git checkout backup-pre-v62` (pre-V6.2 commit `bf279b9`). No production DB migrations or wallet resets applied.

@@ -73,13 +73,13 @@ async def test_end_to_end_positions_and_reports():
     # 3. Place a 2nd trade hitting Stop-Loss
     order2 = await paper_engine.place_order(
         {
-            "symbol": "BANKNIFTY52000PE",
-            "underlying": "BANKNIFTY",
-            "strike": 52000,
+            "symbol": "NIFTY24950PE",
+            "underlying": "NIFTY",
+            "strike": 24950,
             "option_type": "PE",
             "side": "BUY",
             "order_type": "MARKET",
-            "quantity": 30,
+            "quantity": 65,
             "price": 200.0,
             "stop_loss": 170.0,
             "target": 260.0
@@ -89,7 +89,7 @@ async def test_end_to_end_positions_and_reports():
     )
 
     # Simulate price movement hitting SL (LTP drops to 165.0)
-    await paper_engine.update_market_prices({"BANKNIFTY52000PE": 165.0})
+    await paper_engine.update_market_prices({"NIFTY24950PE": 165.0})
 
     state = await paper_engine.get_state(user_id=uid)
     assert len(state["positions"]) == 0

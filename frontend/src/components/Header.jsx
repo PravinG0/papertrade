@@ -29,7 +29,6 @@ export default function Header({
   feedInfo = { source: 'live', marketOpen: true },
   activeTab = 'terminal',
   setActiveTab = () => {},
-  onResetPortfolio = () => {},
   onOpenReplay = () => {},
   onOpenCalculator = () => {},
   onOpenShortcuts = () => {},
@@ -167,9 +166,6 @@ export default function Header({
         {/* Center Live Indices Ribbon */}
         <div className="header-tickers-desktop hidden lg:flex items-center gap-2.5">
           {renderTicker('NIFTY', 'NIFTY 50', 24980)}
-          {renderTicker('BANKNIFTY', 'BANK NIFTY', 52140)}
-          {renderTicker('FINNIFTY', 'FINNIFTY', 24450)}
-          {renderTicker('SENSEX', 'SENSEX', 81650)}
         </div>
 
         {/* Right Wallet & Actions */}
@@ -218,16 +214,6 @@ export default function Header({
             <span className="hidden sm:inline">Daily Report</span>
           </button>
 
-          {/* Calculator Tool Button */}
-          <button
-            onClick={onOpenCalculator}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-ink transition-colors border border-slate-700 flex items-center gap-1.5 text-xs font-medium"
-            title="Position Size & Risk Calculator"
-          >
-            <Calculator size={13} className="text-cyan-400" />
-            <span className="hidden sm:inline">Calc</span>
-          </button>
-
           {/* Shortcuts Guide Button */}
           <button
             onClick={onOpenShortcuts}
@@ -246,15 +232,6 @@ export default function Header({
             {isMuted ? <VolumeX size={14} className="text-slate-500" /> : <Volume2 size={14} className="text-cyan-400" />}
           </button>
 
-          {/* Reset Portfolio Button */}
-          <button
-            onClick={onResetPortfolio}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-ink transition-colors border border-slate-700 flex items-center gap-1.5 text-xs font-medium"
-            title="Reset Portfolio to ₹10,00,000"
-          >
-            <RotateCcw size={13} className="text-amber-400" />
-            <span className="hidden sm:inline">Reset</span>
-          </button>
 
           {/* User Auth Profile / Sign In */}
           {isAuthenticated && user ? (
@@ -346,9 +323,6 @@ export default function Header({
       {/* Mobile Live Indices Ribbon (< lg screens) */}
       <div className="header-tickers-mobile flex lg:hidden items-center gap-2 px-3 py-1 bg-[#eef1f6] border-t border-slate-800/60 overflow-x-auto scrollbar-none text-xs">
         {renderTicker('NIFTY', 'NIFTY 50', 24980)}
-        {renderTicker('BANKNIFTY', 'BANK NIFTY', 52140)}
-        {renderTicker('FINNIFTY', 'FINNIFTY', 24450)}
-        {renderTicker('SENSEX', 'SENSEX', 81650)}
       </div>
 
       {/* Sub-bar: Navigation Tabs & Mobile Ticker */}
@@ -363,20 +337,9 @@ export default function Header({
             }`}
           >
             <Activity size={14} />
-            <span>Terminal</span>
+            <span>NIFTY 50</span>
           </button>
 
-          <button
-            onClick={() => setActiveTab('oi')}
-            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-              activeTab === 'oi'
-                ? 'bg-cyan-600 text-white shadow-lg shadow-cyan-900/40'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
-            }`}
-          >
-            <Layers size={14} />
-            <span>OI & Greeks</span>
-          </button>
 
           <button
             onClick={() => setActiveTab('pnl')}
@@ -390,18 +353,7 @@ export default function Header({
             <span>P&L Journal</span>
           </button>
 
-          <button onClick={() => setActiveTab('mcx')} className={`px-3 py-1.5 rounded-lg font-semibold ${activeTab === 'mcx' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'}`}>MCX</button>
-          <button
-            onClick={() => setActiveTab('payoff')}
-            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-              activeTab === 'payoff'
-                ? 'bg-cyan-600 text-white shadow-lg shadow-cyan-900/40'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
-            }`}
-          >
-            <Layers size={14} />
-            <span>Strategy Payoff</span>
-          </button>
+          <button onClick={() => setActiveTab('mcx')} className={`px-3 py-1.5 rounded-lg font-semibold ${activeTab === 'mcx' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'}`}>MCX Crude Oil</button>
 
         </div>
 

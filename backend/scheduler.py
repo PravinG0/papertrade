@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
 
-from config import get_session_bounds, normalize_index_symbol, settings, is_trading_day
+from config import require_active_index, get_session_bounds, normalize_index_symbol, settings, is_trading_day
 from database import AppKVModel, async_session_factory
 from debate_engine import debate_engine
 from paper_engine import paper_engine
@@ -170,6 +170,7 @@ class DebateScheduler:
         immediate: bool = True,
     ) -> dict:
         """Start or restart the auto-debate background loop."""
+        symbol = require_active_index(symbol)
         async with self._lock:
             if self.is_running and self.user_id != user_id:
                 raise PermissionError("Auto-debate is already running for another account.")
@@ -358,8 +359,9 @@ class DebateScheduler:
             return await skip(f"confidence {conf}/10 below {MIN_CONFIDENCE_PCT // 10}/10")
 
         now = datetime.now(IST)
-        if (now.hour, now.minute) >= NO_NEW_ENTRY_AFTER and not settings.ALLOW_OFFHOURS_TRADING:
-            return await skip("no new entries after 15:00 IST")
+        bounds = get_session_bounds(now)
+        if not settings.ALLOW_OFFHOURS_TRADING and (not bounds or now >= datetime.combine(now.date(), bounds[1], tzinfo=IST)-timedelta(minutes=30)):
+            return await skip("session entry cutoff reached")
 
         for pos in list(paper_engine.active_positions.values()):
             if pos.get("user_id") == self.user_id and pos.get("underlying") == session.symbol:

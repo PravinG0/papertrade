@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   X,
   ArrowUpRight,
@@ -27,7 +27,7 @@ export default function OrderModal({
     ltp = 100,
     bid = 99.5,
     ask = 100.5,
-    lotSize = symbol === 'BANKNIFTY' ? 30 : symbol === 'SENSEX' ? 20 : 65,
+    lotSize = null,
     expiry = null,
   } = orderData;
   const marketOpen = orderData.marketOpen;
@@ -38,10 +38,11 @@ export default function OrderModal({
   const [targetPrice, setTargetPrice] = useState('');
   const [stopLossPrice, setStopLossPrice] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const attempt = useRef({ signature: null, id: null });
   const [error, setError] = useState(null);
 
   const totalQty = lots * lotSize;
-  const executionPrice = orderType === 'MARKET' ? ltp : (Number(limitPrice) || ltp);
+  const executionPrice = orderType === 'MARKET' ? (side === 'BUY' ? ask : bid) : (Number(limitPrice) || ltp);
   const estimatedMargin = Math.round(totalQty * executionPrice * 100) / 100;
   const hasSufficientMargin = availableCash >= estimatedMargin;
 
@@ -66,6 +67,10 @@ export default function OrderModal({
       return;
     }
 
+    if (!Number.isInteger(Number(lotSize)) || Number(lotSize) <= 0) {
+      setError('Contract lot size unavailable; refresh the option chain.');
+      return;
+    }
     if (!hasSufficientMargin) {
       setError('Insufficient virtual capital margin available.');
       return;
@@ -73,7 +78,7 @@ export default function OrderModal({
 
     setSubmitting(true);
     try {
-      await onSubmitOrder({
+      const payload = {
         symbol: `${symbol} ${strike} ${optionType}`,
         index_symbol: symbol,
         underlying: symbol,
@@ -84,10 +89,14 @@ export default function OrderModal({
         order_type: orderType,
         lots,
         quantity: totalQty,
-        price: orderType === 'MARKET' ? ltp : Number(limitPrice),
+        price: orderType === 'MARKET' ? executionPrice : Number(limitPrice),
+        trigger_price: orderType === 'SL' ? Number(limitPrice) : 0,
         target: targetPrice ? Number(targetPrice) : null,
         stop_loss: stopLossPrice ? Number(stopLossPrice) : null,
-      });
+      };
+      const signature = JSON.stringify(payload);
+      if (attempt.current.signature !== signature) attempt.current = {signature, id: crypto.randomUUID()};
+      await onSubmitOrder({...payload, request_id: attempt.current.id});
       onClose();
     } catch (err) {
       setError(err?.response?.data?.detail || err.message || 'Failed to place order');

@@ -85,7 +85,7 @@ export default function OptionChain({
   };
 
   const lotSize =
-    chainMeta.lot_size || (selectedIndex === 'BANKNIFTY' ? 30 : selectedIndex === 'SENSEX' ? 20 : 65);
+    Number(chainMeta.lot_size) || null;
   const strikeStep = selectedIndex === 'BANKNIFTY' || selectedIndex === 'SENSEX' ? 100 : 50;
 
   // Load available expiries
@@ -192,9 +192,9 @@ export default function OptionChain({
           <div className="flex items-center bg-slate-900 p-0.5 rounded-lg border border-slate-800">
             {[
               { id: 'NIFTY', label: 'NIFTY 50' },
-              { id: 'BANKNIFTY', label: 'BANK NIFTY' },
-              { id: 'FINNIFTY', label: 'FINNIFTY' },
-              { id: 'SENSEX', label: 'SENSEX' },
+
+
+
             ].map((idx) => (
               <button
                 key={idx.id}
@@ -230,9 +230,17 @@ export default function OptionChain({
           {chainMeta.data_source && chainMeta.data_source !== 'live' && (
             <div
               className="flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wide bg-amber-950/70 border border-amber-600/60 text-amber-300"
-              title="These prices are simulated, not real Angel One quotes. They will NOT match your broker."
+              title={
+                chainMeta.data_source === 'closed'
+                  ? 'NSE market is closed. Displaying last Angel One closing quotes (trading disabled until market opens).'
+                  : 'These prices are simulated, not real Angel One quotes. They will NOT match your broker.'
+              }
             >
-              ⚠ {chainMeta.data_source === 'offline' ? 'Offline demo data' : 'Simulated prices'}
+              {chainMeta.data_source === 'closed'
+                ? '● Market Closed · Closing Prices'
+                : chainMeta.data_source === 'offline'
+                  ? '⚠ Offline demo data'
+                  : '⚠ Simulated prices'}
             </div>
           )}
           {chainMeta.data_source === 'live' && (

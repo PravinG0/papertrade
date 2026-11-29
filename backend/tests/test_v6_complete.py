@@ -36,18 +36,49 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 @pytest.mark.asyncio
-async def test_shadow_trading_and_champion_vs_challenger_isolation():
+async def test_shadow_trading_and_champion_vs_challenger_isolation(monkeypatch):
+    from datetime import datetime, time as dtime, timedelta
+    from zoneinfo import ZoneInfo
+    from config import settings
+    import config as cfg
+    from angel_service import angel_service
+    from mcx_storage import read
+
+    IST = ZoneInfo("Asia/Kolkata")
+    now_dt = datetime.now(IST)
+    monkeypatch.setattr(settings, "NSE_SHADOW_ENABLED", True)
+    monkeypatch.setattr(cfg, "get_session_bounds", lambda _dt=None: (dtime(0, 0), dtime(23, 59)))
+
+    async def fake_option_quote(underlying, strike, option_type, expiry=None):
+        px = 150.0 if option_type == "CE" else 140.0
+        return {
+            "symbol": f"NIFTY01DEC26{int(strike)}{option_type}",
+            "expiry": expiry,
+            "ltp": px,
+            "bid": px - 0.5,
+            "ask": px,
+            "lot_size": 65,
+            "exchange_timestamp": now_dt.isoformat(),
+        }
+
+    monkeypatch.setattr(angel_service, "get_option_quote", fake_option_quote)
     await init_db()
     uid = 901
+    from database import AppKVModel, async_session_factory
+    from sqlalchemy import delete as sa_delete
+    async with async_session_factory() as s:
+        await s.execute(sa_delete(AppKVModel).where(AppKVModel.key == f"shadow-ledger:{uid}"))
+        await s.commit()
 
     # 1. Accepted V6 proposal -> opens in BOTH Champion & Challenger
     accepted_sess = SimpleNamespace(
         id="deb-v6-acc",
-        timestamp="2026-11-27 10:00:00 IST",
+        timestamp=now_dt.isoformat(),
         symbol="NIFTY",
         original_judge_verdict="BUY CE",
+        original_judge_proposal={"verdict": "BUY CE", "confidence": 9, "recommended_strike": 25800.0, "entry_price": 150.0, "stop_loss": 130.0, "target": 190.0},
         judge=SimpleNamespace(verdict="BUY CE", confidence=9, recommended_strike=25800.0, entry_price=150.0, stop_loss=130.0, target=190.0),
-        market_snapshot=SimpleNamespace(market_regime="BULL_TREND"),
+        market_snapshot=SimpleNamespace(market_regime="BULL_TREND", option_expiry="2026-12-01"),
         quantitative_validation={
             "eligible": True,
             "reasons": [],
@@ -59,11 +90,12 @@ async def test_shadow_trading_and_champion_vs_challenger_isolation():
     # 2. Rejected V6 proposal -> opens in Champion ONLY, recorded as rejected for Challenger
     rejected_sess = SimpleNamespace(
         id="deb-v6-rej",
-        timestamp="2026-11-27 10:15:00 IST",
+        timestamp=now_dt.isoformat(),
         symbol="NIFTY",
         original_judge_verdict="BUY PE",
+        original_judge_proposal={"verdict": "BUY PE", "confidence": 7, "recommended_strike": 25800.0, "entry_price": 140.0, "stop_loss": 125.0, "target": 160.0},
         judge=SimpleNamespace(verdict="NO_TRADE", confidence=7, recommended_strike=25800.0, entry_price=140.0, stop_loss=125.0, target=160.0),
-        market_snapshot=SimpleNamespace(market_regime="RANGE_OR_TRANSITION"),
+        market_snapshot=SimpleNamespace(market_regime="RANGE_OR_TRANSITION", option_expiry="2026-12-01"),
         quantitative_validation={
             "eligible": False,
             "reasons": ["15m timeframe disagrees"],
@@ -79,8 +111,14 @@ async def test_shadow_trading_and_champion_vs_challenger_isolation():
     assert summary["champion"]["open_count"] == 2
     assert summary["challenger"]["open_count"] == 1
 
+    ledger = await read(f"shadow-ledger:{uid}", dict)
+    quotes_by_pos = {}
+    for bucket in ("champion_trades", "challenger_trades"):
+        for t in ledger.get(bucket, []):
+            quotes_by_pos[t["id"]] = 192.0 if t["option_type"] == "CE" else 120.0
+
     # Settle Challenger CE at target (190) and Champion PE at stop loss (120)
-    settled = await update_shadow_positions(uid, {"NIFTY01DEC2625800CE": 192.0, "NIFTY01DEC2625800PE": 120.0})
+    settled = await update_shadow_positions(uid, quotes_by_pos)
     assert settled == 3  # CE in both wallets + PE in Champion
 
     after = await get_shadow_summary(uid)

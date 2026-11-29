@@ -199,7 +199,8 @@ async def get_mcx_paper_state(user_id: int, *, ledger="paper") -> dict:
     from mcx_storage import read
     data = await read(ledger_key(user_id, ledger), _empty_mcx_ledger)
     now = datetime.now(IST)
-    positions = [{**p, 'exit_due':position_due(p,now)} for p in data.get("positions", [])]
+    from adaptive_memory import parse_time
+    positions = [{**p, 'exit_due':position_due(p,now), 'quote_stale': not (parse_time(p.get('last_monitored_at')) and 0<=(now-parse_time(p.get('last_monitored_at'))).total_seconds()<=10)} for p in data.get("positions", [])]
     trades = data.get("trades", [])
     realized = round(sum(float(t.get("net_pnl") or 0) for t in trades), 2)
     unrealized = round(sum(float(p.get("unrealized_pnl") or 0) for p in positions), 2)
@@ -276,6 +277,7 @@ async def place_mcx_paper_order(
             "source": "AI" if debate_id else "MANUAL",
         }
         data["cash_balance"] = round(cash - cost, 2)
+        data.setdefault('wallet_events',[]).append({'position_id':pos['id'],'event':'ENTRY','cash_before':cash,'cash_after':data['cash_balance'],'cash_delta':-cost,'timestamp':pos['entered_at']})
         data.setdefault("positions", []).insert(0, pos)
     return {"status": "FILLED", "position": pos, "cash_balance": data["cash_balance"]}
 
@@ -308,7 +310,9 @@ async def settle_mcx_positions(user_id: int, quotes_by_token: dict[str, float], 
             if reason:
                 chg = calculate_mcx_charges(buy_val, sell_val)["total_charges"]
                 net = round((sell_val - buy_val) - chg, 2)
-                data["cash_balance"] = round(float(data.get("cash_balance", 0)) + sell_val - chg, 2)
+                before=float(data.get('cash_balance',0))
+                data["cash_balance"] = round(before + sell_val - chg, 2)
+                data.setdefault('wallet_events',[]).append({'position_id':p['id'],'event':'EXIT','cash_before':before,'cash_after':data['cash_balance'],'cash_delta':round(sell_val-chg,2),'timestamp':now.isoformat(),'charges':chg,'net_pnl':net,'reason':reason})
                 closed = {**p, "status": "CLOSED", "exit_price": round(float(ltp), 2), "exit_reason": reason,
                           "charges": chg, "net_pnl": net, "closed_at": now.isoformat()}
                 data.setdefault("trades", []).insert(0, closed)

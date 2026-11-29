@@ -103,6 +103,8 @@ def normalize_database_url(url: str) -> str:
 
 DATABASE_URL_NORMALIZED = normalize_database_url(settings.DATABASE_URL)
 is_sqlite = DATABASE_URL_NORMALIZED.startswith("sqlite")
+if settings.CLOUD_PRODUCTION and not DATABASE_URL_NORMALIZED.startswith("postgresql+asyncpg://"):
+    raise RuntimeError("Cloud production requires a PostgreSQL DATABASE_URL; SQLite fallback is forbidden.")
 
 engine_kwargs: dict[str, Any] = {
     "echo": False,
@@ -473,6 +475,20 @@ class DailyReportModel(Base):
 async def init_db() -> None:
     """Create missing database tables and apply strictly additive columns/indexes."""
     import os
+    if settings.CLOUD_PRODUCTION and os.getenv('ALLOW_APPROVED_SCHEMA_MIGRATION','').lower() != 'true':
+        from sqlalchemy import inspect
+        def verify(conn):
+            inspector=inspect(conn)
+            for table in Base.metadata.sorted_tables:
+                if not inspector.has_table(table.name):
+                    raise RuntimeError(f'Production table missing: {table.name}; approved migration required')
+                actual={col['name'] for col in inspector.get_columns(table.name)}
+                missing=set(table.columns.keys())-actual
+                if missing: raise RuntimeError(f'Production schema missing {table.name}: {sorted(missing)}; approved migration required')
+        async with engine.connect() as conn:
+            await conn.run_sync(verify)
+        logger.info('Production schema verified without DDL')
+        return
     if os.getenv("SKIP_DB_INIT", "").strip().lower() in ("1", "true", "yes"):
         logger.info("SKIP_DB_INIT set; skipping automatic DDL on startup.")
         return

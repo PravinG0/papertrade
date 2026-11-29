@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from agents import BearAgent, BullAgent, JudgeAgent
 from angel_service import angel_service
-from config import INDEX_CONFIG, get_index_spec, normalize_index_symbol, settings
+from config import require_active_index, INDEX_CONFIG, get_index_spec, normalize_index_symbol, settings
 from debate_schemas import (
     BearAgentOutput,
     BullAgentOutput,
@@ -459,7 +459,7 @@ class DebateEngine:
 
     async def run_debate(self, symbol: str = "NIFTY", user_id: Optional[int] = None) -> DebateSession:
         """Execute full three-agent debate sequence: Bull -> Bear -> Judge."""
-        sym = normalize_index_symbol(symbol)
+        sym = require_active_index(symbol)
         logger.info("Starting AI Debate round for %s", sym)
 
         # 1. Ingest market snapshot
@@ -630,7 +630,8 @@ class DebateEngine:
             raise ValueError("This debate verdict was already executed.")
 
         judge = session.judge
-        if auto and not settings.V6_AUTO_EXECUTION_ENABLED:
+        from config import automatic_execution_verified
+        if auto and not (settings.V6_AUTO_EXECUTION_ENABLED and automatic_execution_verified()):
             raise ValueError("V6 automatic execution is paused until broker and database acceptance tests pass.")
         if auto and not angel_service.is_configured():
             raise ValueError("Automatic trading requires a configured live market feed.")

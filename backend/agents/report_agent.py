@@ -26,6 +26,8 @@ from config import gemini_candidate_models, get_index_spec, normalize_index_symb
 from database import DailyReportModel, DebateRecordModel, PaperTradeModel, async_session_factory
 from paper_engine import paper_engine
 
+from gemini_gateway import generate as generate_gemini
+
 logger = logging.getLogger("report_agent")
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -364,7 +366,7 @@ class ReportAgent:
             for model_name in models_to_try:
                 try:
                     response = await asyncio.wait_for(
-                        self._client.aio.models.generate_content(
+                        generate_gemini(self._client,
                             model=model_name,
                             contents=prompt,
                             config=genai_types.GenerateContentConfig(

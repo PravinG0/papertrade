@@ -41,10 +41,12 @@ class Settings(BaseSettings):
     BROKER_REST_FALLBACK: bool = Field(default=True)
     BROKER_STREAM_MAX_SUBSCRIPTIONS: int = Field(default=300, ge=10, le=1000)
     BROKER_QUOTE_MAX_AGE_SECONDS: float = Field(default=10.0, gt=0, le=30)
+    V62_AUTO_EXECUTION_VERIFIED: bool = Field(default=False)
     V6_AUTO_EXECUTION_ENABLED: bool = Field(default=False)
     MCX_RESEARCH_ENABLED: bool = Field(default=True)
     MCX_AUTO_EXECUTION_ENABLED: bool = Field(default=False)
     MCX_SHADOW_ENABLED: bool = Field(default=False)
+    NSE_SHADOW_ENABLED: bool = Field(default=False)
     MCX_SPECIFICATIONS_VERIFIED: bool = Field(default=False)
     MCX_CALENDAR_VERIFIED: bool = Field(default=False)
     MCX_HISTORICAL_SESSIONS: str = Field(default="")
@@ -106,6 +108,9 @@ class Settings(BaseSettings):
 
     # ── Gemini AI Configuration ──────────────────────────────────────────
     GEMINI_API_KEY: str = Field(default="")
+    GEMINI_MAX_REQUESTS_PER_MINUTE: int = Field(default=8, ge=1)
+    GEMINI_MAX_REQUESTS_PER_DAY: int = Field(default=300, ge=1)
+    GEMINI_MAX_CONCURRENT: int = Field(default=2, ge=1)
     GEMINI_MODEL: str = Field(default="gemini-3.8-flash")
 
     # Adaptive paper-trading memory and hard risk rules
@@ -128,7 +133,8 @@ class Settings(BaseSettings):
     # ── Testing switch: allow opening trades outside 09:15-15:15 IST (disables auto square-off) ──
     ALLOW_OFFHOURS_TRADING: bool = Field(default=False)
     ALLOW_SIMULATED_TRADING: bool = Field(default=False)
-    ALLOW_SHORT_OPTIONS: bool = Field(default=True)
+    ALLOW_SHORT_OPTIONS: bool = Field(default=False)
+    CLOUD_PRODUCTION: bool = Field(default=os.getenv("RENDER", "").lower() == "true")
 
     # ── Scrip Master Cache Path ───────────────────────────────────────────
     SCRIP_CACHE_PATH: str = Field(
@@ -137,6 +143,12 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+if settings.CLOUD_PRODUCTION and (settings.ALLOW_OFFHOURS_TRADING or settings.ALLOW_SIMULATED_TRADING):
+    raise RuntimeError('Cloud production cannot enable off-hours or simulated trading.')
+
+def automatic_execution_verified():
+    return not settings.CLOUD_PRODUCTION or settings.V62_AUTO_EXECUTION_VERIFIED
+
 
 # The repo is public, so the built-in default JWT secret is public too: anyone could forge a login
 # token for any user. If JWT_SECRET_KEY was not set to something private, derive a stable secret
@@ -212,6 +224,14 @@ INDEX_CONFIG: dict[str, dict[str, Any]] = {
         "tick_size": 0.05,
     },
 }
+
+ACTIVE_INDEX_SYMBOLS = ("NIFTY",)
+
+def require_active_index(symbol: str) -> str:
+    clean = str(symbol or "NIFTY").strip().upper()
+    if clean not in ("NIFTY", "NIFTY 50", "NIFTY50", "^NSEI", "%5ENSEI"):
+        raise ValueError("Only NIFTY 50 is enabled for new NSE analysis and orders.")
+    return "NIFTY"
 
 # Alias resolution mapping
 SYMBOL_ALIASES: dict[str, str] = {

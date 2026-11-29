@@ -1,5 +1,8 @@
 """Commodity-only debate, research and scheduling. No NSE wallet or broker order calls."""
+
 from __future__ import annotations
+from config import automatic_execution_verified
+from gemini_gateway import generate as generate_gemini
 import asyncio
 import json
 import logging
@@ -123,17 +126,12 @@ async def gemini_json(role, context, memory):
             'Return integer confidence 1..10, thesis, arguments (nonempty array of strings). Acknowledge conflicting evidence.')
     client=genai.Client(api_key=settings.GEMINI_API_KEY)
     try:
-        for model in gemini_candidate_models()[:3]:
+        for model in gemini_candidate_models()[:2]:
             try:
-                response=await asyncio.wait_for(client.aio.models.generate_content(model=model,
+                response=await asyncio.wait_for(generate_gemini(client,model=model,
                     contents=json.dumps(context,allow_nan=False),config=types.GenerateContentConfig(
                         system_instruction=prompt_with_memory(base,memory),response_mime_type='application/json',temperature=.2)),20)
-                raw_txt = (response.text or '').strip()
-                if raw_txt.startswith('```'):
-                    raw_txt = raw_txt.strip('`')
-                    if raw_txt.startswith('json'):
-                        raw_txt = raw_txt[4:].strip()
-                result=json.loads(raw_txt)
+                result=json.loads(response.text)
                 if not isinstance(result,dict):
                     raise ValueError('Invalid JSON object')
                 if role!='Judge':
@@ -144,8 +142,8 @@ async def gemini_json(role, context, memory):
                 return result
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
-                logger.warning('MCX %s Gemini attempt (%s) failed: %s: %s', role, model, type(exc).__name__, str(exc)[:180])
+            except Exception:
+                logger.warning('MCX %s Gemini attempt failed',role)
         raise ValueError(f'MCX {role} agent unavailable; no fallback trade')
     finally:
         await client.aio.aclose()
@@ -208,7 +206,7 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
         'spot_price':spot,'technical':frames['5m'],'bull':bull,'bear':bear,'judge':{'verdict':verdict,'confidence':confidence,
         'recommended_strike':strike,'entry_price':entry,'stop_loss':sl,'target':target,'reasoning':str(judge.get('reasoning',''))[:4000]},
         'verdict':verdict if quant['eligible'] else 'NO_TRADE','recommended_strike':strike,
-        'quantitative_validation':quant,'market_snapshot':snap,'memory':memory,'auto_execution_enabled':settings.MCX_AUTO_EXECUTION_ENABLED}
+        'quantitative_validation':quant,'market_snapshot':snap,'memory':memory,'auto_execution_enabled':(settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())}
 
 
 def default_config():
@@ -221,7 +219,7 @@ async def status(uid):
     data=await read(ledger_key(uid,'paper'),_empty_mcx_ledger)
     cfg=data.get('ai_config') or {**default_config(),'generation':'not-configured'}
     history=data.get('debates',[])
-    return {**cfg,'execution_available':bool(settings.MCX_AUTO_EXECUTION_ENABLED and settings.MCX_SPECIFICATIONS_VERIFIED and settings.MCX_CALENDAR_VERIFIED),
+    return {**cfg,'execution_available':bool((settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified()) and settings.MCX_SPECIFICATIONS_VERIFIED and settings.MCX_CALENDAR_VERIFIED),
         'shadow_enabled':settings.MCX_SHADOW_ENABLED,'session_active':session_active(datetime.now(IST)),
         'last_debate':history[0] if history else None}
 
@@ -240,7 +238,7 @@ async def configure(uid, payload):
         cfg=data.setdefault('ai_config',default_config())
         cfg.update({k:payload[k] for k in ('enabled','auto_execute','interval','lots','max_trades','future','expiry') if k in payload})
         if cfg['enabled'] and (not cfg['future'] or not cfg['expiry']): raise ValueError('Choose an exact MCX future and expiry')
-        if cfg['auto_execute'] and not (settings.MCX_AUTO_EXECUTION_ENABLED and settings.MCX_SPECIFICATIONS_VERIFIED and settings.MCX_CALENDAR_VERIFIED):
+        if cfg['auto_execute'] and not ((settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified()) and settings.MCX_SPECIFICATIONS_VERIFIED and settings.MCX_CALENDAR_VERIFIED):
             raise ValueError('MCX automatic execution disabled pending commodity verification')
         cfg.update(generation=uuid.uuid4().hex,next_run=datetime.now(IST).isoformat(),last_error=None)
         # Keep an in-flight lease; its generation will no longer authorize a fill.
@@ -265,7 +263,7 @@ async def execution_candidate(result,lots):
     from config import settings
     from angel_service import angel_service as service
     from scrip_master import scrip_master
-    from quant_engine import expected_starts
+    from quant_engine import snapshot_frames_current
     now=datetime.now(IST); j=result['judge']; verdict=j['verdict']
     if verdict not in ('BUY CE','BUY PE'): raise ValueError('No eligible AI proposal')
     if not settings.MCX_SPECIFICATIONS_VERIFIED or not settings.MCX_CALENDAR_VERIFIED: raise ValueError('Commodity specifications and official calendar not verified')
@@ -285,8 +283,7 @@ async def execution_candidate(result,lots):
     if not fq or not service._quote_is_current(fq,settings.BROKER_QUOTE_MAX_AGE_SECONDS): raise ValueError('Fresh futures quote required before execution')
     result['rechecked_direction']=validate_direction({**result['market_snapshot'],'spot_price':float(fq['ltp'])},verdict,j['confidence'])
     if not result['rechecked_direction']['eligible']: result['quantitative_validation']['eligible']=False
-    expected=expected_starts(datetime.now(IST),'5m',historical_mcx_bounds,1)
-    if not expected or result['market_snapshot']['timeframes']['5m'].get('last_start')!=expected[-1]: raise ValueError('A new 5m bar completed since debate; run a new debate')
+    if not snapshot_frames_current(result['market_snapshot'],datetime.now(IST),historical_mcx_bounds): raise ValueError('One or more completed timeframe timestamps changed; run a new debate')
     if abs(float(fq['ltp'])/result['spot_price']-1)>.0025: raise ValueError('Futures moved materially since debate; run a new debate')
     if not q or not service._quote_is_current(q,settings.BROKER_QUOTE_MAX_AGE_SECONDS): raise ValueError('Fresh MCX option quote required')
     book=q.get('depth') or {}; bid=number((book.get('buy') or [{}])[0].get('price'));ask=number((book.get('sell') or [{}])[0].get('price'))
@@ -306,7 +303,7 @@ async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
     try:
         result=await asyncio.wait_for(build_debate(uid,future or cfg['future'],expiry or cfg['expiry']),150)
         result['execution']={'status':'NOT_EXECUTED'}
-        if settings.MCX_SHADOW_ENABLED or (scheduled and cfg['auto_execute'] and settings.MCX_AUTO_EXECUTION_ENABLED):
+        if settings.MCX_SHADOW_ENABLED or (scheduled and cfg['auto_execute'] and (settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())):
             try:
                 c,entry,sl,target,validation=await execution_candidate(result,cfg['lots'])
                 result['option_validation']=validation
@@ -322,7 +319,7 @@ async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
                                 if len(data.get('positions',[]))>=20: raise ValueError('Research concurrency cap')
                             await place_mcx_paper_order(uid,c,cfg['lots'],entry,sl,target,datetime.now(IST),ledger=ledger,debate_id=result['id'],guard=shadow_guard)
                         except ValueError as exc: result.setdefault('shadow_rejections',{})[ledger]=str(exc)
-                if scheduled and cfg['auto_execute'] and settings.MCX_AUTO_EXECUTION_ENABLED and result['quantitative_validation']['eligible'] and validation['eligible']:
+                if scheduled and cfg['auto_execute'] and (settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified()) and result['quantitative_validation']['eligible'] and validation['eligible']:
                     result['execution']=await place_mcx_paper_order(uid,c,cfg['lots'],entry,sl,target,datetime.now(IST),debate_id=result['id'],guard=lambda data:risk_guard(data,c,datetime.now(IST),validation['metrics']['net_risk'],max_trades=cfg['max_trades'],max_risk_pct=settings.MCX_MAX_RISK_PCT,max_loss_pct=settings.MCX_MAX_DAILY_LOSS_PCT,generation=cfg['generation']))
             except ValueError as exc:
                 result['verdict']='NO_TRADE';result['execution']={'status':'BLOCKED','reason':str(exc)}
@@ -361,7 +358,9 @@ async def monitor_once():
     # Bounded broker requests. Each position uses a fresh executable bid, not stale LTP.
     quotes={}
     for start in range(0,len(tokens),50):
-        quotes.update(await service.get_token_quotes([('MCX',t) for t in sorted(tokens)[start:start+50]]))
+        pairs=[('MCX',t) for t in sorted(tokens)[start:start+50]]
+        service.stream.watch(pairs,priority=True)
+        quotes.update(await service.get_token_quotes(pairs,priority=True))
     for uid,ledger,positions in work:
         bids={}; ids=set()
         for p in positions:

@@ -25,10 +25,11 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from config import INDEX_CONFIG, get_index_spec, get_session_bounds, normalize_index_symbol, settings, is_trading_day
+from config import require_active_index, INDEX_CONFIG, get_index_spec, get_session_bounds, normalize_index_symbol, settings, is_trading_day
 from database import PaperTradeModel, PortfolioModel, PendingOrderModel, AppKVModel, AITradeEvidenceModel, async_session_factory
 from adaptive_memory import parse_time
 from wallet_accounting import wallet_accounting, position_margin
+from order_integrity import prior_response, remember_response, wallet_event, finish_pending
 
 logger = logging.getLogger("paper_engine")
 IST = ZoneInfo("Asia/Kolkata")
@@ -391,7 +392,10 @@ class PaperEngine:
                 return {"status": "REJECTED", "reject_reason": "Live orders are blocked during playback."}
             uid = user_id if user_id is not None else order_req.get("user_id")
             symbol = str(order_req.get("symbol", "")).strip().upper()
-            underlying = normalize_index_symbol(order_req.get("underlying", "NIFTY"))
+            try:
+                underlying = require_active_index(order_req.get("underlying", "NIFTY"))
+            except ValueError as exc:
+                return {"status":"REJECTED", "reject_reason":str(exc)}
             spec = get_index_spec(underlying)
             lot_size = int(order_req.get("lot_size") or spec["lot_size"])
 
@@ -424,7 +428,7 @@ class PaperEngine:
                 or (order_type == "LIMIT" and price <= 0)
                 or (order_type == "SL" and trigger_price <= 0)):
                 return {"status": "REJECTED", "reject_reason": "Invalid order parameters or price."}
-            if side == "SELL" and not getattr(settings, "ALLOW_SHORT_OPTIONS", True):
+            if side == "SELL" and (settings.CLOUD_PRODUCTION or not settings.ALLOW_SHORT_OPTIONS):
                 return {"status": "REJECTED", "reject_reason": "Short option orders are disabled (ALLOW_SHORT_OPTIONS=false) because clearing margin is unavailable."}
 
             # Generate unique Order ID
@@ -450,6 +454,8 @@ class PaperEngine:
                 "target": target,
                 "status": "PENDING",
                 "replay": bool(order_req.get("replay")),
+                "_idempotency_key":order_req.get('_idempotency_key'),
+                "_fingerprint":order_req.get('_fingerprint'),
             }
 
             # Check execution
@@ -471,7 +477,10 @@ class PaperEngine:
                 # Add to active pending orders
                 async with async_session_factory() as session:
                     await self._lock_portfolio(session, uid)
+                    old=await prior_response(session,order_record.get('_idempotency_key'),order_record.get('_fingerprint'))
+                    if old: return old
                     session.add(PendingOrderModel(id=order_id, user_id=uid, payload=json.dumps(order_record)))
+                    remember_response(session,order_record.get('_idempotency_key'),order_record.get('_fingerprint'),order_record)
                     await session.commit()
                 self.active_orders[order_id] = order_record
                 await self._notify_change(uid)
@@ -491,6 +500,10 @@ class PaperEngine:
 
         quantity = order["quantity"]
         side = order["side"]
+        if side == 'SELL' and (settings.CLOUD_PRODUCTION or not settings.ALLOW_SHORT_OPTIONS):
+            return {**order,'status':'REJECTED','reject_reason':'Short options disabled pending verified margin model.'}
+        if order.get('underlying') != 'NIFTY':
+            return {**order,'status':'REJECTED','reject_reason':'Retired instrument: new fills disabled.'}
         fill_price = round(fill_price, 2)
         order_cost = round(fill_price * quantity, 2)
 
@@ -498,6 +511,10 @@ class PaperEngine:
         pos_id = f"POS-{uuid.uuid4().hex[:8].upper()}"
         stop_loss_val = round(float(order["stop_loss"]), 2) if order.get("stop_loss") is not None else None
         target_val = round(float(order["target"]), 2) if order.get("target") is not None else None
+        if not math.isfinite(fill_price) or fill_price <= 0:
+            return {**order,'status':'REJECTED','reject_reason':'Invalid fill price'}
+        if side == 'BUY' and ((stop_loss_val is not None and not 0 < stop_loss_val < fill_price) or (target_val is not None and not target_val > fill_price)):
+            return {**order,'status':'REJECTED','reject_reason':'Require stop below entry and target above entry.'}
 
         position = {
             "id": pos_id,
@@ -538,6 +555,9 @@ class PaperEngine:
         # Update wallet cash & used margin in SQLite DB
         async with async_session_factory() as session:
             port = await self._lock_portfolio(session, uid)
+            if not require_pending:
+                old=await prior_response(session,order.get('_idempotency_key'),order.get('_fingerprint'))
+                if old: return old
             if ai_evidence:
                 from adaptive_store import guard_auto_fill
                 from adaptive_memory import trend_rejection
@@ -562,7 +582,7 @@ class PaperEngine:
                             return {**order, "status":"REJECTED", "reject_reason":"Validated option quote expired before database fill."}
                     reason = trend_rejection(snap, order["option_type"], settings.AUTO_TREND_THRESHOLD_PCT)
                     if not reason:
-                        reason = await guard_auto_fill(session, uid, order)
+                        reason = await guard_auto_fill(session, uid, {**order, "fill_price":fill_price, "confidence":ai_evidence.get("confidence")})
                 if reason:
                     return {**order, "status": "REJECTED", "reject_reason": reason}
             # BUY pays the premium; SELL blocks the same amount as margin. Both are released on
@@ -573,13 +593,18 @@ class PaperEngine:
             if pending is not None:
                 await session.delete(pending)
             if not math.isfinite(fill_price) or fill_price <= 0 or order_cost > port.cash_balance:
-                await session.commit()
                 order["status"] = "REJECTED"
                 order["reject_reason"] = "Invalid fill price or insufficient available balance."
+                if require_pending:
+                    await finish_pending(session,order,order)
+                await session.commit()
                 await self._notify_change(uid)
                 return order
+            before = port.cash_balance
             port.cash_balance = round(port.cash_balance - order_cost, 2)
             port.updated_at = fill_time
+            wallet_event(session,pos_id,'ENTRY',uid,before,port.cash_balance,fill_time,
+                         symbol=order['symbol'],quantity=quantity,entry_price=fill_price,reserved_premium=order_cost)
 
             # Record active trade in SQLite DB
             db_trade = PaperTradeModel(
@@ -614,11 +639,15 @@ class PaperEngine:
                     snapshot=json.dumps(ai_evidence["snapshot"]), confidence=ai_evidence["confidence"],
                     created_at=fill_time,
                 ))
+            completed={**order,'status':'EXECUTED','filled_price':round(fill_price,2),'filled_time':fill_time,'position_id':pos_id}
+            if require_pending:
+                await finish_pending(session,order,completed)
+            else:
+                remember_response(session,order.get('_idempotency_key'),order.get('_fingerprint'),completed)
             await session.commit()
 
         self.active_positions[pos_id] = position
-        order.update(status="EXECUTED", filled_price=round(fill_price, 2), filled_time=fill_time)
-        order["position_id"] = pos_id
+        order.update(completed)
         await self._notify_change(uid)
         logger.info(
             "Order %s filled: %s %d qty %s @ ₹%.2f (user_id=%s)",
@@ -640,6 +669,9 @@ class PaperEngine:
                         self.active_orders.pop(order_id, None)
                         return {"status": "ERROR", "message": "Order no longer pending."}
                     await session.delete(row)
+                    order["status"] = "CANCELLED"
+                    order["cancelled_time"] = self._now_ist()
+                    await finish_pending(session,order,order)
                     await session.commit()
                 self.active_orders.pop(order_id)
                 order["status"] = "CANCELLED"
@@ -702,8 +734,8 @@ class PaperEngine:
                 if cached and cached.get("user_id") == uid:
                     self.active_positions.pop(pos_id, None)
                 return not_found
-            price = exit_price if exit_price is not None else (cached or {}).get("current_ltp", trade.current_ltp)
-            if not math.isfinite(price) or price <= 0 or round(price, 2) <= 0:
+            price = exit_price
+            if price is None or not math.isfinite(price) or price <= 0 or round(price, 2) <= 0:
                 return {"status": "ERROR", "message": "Invalid exit price."}
             exit_p = round(price, 2)
             entry = trade.entry_price
@@ -723,7 +755,11 @@ class PaperEngine:
             trade.closed_at = now
             trade.exit_reason = reason
             trade.pnl_pct = round(realized / premium * 100, 2) if premium else 0.0
+            before=port.cash_balance
             port.cash_balance = round(port.cash_balance + premium + realized, 2)
+            wallet_event(session,pos_id,'EXIT',uid,before,port.cash_balance,now,
+                         symbol=trade.symbol,quantity=quantity,exit_price=exit_p,charges=charges,
+                         realized_pnl=realized,released_premium=premium,reason=reason)
             port.margin_used = await self._active_margin(session, uid)
             port.updated_at = now
             record = trade.to_dict()
@@ -748,18 +784,25 @@ class PaperEngine:
         if not t_check:
             now_dt = datetime.now(tz=IST)
             t_check = now_dt.strftime("%H:%M:%S")
-        if t_check >= "15:15:00":
+        now = datetime.now(IST)
+        bounds = get_session_bounds(now)
+        cutoff = (datetime.combine(now.date(), bounds[1], tzinfo=IST)-timedelta(minutes=15)).strftime('%H:%M:%S') if bounds else None
+        if current_time_str is not None:
+            # Playback is not allowed to settle a live wallet.
+            return []
+        if not bounds or now.time() < bounds[0] or now.time() >= bounds[1]:
+            return []
+        if t_check >= cutoff or any((entered := parse_time(p.get('created_at') or p.get('entry_time'))) and entered.date() < now.date() for p in self.active_positions.values()):
             logger.info("Auto-squareoff triggered at %s for %d active positions", t_check, len(self.active_positions))
-            if current_time_str is not None:
-                # Replay clock: never touch anyone else's real positions
-                return await self.exit_all_positions(reason="AUTO_SQUAREOFF_315PM", user_id=only_user)
             # Never settle a live position using a restored entry price or stale cache.
-            now = datetime.now(IST)
-            if not is_trading_day(now) or t_check >= "15:30:00":
-                return []
             results = []
             for pid, pos in list(self.active_positions.items()):
-                price = (fresh_quotes or {}).get(pos["symbol"])
+                if only_user is not None and pos.get('user_id') != only_user: continue
+                entered = parse_time(pos.get('created_at') or pos.get('entry_time'))
+                if t_check < cutoff and not (entered and entered.date() < now.date()): continue
+                price = (fresh_quotes or {}).get(pid)
+                if price is None and not settings.CLOUD_PRODUCTION:
+                    price = (fresh_quotes or {}).get(pos["symbol"])
                 if price is None or not math.isfinite(price) or price <= 0:
                     logger.warning("Square-off deferred for %s: current quote unavailable", pid)
                     continue
@@ -1002,8 +1045,10 @@ class PaperEngine:
                 if replay and (replay_owner is None or pos.get("user_id") != replay_owner):
                     continue
                 sym = pos["symbol"]
-                ltp = quotes.get(sym)
-                if ltp is None:
+                ltp = quotes.get(pos_id)
+                if ltp is None and (replay or not settings.CLOUD_PRODUCTION):
+                    ltp = quotes.get(sym)
+                if ltp is None and (replay or not settings.CLOUD_PRODUCTION):
                     alt_key = f"{pos['underlying']}{int(pos['strike'])}{pos['option_type']}"
                     if replay or sym == alt_key:
                         ltp = quotes.get(alt_key)
@@ -1069,15 +1114,18 @@ class PaperEngine:
                         row = await session.get(PendingOrderModel, order_id)
                         if row is not None:
                             await session.delete(row)
+                            await finish_pending(session,order,{**order,'status':'EXPIRED','expired_time':self._now_ist()})
                             await session.commit()
                     self.active_orders.pop(order_id, None)
                     await self._notify_change(order.get("user_id"))
                     continue
-                if not replay and not self.entry_window_open():
+                if not replay and (not self.entry_window_open() or order.get('underlying') != 'NIFTY' or (order.get('side')=='SELL' and (settings.CLOUD_PRODUCTION or not settings.ALLOW_SHORT_OPTIONS))):
                     continue
                 sym = order["symbol"]
-                ltp = quotes.get(sym)
-                if ltp is None:
+                ltp = quotes.get(order_id)
+                if ltp is None and (replay or not settings.CLOUD_PRODUCTION):
+                    ltp = quotes.get(sym)
+                if ltp is None and (replay or not settings.CLOUD_PRODUCTION):
                     alt_key = f"{order['underlying']}{int(order['strike'])}{order['option_type']}"
                     if replay or sym == alt_key:
                         ltp = quotes.get(alt_key)
@@ -1112,8 +1160,14 @@ class PaperEngine:
             for order_id, fill_p in executed_orders:
                 order = self.active_orders.get(order_id)
                 if order:
-                    await self._execute_fill(order, fill_p, now_time, user_id=order.get("user_id"), require_pending=True)
-                    self.active_orders.pop(order_id, None)
+                    result = await self._execute_fill(order, fill_p, now_time, user_id=order.get("user_id"), require_pending=True)
+                    if result.get('status') == 'EXECUTED':
+                        self.active_orders.pop(order_id, None)
+                    else:
+                        # If the fill transaction removed the pending row, reflect that; otherwise leave it pending.
+                        async with async_session_factory() as session:
+                            if await session.get(PendingOrderModel, order_id) is None:
+                                self.active_orders.pop(order_id, None)
                     await self._notify_change(order.get("user_id"))
 
 

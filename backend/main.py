@@ -33,7 +33,7 @@ from sqlalchemy import select
 
 from angel_service import angel_service
 from auth import auth_router, decode_access_token, get_current_user, get_optional_user
-from config import INDEX_CONFIG, get_session_bounds, normalize_index_symbol, settings, is_trading_day
+from config import ACTIVE_INDEX_SYMBOLS, require_active_index, INDEX_CONFIG, get_session_bounds, normalize_index_symbol, settings, is_trading_day
 from database import DailyReportModel, PaperTradeModel, UserModel, async_session_factory, engine, init_db
 from debate_engine import debate_engine
 from agents import daily_report_agent, report_agent
@@ -125,7 +125,8 @@ async def _periodic_mtm_loop() -> None:
             now_dt = datetime.now(tz=ZoneInfo("Asia/Kolkata"))
             today_str = now_dt.strftime("%Y-%m-%d")
             time_str = now_dt.strftime("%H:%M:%S")
-            if is_trading_day(now_dt) and time_str >= "15:30:00" and _last_eod_report_date != today_str:
+            bounds = get_session_bounds(now_dt)
+            if bounds and now_dt.time() >= bounds[1] and _last_eod_report_date != today_str:
                 _last_eod_report_date = today_str
                 logger.info("Market closed at %s. Triggering automatic Daily Trading Report for %s.", time_str, today_str)
                 asyncio.create_task(_generate_eod_reports(today_str))
@@ -140,7 +141,7 @@ async def _periodic_mtm_loop() -> None:
                 continue
 
             # Always fetch latest spots for WebSocket streaming and MTM
-            spots = await angel_service.get_spot_indices()
+            spots = []
 
             # Only update live prices if replay mode is not active and positions exist
             if not replay_engine.is_replaying and has_work:
@@ -148,19 +149,12 @@ async def _periodic_mtm_loop() -> None:
                 live_feed = angel_service.is_configured()
 
                 if live_feed:
-                    # REAL option LTPs straight from Angel One (matches broker terminal)
-                    legs = [
-                        {
-                            "symbol": x["symbol"],
-                            "underlying": x.get("underlying", "NIFTY"),
-                            "strike": x["strike"],
-                            "option_type": x["option_type"],
-                        }
-                        for x in list(paper_engine.active_positions.values())
-                        + list(paper_engine.active_orders.values())
-                    ]
-                    quotes_dict.update(await angel_service.get_option_ltps(legs))
+                    if _is_market_open():
+                        await angel_service.ensure_contracts()
+                        quotes_dict.update(await angel_service.executable_prices(list(paper_engine.active_positions.values())))
+                        quotes_dict.update(await angel_service.executable_prices(list(paper_engine.active_orders.values()), entering=True))
                 elif settings.ALLOW_SIMULATED_TRADING:
+                    spots = await angel_service.get_spot_indices()
                     # Offline / dev mode only: theoretical Black-Scholes prices
                     for s in spots:
                         sym = s["symbol"]
@@ -182,6 +176,7 @@ async def _periodic_mtm_loop() -> None:
 
             # Broadcast real-time market price TICK to all connected WebSockets
             if ws_manager.active_connections:
+                spots = spots or await angel_service.get_spot_indices()
                 await ws_manager.broadcast({
                     "type": "TICK",
                     "indices": spots,
@@ -207,11 +202,12 @@ async def lifespan(app: FastAPI):
     await get_scheduler().restore()
     # Attempt initial auth
     asyncio.create_task(angel_service.authenticate())
-    angel_service.stream.watch([(spec['exchange'], spec['token']) for spec in INDEX_CONFIG.values()] + [('NSE','99926017')], persistent=True)
+    angel_service.stream.watch([(INDEX_CONFIG[sym]['exchange'], INDEX_CONFIG[sym]['token']) for sym in ACTIVE_INDEX_SYMBOLS] + [('NSE','99926017')], persistent=True)
     asyncio.create_task(angel_service.ensure_contracts())
     _mtm_task = asyncio.create_task(_periodic_mtm_loop())
     from mcx_ai import monitor_loop, scheduler_loop
-    mcx_tasks = [asyncio.create_task(monitor_loop()), asyncio.create_task(scheduler_loop())]
+    from shadow_engine import monitor_shadow_loop
+    mcx_tasks = [asyncio.create_task(monitor_loop()), asyncio.create_task(scheduler_loop()), asyncio.create_task(monitor_shadow_loop())]
     if getattr(settings, "ENABLE_KEEP_ALIVE", True):
         asyncio.create_task(keep_alive_manager.start())
     yield
@@ -265,7 +261,8 @@ class OrderCreateRequest(BaseModel):
     underlying: str = Field(default="NIFTY", description="Underlying index: NIFTY, BANKNIFTY, FINNIFTY, SENSEX")
     strike: float = Field(default=0.0, description="Strike price")
     option_type: str = Field(default="CE", description="CE or PE")
-    lots: int = Field(default=1, ge=1, description="Number of lots")
+    lots: int = Field(default=1, ge=1, le=50, description="Number of lots")
+    request_id: Optional[str] = Field(default=None, min_length=8, max_length=80)
     side: str = Field(default="BUY", description="BUY or SELL")
     order_type: str = Field(default="MARKET", description="MARKET, LIMIT, or SL")
     price: float = Field(default=0.0, description="Limit price for LIMIT orders")
@@ -337,6 +334,9 @@ class ReportGenerateRequest(BaseModel):
 async def websocket_terminal_endpoint(websocket: WebSocket, token: Optional[str] = Query(None)):
     """Real-time streaming tick feed for options chain, MTM, and order updates."""
     user_id: Optional[int] = None
+    if settings.CLOUD_PRODUCTION and not token:
+        await websocket.close(code=1008)
+        return
     if token:
         try:
             payload = decode_access_token(token)
@@ -422,19 +422,36 @@ async def get_system_status():
         "vix": angel_service.vix,
         "market_open": _is_market_open(),
         "broker_stream": angel_service.stream_status(),
-        "v6_auto_execution_enabled": settings.V6_AUTO_EXECUTION_ENABLED,
+        "v6_auto_execution_enabled": settings.V6_AUTO_EXECUTION_ENABLED and (not settings.CLOUD_PRODUCTION or settings.V62_AUTO_EXECUTION_VERIFIED),
         "mcx_research_enabled": settings.MCX_RESEARCH_ENABLED,
         "exchange_holidays_configured": bool(settings.EXCHANGE_HOLIDAYS.strip()),
-        "allow_short_options": bool(settings.ALLOW_SHORT_OPTIONS),
+        "allow_short_options": bool(settings.ALLOW_SHORT_OPTIONS and not settings.CLOUD_PRODUCTION),
         "mode": "REPLAY" if replay_state["is_replaying"] else "LIVE",
         "replay_active": replay_state["is_replaying"],
         "virtual_capital": settings.VIRTUAL_STARTING_CAPITAL,
-        "available_indices": list(INDEX_CONFIG.keys()),
+        "available_indices": list(ACTIVE_INDEX_SYMBOLS),
     }
 
 
 # ── Market Data Endpoints ────────────────────────────────────────────────────
-@app.get("/api/indices")
+def active_index_or_400(symbol):
+    try:
+        return require_active_index(symbol)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+async def require_market_access(user: Optional[UserModel] = Depends(get_optional_user)):
+    if settings.CLOUD_PRODUCTION and user is None:
+        raise HTTPException(401, 'Sign in to access market data.')
+
+
+@app.get('/api/broker/quota')
+async def broker_quota_status(current_user: UserModel = Depends(get_current_user)):
+    return await angel_service.quota_status()
+
+
+@app.get("/api/indices", dependencies=[Depends(require_market_access)])
 async def get_indices():
     """Return real-time spot prices for major Indian benchmark indices."""
     if replay_engine.is_replaying:
@@ -505,7 +522,8 @@ async def get_mcx_market(
             "future": quote_view(selected_future,fq), "futures": [quote_view(c,None) for c in futures],
             "option_expiries":expiries, "selected_expiry":selected_expiry,
             "options":[quote_view(c,oq.get(c.token)) for c in wanted],
-            "warning":"Manual paper BUY only; automatic execution requires verified option-to-future mapping, commodity specifications and live safety tests."}
+            "manual_execution_enabled":bool(settings.MCX_SPECIFICATIONS_VERIFIED and settings.MCX_CALENDAR_VERIFIED),
+            "warning":"Manual and automatic paper BUY require verified mapping, commodity specifications and calendar."}
 
 
 @app.get("/api/mcx/candles")
@@ -593,27 +611,51 @@ async def place_mcx_paper_endpoint(
         raise HTTPException(404, "MCX research disabled")
     if current_user is None:
         raise HTTPException(401, "Sign in required")
-    from mcx_market import place_mcx_paper_order
+    if not settings.MCX_SPECIFICATIONS_VERIFIED or not settings.MCX_CALENDAR_VERIFIED:
+        raise HTTPException(409, "Verify MCX specifications and exchange calendar before paper execution.")
+    from mcx_market import place_mcx_paper_order, calculate_mcx_charges
+    from mcx_ai import near_close, session_active
+    import json
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     await angel_service.ensure_contracts()
     sym = str(payload.get("symbol") or "").strip().upper()
     contract = next((c for c in scrip_master.mcx_contracts() if c.symbol == sym and c.option_type in ("CE", "PE")), None)
     if not contract:
         raise HTTPException(400, f"Valid MCX CRUDEOIL option contract not found for {sym}.")
+    mapped=json.loads(settings.MCX_OPTION_FUTURE_MAP).get(contract.expiry)
+    if not mapped or not any(c.symbol==mapped and c.option_type=='FUT' and c.expiry>=contract.expiry for c in scrip_master.mcx_contracts()):
+        raise HTTPException(409,"Exact MCX option-to-futures mapping not verified.")
+    if not session_active(now) or near_close(now): raise HTTPException(409,'MCX entry window closed.')
     quotes = await angel_service.get_token_quotes([("MCX", contract.token)])
     q = quotes.get(contract.token)
     if not q or not q.get("ltp"):
         raise HTTPException(503, f"Live MCX quote unavailable for {sym}; order not placed.")
     depth = q.get("depth") or {}
     ask = ((depth.get("sell") or [{}])[0]).get("price")
-    if not ask or not angel_service._quote_is_current(q,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
+    bid = ((depth.get("buy") or [{}])[0]).get("price")
+    if not ask or not bid or not 0<float(bid)<=float(ask) or not angel_service._quote_is_current(q,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
         raise HTTPException(503,"Fresh MCX ask price required")
     try:
         entry = float(ask)
         lots = payload.get("lots",1)
         sl = float(payload.get("stop_loss",round(entry * 0.85, 1)))
         tgt = float(payload.get("target",round(entry * 1.25, 1)))
-        return await place_mcx_paper_order(current_user.id, contract, lots, entry, sl, tgt, datetime.now(ZoneInfo("Asia/Kolkata")))
+        from risk_budget import long_risk
+        from adaptive_memory import parse_time
+        from quant_engine import option_validation
+        if type(lots) is not int or not 1<=lots<=20: raise ValueError('Invalid lots')
+        qty=lots*contract.lot_size
+        validation=option_validation({'bid':bid,'ask':ask,'ltp':q['ltp'],'exchange_timestamp':angel_service._parse_exchange_quote_time(q).isoformat()},entry,sl,tgt,qty,datetime.now(ZoneInfo('Asia/Kolkata')),lambda b,s:calculate_mcx_charges(b,s)['total_charges'],settings.QUANT_MIN_NET_RR,settings.QUANT_MAX_SPREAD_PCT,max_age=settings.BROKER_QUOTE_MAX_AGE_SECONDS)
+        if not validation['eligible']: raise ValueError('; '.join(validation['reasons']))
+        def guard(data):
+            now=datetime.now(ZoneInfo('Asia/Kolkata'))
+            if not session_active(now) or near_close(now): raise ValueError('MCX entry window closed')
+            if data.get('positions'): raise ValueError('MCX already has an open primary position')
+            risk=long_risk(entry,sl,qty,lambda b,s:calculate_mcx_charges(b,s)['total_charges'])
+            pnl=sum(float(t.get('net_pnl') or 0) for t in data.get('trades',[]) if (d:=parse_time(t.get('closed_at'))) and d.date()==now.date())
+            cash=float(data['cash_balance']); start=cash-pnl
+            if risk>cash*settings.MCX_MAX_RISK_PCT/100 or max(0,-pnl)+risk>start*settings.MCX_MAX_DAILY_LOSS_PCT/100: raise ValueError('MCX risk budget exceeded')
+        return await place_mcx_paper_order(current_user.id, contract, lots, entry, sl, tgt, datetime.now(ZoneInfo("Asia/Kolkata")),guard=guard)
     except (ValueError,TypeError) as exc:
         raise HTTPException(400, str(exc))
 
@@ -627,7 +669,10 @@ async def squareoff_mcx_endpoint(current_user: Optional[UserModel] = Depends(get
     tokens = [("MCX", str(p["token"])) for p in state.get("positions", []) if p.get("token")]
     if not tokens:
         return {"settled": 0}
-    quotes = await angel_service.get_token_quotes(tokens)
+    from mcx_ai import session_active
+    if not session_active(datetime.now(ZoneInfo('Asia/Kolkata'))): raise HTTPException(409,'MCX session closed; positions remain open pending verified recovery.')
+    angel_service.stream.watch(tokens,priority=True)
+    quotes = await angel_service.get_token_quotes(tokens,priority=True)
     from adaptive_memory import number, parse_time
     bids = {}
     ids = set()
@@ -652,21 +697,9 @@ async def get_shadow_summary_endpoint(current_user: Optional[UserModel] = Depend
 async def settle_shadow_endpoint(current_user: Optional[UserModel] = Depends(get_current_user)):
     if current_user is None:
         raise HTTPException(401, "Sign in required")
-    from shadow_engine import get_shadow_summary, update_shadow_positions
-    summary = await get_shadow_summary(current_user.id)
-    open_syms = {
-        t["symbol"]: t for t in summary.get("recent_trades", [])
-        if t.get("status") == "OPEN" and t.get("symbol")
-    }
-    quotes_by_sym: dict[str, float] = {}
-    for sym in open_syms:
-        c = scrip_master.by_symbol(sym)
-        if c:
-            q = (await angel_service.get_token_quotes([(c.exchange, c.token)])).get(c.token)
-            if q and q.get("ltp"):
-                quotes_by_sym[sym] = float(q["ltp"])
-    settled = await update_shadow_positions(current_user.id, quotes_by_sym)
-    return {"settled": settled, **(await get_shadow_summary(current_user.id))}
+    from shadow_engine import get_shadow_summary, monitor_shadow_user
+    settled=await monitor_shadow_user(current_user.id)
+    return {"settled":settled, **(await get_shadow_summary(current_user.id))}
 
 
 @app.get("/api/risk/settings")
@@ -686,7 +719,7 @@ async def update_risk_settings_endpoint(
     return await update_risk_settings(current_user.id, patch)
 
 
-@app.get("/api/candles")
+@app.get("/api/candles", dependencies=[Depends(require_market_access)])
 async def get_candles(
     symbol: str = Query(default="NIFTY"),
     interval: str = Query(default="5m"),
@@ -696,7 +729,7 @@ async def get_candles(
     expiry: Optional[str] = Query(default=None),
 ):
     """Return historical candlestick data for spot index or specific option strike contract."""
-    norm = normalize_index_symbol(symbol)
+    norm = active_index_or_400(symbol)
     replaying_symbol = replay_engine.is_replaying and replay_engine.symbol == norm
     if strike and option_type and not replaying_symbol and angel_service.is_configured():
         await angel_service.ensure_contracts()
@@ -738,20 +771,22 @@ async def get_candles(
     return candles
 
 
-@app.get("/api/expiries")
+@app.get("/api/expiries", dependencies=[Depends(require_market_access)])
 async def get_expiries(symbol: str = Query(default="NIFTY")):
     """Return list of upcoming weekly and monthly expiry dates."""
+    symbol = active_index_or_400(symbol)
     await angel_service.ensure_contracts()
     return angel_service.get_expiries(symbol=symbol)
 
 
-@app.get("/api/option-chain")
+@app.get("/api/option-chain", dependencies=[Depends(require_market_access)])
 async def get_option_chain(
     symbol: str = Query(default="NIFTY"),
     strikes: int = Query(default=10, ge=3, le=25),
     expiry: Optional[str] = Query(default=None),
 ):
     """Return TradeLab Option Chain with strikes, CE & PE quotes, Greeks, PCR, and Max Pain."""
+    symbol = active_index_or_400(symbol)
     override_spot = None
     if replay_engine.is_replaying and replay_engine.symbol == normalize_index_symbol(symbol):
         current_tick = replay_engine.get_current_tick()
@@ -789,8 +824,23 @@ async def place_paper_order(order: OrderCreateRequest, current_user: Optional[Us
     user_id = current_user.id if current_user else None
     order_data = order.model_dump()
     order_data["user_id"] = user_id
+    if settings.CLOUD_PRODUCTION and not order.request_id:
+        raise HTTPException(400,"A unique order request_id is required.")
+    if order.request_id:
+        from order_integrity import request_identity, prior_response
+        try:
+            key,fingerprint=request_identity(user_id,order.request_id,order.model_dump(exclude={'request_id'}))
+        except (ValueError,TypeError):
+            raise HTTPException(400,'Invalid order input')
+        async with async_session_factory() as session:
+            previous=await prior_response(session,key,fingerprint)
+        if previous:
+            if previous.get('status')=='REJECTED': raise HTTPException(409,previous['reject_reason'])
+            return previous
+        order_data['_idempotency_key']=key
+        order_data['_fingerprint']=fingerprint
     try:
-        normalize_index_symbol(order_data.get("underlying", "NIFTY"))
+        order_data["underlying"] = require_active_index(order_data.get("underlying", "NIFTY"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if str(order_data.get("symbol", "")).upper().startswith(("CRUDEOIL", "MCX")):
@@ -814,9 +864,13 @@ async def place_paper_order(order: OrderCreateRequest, current_user: Optional[Us
             # Use the exchange trading symbol and the live Angel One price (not the client's guess)
             order_data["symbol"] = quote["symbol"]
             order_data["lot_size"] = quote["lot_size"]
-            if str(order_data.get("order_type", "MARKET")).upper() == "MARKET":
-                order_data["current_ltp"] = quote["ltp"]
-                order_data["price"] = quote["ltp"]
+            bid, ask = float(quote.get("bid") or 0), float(quote.get("ask") or 0)
+            if not 0 < bid <= ask:
+                raise HTTPException(503, "Fresh two-sided executable option quote required.")
+            executable = ask if order_data["side"].upper() == "BUY" else bid
+            order_data["current_ltp"] = executable
+            if order_data["order_type"].upper() == "MARKET":
+                order_data["price"] = executable
         elif angel_service.is_configured() or not settings.ALLOW_SIMULATED_TRADING:
             raise HTTPException(
                 status_code=503,
@@ -869,7 +923,19 @@ async def exit_paper_position(
             detail="Replay playback is active; replay synthetic exits are disabled until an isolated ledger is implemented.",
         )
 
-    result = await paper_engine.exit_position(pos_id, exit_price=exit_price, user_id=user_id)
+    if exit_price is not None:
+        raise HTTPException(400, "Client-supplied exit prices are not accepted.")
+    position = paper_engine.active_positions.get(pos_id)
+    if not position or position.get("user_id") != user_id:
+        raise HTTPException(404, "Position not found.")
+    if not _is_market_open():
+        raise HTTPException(409, "Market closed; position requires verified recovery.")
+    await angel_service.ensure_contracts()
+    prices = await angel_service.executable_prices([position])
+    price = prices.get(pos_id)
+    if not price:
+        raise HTTPException(503, "Fresh executable quote unavailable; position remains open.")
+    result = await paper_engine.exit_position(pos_id, exit_price=price, user_id=user_id)
     if result.get("status") == "ERROR":
         raise HTTPException(status_code=404, detail=result.get("message"))
     if ws_manager.active_connections:
@@ -897,14 +963,28 @@ async def exit_paper_position_legacy(
 async def exit_all_paper_positions(current_user: Optional[UserModel] = Depends(get_current_user)):
     """Exit / square off all active paper positions at current market price."""
     user_id = current_user.id if current_user else None
-    results = await paper_engine.exit_all_positions(user_id=user_id)
+    if replay_engine.is_replaying or not _is_market_open():
+        raise HTTPException(409, "Live exits unavailable in replay or outside market hours.")
+    await angel_service.ensure_contracts()
+    positions = [p for p in paper_engine.active_positions.values() if p.get('user_id') == user_id]
+    prices = await angel_service.executable_prices(positions)
+    results = []
+    for p in positions:
+        pid = p['id']
+        if pid in prices:
+            results.append(await paper_engine.exit_position(pid, exit_price=prices[pid], user_id=user_id))
+        else:
+            results.append({'status':'ERROR','position_id':pid,'message':'Fresh executable quote unavailable; remains open.'})
     if ws_manager.active_connections:
         asyncio.create_task(ws_manager.broadcast({
             "type": "ORDER_UPDATE",
             "user_id": user_id,
             "trading_state": await paper_engine.get_state(user_id=user_id),
         }))
-    return {"status": "SUCCESS", "message": f"Closed {len(results)} positions.", "results": results}
+    closed=sum(r.get('status')=='SUCCESS' for r in results)
+    if closed != len(results):
+        raise HTTPException(503, f"Closed {closed}/{len(results)} positions; remaining positions need fresh quotes.")
+    return {"status": "SUCCESS", "message": f"Closed {closed} positions.", "results": results}
 
 
 @app.post("/api/trading/position/{pos_id}/sl")
@@ -925,19 +1005,7 @@ async def update_position_stop_loss(
 
 @app.post("/api/trading/reset")
 async def reset_paper_wallet(current_user: Optional[UserModel] = Depends(get_current_user)):
-    """Reset virtual trading wallet back to default ₹10,00,000 INR."""
-    user_id = current_user.id if current_user else None
-    res = await paper_engine.reset_portfolio(
-        initial_capital=getattr(settings, "VIRTUAL_STARTING_CAPITAL", 1000000.0),
-        user_id=user_id,
-    )
-    if ws_manager.active_connections:
-        asyncio.create_task(ws_manager.broadcast({
-            "type": "ORDER_UPDATE",
-            "user_id": user_id,
-            "trading_state": await paper_engine.get_state(user_id=user_id),
-        }))
-    return res
+    raise HTTPException(403, "Wallet resets disabled to preserve trading records and balances.")
 
 
 @app.get("/api/trading/history")
@@ -1064,7 +1132,7 @@ async def start_historical_replay(
 ):
     """Start 1-minute historical candle replay for a date."""
     uid = _replay_guard(current_user, starting=True)
-    result = await replay_engine.start_replay(date_str=req.date, symbol=req.symbol, owner_id=uid)
+    result = await replay_engine.start_replay(date_str=req.date, symbol=active_index_or_400(req.symbol), owner_id=uid)
     if result.get("status") == "ERROR":
         raise HTTPException(status_code=400, detail=result.get("message"))
     return result
@@ -1102,12 +1170,13 @@ async def get_replay_state():
 
 
 # ── Analytics Endpoints ──────────────────────────────────────────────────────
-@app.get("/api/analytics/pcr-oi")
+@app.get("/api/analytics/pcr-oi", dependencies=[Depends(require_market_access)])
 async def get_pcr_oi_analytics(
     symbol: str = Query(default="NIFTY"),
     expiry: Optional[str] = Query(default=None),
 ):
     """Return Strike-wise Open Interest distribution and PCR metrics for charts."""
+    symbol = active_index_or_400(symbol)
     chain_data = await angel_service.get_option_chain(symbol=symbol, strikes_count=12, expiry=expiry)
     rows = chain_data.get("chain", [])
 
@@ -1259,7 +1328,7 @@ async def run_debate_endpoint(
     current_user: Optional[UserModel] = Depends(get_current_user),
 ):
     """Trigger live multi-agent AI debate (Bull vs Bear vs Judge) for NIFTY or BANKNIFTY."""
-    target_symbol = symbol or (req.symbol if req else "NIFTY")
+    target_symbol = active_index_or_400(symbol or (req.symbol if req else "NIFTY"))
     try:
         session = await debate_engine.run_debate(
             target_symbol, user_id=current_user.id if current_user else None
@@ -1330,7 +1399,7 @@ async def start_scheduler_endpoint(
     try:
         status = await get_scheduler().start(
             interval_minutes=req.interval_minutes,
-            symbol=req.symbol,
+            symbol=active_index_or_400(req.symbol),
             auto_execute=req.auto_execute,
             market_hours_only=req.market_hours_only,
             lots=req.lots,

@@ -165,11 +165,12 @@ async def test_http_403_and_429_retry_after_cooldown():
 
     # Reset and test HTTP 403
     svc._candle_cooldown_until = 0.0
+    svc.quota.state.clear()
     fake_client_403 = SimpleNamespace(
         post=AsyncMock(return_value=_mock_response(403, {"status": False, "message": "Access denied / rate limit"}))
     )
     with patch.object(svc, "get_http_client", AsyncMock(return_value=fake_client_403)):
-        meta403 = await svc.get_candles_with_meta("BANKNIFTY", "5m", "5d")
+        meta403 = await svc.get_candles_with_meta("NIFTY", "5m", "5d")
 
     assert meta403["source"] == "unavailable"
     assert meta403["error_code"] == "HTTP_403"

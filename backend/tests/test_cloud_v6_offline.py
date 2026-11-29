@@ -150,7 +150,7 @@ async def test_closed_market_indices_display_real_close_while_spot_price_rejects
 
     closed_ts = (datetime.now(tz=IST) - timedelta(hours=6)).strftime("%d-%b-%Y %H:%M:%S")
 
-    async def fake_fetch_quotes(exchange_tokens, allow_closed=False):
+    async def fake_fetch_quotes(exchange_tokens, *, priority=False, allow_closed=False):
         import time as _t
         if not allow_closed:
             return {}

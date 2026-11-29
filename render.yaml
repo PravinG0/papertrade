@@ -7,6 +7,10 @@ services:
     buildCommand: pip install -r backend/requirements.txt
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     envVars:
+      - key: CLOUD_PRODUCTION
+        value: "true"
+      - key: ALLOW_SHORT_OPTIONS
+        value: "false"
       - key: PYTHON_VERSION
         value: 3.12.3
       - key: PYTHONPATH

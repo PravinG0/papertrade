@@ -20,6 +20,8 @@ from config import gemini_candidate_models, settings
 from adaptive_memory import prompt_with_memory
 from debate_schemas import BearAgentOutput, MarketSnapshot
 
+from gemini_gateway import generate as generate_gemini
+
 logger = logging.getLogger("bear_agent")
 
 _BEAR_SYSTEM_PROMPT = """\
@@ -91,8 +93,7 @@ class BearAgent:
             for model_name in models_to_try:
                 try:
                     response = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            self._client.models.generate_content,
+                        generate_gemini(self._client,
                             model=model_name,
                             contents=user_prompt,
                             config=genai_types.GenerateContentConfig(

@@ -483,7 +483,7 @@ export default function TradingChart({
         {/* Left: Index Selector */}
         <div className="flex items-center gap-2">
           <div className="flex items-center bg-slate-900 p-0.5 rounded-lg border border-slate-800">
-            {['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX'].map((idx) => (
+            {['NIFTY'].map((idx) => (
               <button
                 key={idx}
                 onClick={() => {

@@ -26,6 +26,8 @@ import pyotp
 
 from config import INDEX_CONFIG, get_session_bounds, is_trading_day, normalize_index_symbol, settings
 from broker_stream import BrokerStream
+from api_quota import broker_quota, retry_after
+from config import ACTIVE_INDEX_SYMBOLS
 from mcx_market import configured_mcx_bounds
 from greeks import BlackScholesEngine, calculate_max_pain, calculate_pcr
 from scrip_master import Contract, scrip_master
@@ -103,6 +105,7 @@ class AngelService:
         self._quote_cooldown_until = 0.0
         self._rest_requests = 0
         self._rest_attempts = {}
+        self.quota, self.quota_key = broker_quota(self.client_code, settings.CLOUD_PRODUCTION)
 
     @classmethod
     def get_instance(cls) -> AngelService:
@@ -142,6 +145,22 @@ class AngelService:
             self._client = httpx.AsyncClient(timeout=10.0)
         return self._client
 
+    async def _broker_post(self, url, *, json, headers, priority=False):
+        bucket = ('auth' if 'loginByPassword' in url else
+                  'historical' if 'getCandleData' in url else 'quote')
+        await self.quota.acquire(bucket, priority=priority)
+        client = await self.get_http_client()
+        response = await client.post(url, json=json, headers=headers)
+        if response.status_code in (403, 429):
+            await self.quota.penalize(bucket, retry_after(response.headers))
+        return response
+
+    async def quota_status(self):
+        if settings.CLOUD_PRODUCTION:
+            from mcx_storage import read
+            return self.quota.summary(await read(self.quota_key, dict))
+        return self.quota.summary(self.quota.state)
+
     async def close(self) -> None:
         """Cleanly close streaming and underlying HTTP client."""
         await self.stream.close()
@@ -177,7 +196,7 @@ class AngelService:
             if not force_refresh and self._jwt_token and now < self._token_expiry_epoch:
                 return True
 
-            if not force_refresh and now - self._last_auth_attempt < self._auth_cooldown:
+            if now - self._last_auth_attempt < self._auth_cooldown:
                 logger.debug("Authentication cooldown active, skipping attempt.")
                 return bool(self._jwt_token and now < self._token_expiry_epoch)
 
@@ -191,7 +210,7 @@ class AngelService:
                     "totp": totp_code,
                 }
                 client = await self.get_http_client()
-                resp = await client.post(
+                resp = await self._broker_post(
                     "https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword",
                     json=payload,
                     headers=self._base_headers(),
@@ -209,7 +228,7 @@ class AngelService:
                     self._feed_token = token_data.get("feedToken")
                     # Tokens valid for ~24 hours; refresh after 12h
                     self._token_expiry_epoch = now + (12 * 3600)
-                    logger.info("Angel One SmartAPI login successful for user %s", self.client_code)
+                    logger.info("Angel One SmartAPI login successful")
                     return True
                 else:
                     logger.warning("Angel One login failed: %s - %s", data.get("errorcode"), data.get("message"))
@@ -233,7 +252,7 @@ class AngelService:
         start_t, end_t = get_session_bounds(now_dt)
         return start_t <= now_dt.time() <= end_t
 
-    async def fetch_quotes(self, exchange_tokens: dict[str, list[str]], allow_closed: bool = False) -> dict[str, dict[str, Any]]:
+    async def fetch_quotes(self, exchange_tokens: dict[str, list[str]], *, priority=False, allow_closed: bool = False) -> dict[str, dict[str, Any]]:
         """Throttled SmartAPI FULL-mode quote call. Returns {symbolToken: item}. Never raises."""
         exchange_tokens = {k: v for k, v in exchange_tokens.items() if v}
         if not exchange_tokens or not await self.authenticate():
@@ -249,9 +268,10 @@ class AngelService:
             try:
                 client = await self.get_http_client()
                 self._rest_requests += 1
-                resp = await client.post(
+                resp = await self._broker_post(
                     "https://apiconnect.angelone.in/rest/secure/angelbroking/market/v1/quote/",
                     json={"mode": "FULL", "exchangeTokens": exchange_tokens},
+                    priority=priority,
                     headers=headers,
                 )
                 self._last_quote_ts = time.time()
@@ -310,7 +330,7 @@ class AngelService:
                 "rest_fallback_enabled": settings.BROKER_REST_FALLBACK,
                 "quote_max_age_seconds": settings.BROKER_QUOTE_MAX_AGE_SECONDS}
 
-    async def get_token_quotes(self, items: list[tuple[str, str]], ttl: float = 4.0, allow_closed: bool = False) -> dict[str, dict[str, Any]]:
+    async def get_token_quotes(self, items: list[tuple[str, str]], ttl: float = 4.0, *, priority=False, allow_closed: bool = False) -> dict[str, dict[str, Any]]:
         """Stream first, bounded paced REST recovery only for missing fresh quotes.
         Legacy callers return a token-keyed map; refuse ambiguous tokens across exchanges.
         When allow_closed=True and NSE is closed, also accept real broker closing quotes for display.
@@ -365,7 +385,7 @@ class AngelService:
                     for ex,tok in missing[i:i+50]:
                         group.setdefault(ex, []).append(tok)
                         self._rest_attempts[(ex,tok)] = time.time()
-                    await self.fetch_quotes(group, allow_closed=allow_closed)
+                    await self.fetch_quotes(group, priority=priority, allow_closed=allow_closed)
                 lookup()
         if any(not q.get("_market_closed") for q in result.values()):
             self._last_live_ok = time.time()
@@ -381,7 +401,8 @@ class AngelService:
         now = time.time()
         exchange_tokens: dict[str, list[str]] = {"NSE": ["99926017"], "BSE": []}  # 99926017 = India VIX
         token_to_sym: dict[str, str] = {}
-        for sym_key, spec in INDEX_CONFIG.items():
+        for sym_key in ACTIVE_INDEX_SYMBOLS:
+            spec = INDEX_CONFIG[sym_key]
             exchange_tokens[spec["exchange"]].append(spec["token"])
             token_to_sym[spec["token"]] = sym_key
 
@@ -428,7 +449,7 @@ class AngelService:
             self._spot_cache[sym_key] = (now, entry)
 
         result = []
-        for sym_key in INDEX_CONFIG:
+        for sym_key in ACTIVE_INDEX_SYMBOLS:
             if sym_key in quotes_by_sym:
                 result.append(quotes_by_sym[sym_key])
                 continue
@@ -507,15 +528,8 @@ class AngelService:
 
     @staticmethod
     def _parse_retry_after(resp: httpx.Response, default_sec: float = 10.0) -> float:
-        """Parse Retry-After header safely, bounded between 1s and 60s."""
-        raw = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
-        if raw:
-            try:
-                val = float(str(raw).strip())
-                return max(1.0, min(60.0, val))
-            except ValueError:
-                pass
-        return default_sec
+        """Respect the broker's entire cooldown, including HTTP-date format."""
+        return retry_after(resp.headers, default_sec)
 
     @staticmethod
     def _parse_and_validate_candles(
@@ -830,7 +844,7 @@ class AngelService:
                         await asyncio.sleep(wait)
                     self._last_candle_ts = time.time()
                     client = await self.get_http_client()
-                    resp = await client.post(
+                    resp = await self._broker_post(
                         "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData",
                         json=payload,
                         headers=headers,
@@ -847,17 +861,10 @@ class AngelService:
                     break
 
                 if resp.status_code in (429, 403):
-                    has_retry_hdr = bool(resp.headers.get("Retry-After") or resp.headers.get("retry-after"))
                     retry_after = self._parse_retry_after(resp, default_sec=12.0 if resp.status_code == 429 else 8.0)
                     last_code = f"HTTP_{resp.status_code}"
                     last_reason = f"Angel One historical API rate-limited/rejected (HTTP {resp.status_code}); retry in {int(retry_after)}s."
                     logger.warning("Historical candles HTTP %s for %s (attempt %d/%d)", resp.status_code, sym_norm, attempt + 1, max_attempts)
-                    if resp.status_code == 403 and attempt < max_attempts - 1 and not has_retry_hdr:
-                        await asyncio.sleep((1.5 * (attempt + 1)) + random.uniform(0.1, 0.3))
-                        continue
-                    if attempt < max_attempts - 1 and retry_after <= 3.0:
-                        await asyncio.sleep(retry_after + random.uniform(0.05, 0.25))
-                        continue
                     self._candle_cooldown_until = max(self._candle_cooldown_until, time.time() + retry_after)
                     break
 
@@ -1044,7 +1051,7 @@ class AngelService:
 
             try:
                 client = await self.get_http_client()
-                resp = await client.post(
+                resp = await self._broker_post(
                     "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData",
                     json=payload,
                     headers=headers,
@@ -1227,6 +1234,42 @@ class AngelService:
             ok, _, _ = self._is_quote_valid_and_fresh(c.token, q, max_age_seconds=10.0)
             if ok and q:
                 out[sym] = round(float(q["ltp"]), 2)
+        return out
+
+    async def executable_prices(self, legs, *, entering=False):
+        """Exact dated contract, executable side, verified exchange timestamp; no LTP fallback."""
+        if not legs: return {}
+        await self.ensure_contracts()
+        pairs = {}
+        for leg in legs:
+            c = self._pick_contract(leg['symbol'], leg['underlying'], leg['strike'], leg['option_type'])
+            if c and c.symbol == leg['symbol']:
+                pairs[leg['symbol']] = c
+        if not pairs:
+            return {}
+        tokens = list({(c.exchange,c.token) for c in pairs.values()})
+        self.stream.watch(tokens, priority=True)
+        quotes = await self.get_token_quotes(tokens, priority=True)
+        out = {}
+        for leg in legs:
+            c = pairs.get(leg['symbol'])
+            q = quotes.get(c.token) if c else None
+            if not q or not self._quote_is_current(q, settings.BROKER_QUOTE_MAX_AGE_SECONDS):
+                continue
+            stamp = self._parse_exchange_quote_time(q)
+            # Never settle using a quote observed before the trade was created.
+            from adaptive_memory import parse_time
+            entered = parse_time(leg.get('created_at') or leg.get('entry_time') or leg.get('entered_at') or leg.get('timestamp'))
+            if entered and (not stamp or stamp < entered): continue
+            buy = (leg.get('side','BUY') == 'BUY') == entering
+            book = q.get('depth') or {}
+            try:
+                bid = float((book.get('buy') or [{}])[0].get('price') or 0)
+                ask = float((book.get('sell') or [{}])[0].get('price') or 0)
+            except (ValueError, TypeError, OverflowError, AttributeError, IndexError):
+                continue
+            if math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask:
+                out[leg.get('id') or leg.get('order_id') or leg['symbol']] = ask if buy else bid
         return out
 
     async def get_option_quote(

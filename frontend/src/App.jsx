@@ -6,11 +6,10 @@ import PositionsPanel from './components/PositionsPanel';
 import OrdersPanel from './components/OrdersPanel';
 import ReplayControls from './components/ReplayControls';
 import OrderModal from './components/OrderModal';
-import PositionSizeModal from './components/PositionSizeModal';
+import BrokerQuotaPanel from './components/BrokerQuotaPanel';
 import ShortcutsModal from './components/ShortcutsModal';
 import AuthModal from './components/AuthModal';
 import DebateArena from './components/DebateArena';
-import QuickScalperBar from './components/QuickScalperBar';
 import WelcomeGuide from './components/WelcomeGuide';
 import BottomNav from './components/BottomNav';
 import { useAuth } from './context/AuthContext';
@@ -24,7 +23,6 @@ import {
   exitPosition,
   exitAllPositions,
   updateStopLoss,
-  resetPortfolio,
   getReplayState,
   getTradeHistory,
   exportTradeHistory,
@@ -33,11 +31,9 @@ import { Activity, Clock, Zap, ChevronDown, ChevronUp, CheckCircle2, AlertTriang
 
 const McxResearch = lazy(() => import('./components/McxResearch'));
 
-const PcrOiPanel = lazy(() => import('./components/PcrOiPanel'));
 
 const PnlHeatmap = lazy(() => import('./components/PnlHeatmap'));
 
-const StrategyPayoff = lazy(() => import('./components/StrategyPayoff'));
 
 const DailyReportModal = lazy(() => import('./components/DailyReportModal'));
 
@@ -89,7 +85,6 @@ export default function App() {
     progress_percent: 0,
   });
   const [showReplayBar, setShowReplayBar] = useState(false);
-  const [showScalper, setShowScalper] = useState(false);
   const positionsRef = useRef(null);
   const [feedInfo, setFeedInfo] = useState({ source: 'stale', marketOpen: false });
 
@@ -105,7 +100,6 @@ export default function App() {
   // Modals state
   const [orderModalData, setOrderModalData] = useState(null);
   const [selectedContract, setSelectedContract] = useState(null);
-  const [showCalculator, setShowCalculator] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const handleOpenOrder = useCallback(
     (data) => {
@@ -252,7 +246,7 @@ export default function App() {
   // Global WebSocket Live Streaming Feed
   useEffect(() => {
     // Wait until auth verification settles to avoid aborting handshake midway
-    if (authLoading) return;
+    if (authLoading || !token) return;
 
     let ws = null;
     let reconnectTimer = null;
@@ -488,17 +482,6 @@ export default function App() {
     }
   };
 
-  // Reset Portfolio Handler
-  const handleResetPortfolio = async () => {
-    if (!window.confirm('Reset virtual portfolio to initial capital ₹10,00,000?')) return;
-    try {
-      await resetPortfolio();
-      showToast('Portfolio reset to ₹10,00,000', 'success');
-      await syncTradingState();
-    } catch (err) {
-      showToast(err?.response?.data?.detail || "Portfolio reset failed. No changes confirmed.", "error");
-    }
-  };
 
   const handleExportHistory = async () => {
     setExporting(true);
@@ -524,18 +507,16 @@ export default function App() {
 
       if (e.key === 'Escape') {
         setOrderModalData(null);
-        setShowCalculator(false);
         setShowShortcuts(false);
       } else if (e.key === '?') {
         setShowShortcuts((prev) => !prev);
       } else if (e.key === '1') {
         openTerminal('trade');
       } else if (e.key === '2') {
-        setActiveTab('oi');
+        setActiveTab('mcx');
       } else if (e.key === '3') {
         setActiveTab('pnl');
-      } else if (e.key === '4') {
-        setActiveTab('payoff');
+
       } else if (e.shiftKey && (e.key === 'X' || e.key === 'x')) {
         handleExitAllPositions();
       }
@@ -574,9 +555,7 @@ export default function App() {
         feedInfo={feedInfo}
         activeTab={activeTab}
         setActiveTab={(tab) => tab === 'terminal' ? openTerminal('trade') : setActiveTab(tab)}
-        onResetPortfolio={handleResetPortfolio}
         onOpenReplay={() => setShowReplayBar(true)}
-        onOpenCalculator={() => setShowCalculator(true)}
         onOpenShortcuts={() => setShowShortcuts(true)}
         onOpenReport={() => setShowDailyReportModal(true)}
         onOpenAuth={(tab = 'login') => {
@@ -602,6 +581,7 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="app-main flex-1 min-w-0 p-3 lg:p-4 pb-24 md:pb-4 max-w-[1920px] w-full mx-auto">
+        {user && <BrokerQuotaPanel key={user.id} />}
         {/* Terminal navigation: panels stay mounted to preserve chart and debate state. */}
         {activeTab === 'terminal' && (
           <div className="terminal-nav mb-4 bg-white border border-slate-200 rounded-2xl p-2 sm:p-3 shadow-sm">
@@ -736,24 +716,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Quick trade dock: hidden until asked for, so Positions stays in view */}
-              <div className="rounded-xl border border-slate-800 bg-slate-900/50">
-                <button
-                  onClick={() => setShowScalper((v) => !v)}
-                  className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-slate-300 hover:text-ink"
-                >
-                  <span className="flex items-center gap-2">
-                    <Zap size={13} className="text-amber-400" />
-                    Quick trade (1-tap ATM buy)
-                  </span>
-                  {showScalper ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                </button>
-                {showScalper && (
-                  <div className="px-2 pb-2">
-                    <QuickScalperBar selectedIndex={selectedIndex} spotPrice={spotPrice} onPlaceOrder={handlePlaceOrder} />
-                  </div>
-                )}
-              </div>
             </div>
           </div>
         </section>
@@ -786,31 +748,10 @@ export default function App() {
         </section>
 
         {activeTab === 'mcx' && <Suspense fallback={<div className="p-4 text-slate-500">Loading MCX…</div>}><McxResearch signedIn={Boolean(user)} /></Suspense>}
-        {/* Tab 2: OI & Greeks Analysis */}
-        {activeTab === 'oi' && (
-          <div className="max-w-6xl mx-auto">
-            <Suspense fallback={<div className="p-4 text-slate-500">Loading…</div>}><PcrOiPanel selectedIndex={selectedIndex} spotPrice={spotPrice} /></Suspense>
-          </div>
-        )}
-
         {/* Tab 3: P&L Journal & Calendar Heatmap */}
         {activeTab === 'pnl' && (
           <div className="max-w-6xl mx-auto">
             <Suspense fallback={<div className="p-4 text-slate-500">Loading…</div>}><PnlHeatmap /></Suspense>
-          </div>
-        )}
-
-        {/* Tab 4: Strategy Payoff Analyzer */}
-        {activeTab === 'payoff' && (
-          <div className="max-w-6xl mx-auto">
-            <Suspense fallback={<div className="p-4 text-slate-500">Loading…</div>}><StrategyPayoff
-              selectedIndex={selectedIndex}
-              spotPrice={spotPrice}
-              onExecuteSuccess={() => {
-                syncTradingState();
-                openTerminal('trade');
-              }}
-            /></Suspense>
           </div>
         )}
 
@@ -825,28 +766,6 @@ export default function App() {
           availableCash={portfolio.available_margin ?? portfolio.cash_balance ?? portfolio.capital ?? 1000000}
           onClose={() => setOrderModalData(null)}
           onSubmitOrder={handlePlaceOrder}
-        />
-      )}
-
-      {/* Position Size & Risk Calculator Modal */}
-      {showCalculator && (
-        <PositionSizeModal
-          availableCapital={portfolio.available_margin ?? portfolio.cash_balance ?? portfolio.capital ?? 1000000}
-          selectedIndex={selectedIndex}
-          onClose={() => setShowCalculator(false)}
-          onApplyToOrder={(data) => {
-            setOrderModalData({
-              symbol: data.symbol,
-              strike: spotPrice,
-              optionType: 'CE',
-              side: 'BUY',
-              lots: data.lots,
-              ltp: data.price,
-              bid: data.price,
-              ask: data.price,
-              lotSize: selectedIndex === 'BANKNIFTY' ? 15 : 25,
-            });
-          }}
         />
       )}
 

@@ -825,20 +825,6 @@ export default function DebateArena({
             >
               NIFTY 50
             </button>
-            <button
-              onClick={() => {
-                setArchivedDebate(null);
-                setCurrentSymbol('BANKNIFTY');
-                onSelectIndex('BANKNIFTY');
-              }}
-              className={`px-3 py-1.5 rounded-lg font-bold font-mono transition-all ${
-                currentSymbol === 'BANKNIFTY'
-                  ? 'bg-cyan-600 text-white shadow-md'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              BANK NIFTY
-            </button>
           </div>
 
           {/* History Button */}
