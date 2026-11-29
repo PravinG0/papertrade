@@ -630,6 +630,8 @@ export default function App() {
                   setSelectedContract(null);
                 }}
                 spotPrice={spotPrice}
+                marketOpen={feedInfo.marketOpen}
+                userId={user?.id ?? null}
                 onOpenOrder={handleOpenOrder}
                 onSelectContract={(contract) => setSelectedContract(contract)}
                 onExecuteBasket={async (legs) => {

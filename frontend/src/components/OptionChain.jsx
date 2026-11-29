@@ -22,6 +22,8 @@ export default function OptionChain({
   selectedIndex = 'NIFTY',
   onSelectIndex = () => {},
   spotPrice = 0,
+  marketOpen = true,
+  userId = null,
   onOpenOrder = () => {},
   onSelectContract = () => {},
   onExecuteBasket = null,
@@ -118,15 +120,9 @@ export default function OptionChain({
           }
         }
       } catch (e) {
-        // Fallback default expiries if endpoint not ready
-        const defaultExpiries = [
-          { date: 'Current Week', label: 'Current Week' },
-          { date: 'Next Week', label: 'Next Week' },
-          { date: 'Monthly', label: 'Monthly' },
-        ];
         if (isSubscribed) {
-          setExpiries(defaultExpiries);
-          setSelectedExpiry(defaultExpiries[0].date);
+          setExpiries([]);
+          setSelectedExpiry(null);
         }
       }
     }
@@ -134,7 +130,7 @@ export default function OptionChain({
     return () => {
       isSubscribed = false;
     };
-  }, [selectedIndex]);
+  }, [selectedIndex, userId]);
 
   // Fetch option chain
   const chainBusy = useRef(false);
@@ -156,24 +152,42 @@ export default function OptionChain({
           lot_size: res.data?.lot_size || null,
           vix: res.data?.vix ?? null,
         });
+        if (Array.isArray(res.data?.available_expiries) && res.data.available_expiries.length > 0) {
+          setExpiries(res.data.available_expiries.map((item) => ({
+            date: item.date || item.label || String(item),
+            label: item.label || item.date || String(item),
+          })));
+          if (!selectedExpiry && res.data?.expiry?.date) {
+            setSelectedExpiry(res.data.expiry.date);
+          }
+        }
       }
     } catch (err) {
       if(ticket!==generation.current) return;
       console.warn('Failed to fetch option chain from backend:', err);
-      // Never invent fake random option prices on feed failure; mark stale and show unavailability notice.
-      setChainMeta((m) => ({ ...m, data_source: 'offline' }));
-      setError('Option chain data unavailable. Check backend connection or Angel One market feed.');
+      // Never invent fake random option prices on feed failure; mark stale/closed and show unavailability notice.
+      if (!marketOpen) {
+        setChainMeta((m) => ({ ...m, data_source: 'closed_unavailable' }));
+        setError('Market Closed — Quotes Unavailable');
+      } else {
+        setChainMeta((m) => ({ ...m, data_source: 'offline' }));
+        setError('Option chain data unavailable. Check backend connection or Angel One market feed.');
+      }
     } finally {
       if(ticket===generation.current){chainBusy.current = false;setLoading(false);}
     }
-  }, [selectedIndex, strikeCount, selectedExpiry]);
+  }, [selectedIndex, strikeCount, selectedExpiry, marketOpen]);
 
   useEffect(() => {
     generation.current++;chainBusy.current=false;setChain([]);setChainMeta({data_source:null,lot_size:null,vix:null});
     fetchChain();let last=Date.now();
-    const timer=setInterval(()=>{if(!streamRef.current||Date.now()-last>=30000){last=Date.now();fetchChain();}},5000);
+    const pollMs = marketOpen ? 30000 : 300000;
+    const timer=setInterval(()=>{
+      if(!marketOpen){if(Date.now()-last>=pollMs){last=Date.now();fetchChain();}return;}
+      if(!streamRef.current||Date.now()-last>=pollMs){last=Date.now();fetchChain();}
+    }, marketOpen ? 5000 : 60000);
     return ()=>{clearInterval(timer);generation.current++;chainBusy.current=false;};
-  }, [fetchChain]);
+  }, [fetchChain, marketOpen, userId]);
 
   // Compute calculated ATM and max OI for bars
   const calculatedAtm = useMemo(() => {
@@ -243,14 +257,18 @@ export default function OptionChain({
               title={
                 chainMeta.data_source === 'closed'
                   ? 'NSE market is closed. Displaying last Angel One closing quotes (trading disabled until market opens).'
-                  : 'These prices are simulated, not real Angel One quotes. They will NOT match your broker.'
+                  : chainMeta.data_source === 'closed_unavailable'
+                    ? 'NSE market is closed and closing option quotes are unavailable from Angel One.'
+                    : 'These prices are simulated, not real Angel One quotes. They will NOT match your broker.'
               }
             >
               {chainMeta.data_source === 'closed'
-                ? '● Market Closed · Closing Prices'
-                : chainMeta.data_source === 'offline'
-                  ? '⚠ Offline demo data'
-                  : '⚠ Simulated prices'}
+                ? '● Market Closed — Closing Prices'
+                : chainMeta.data_source === 'closed_unavailable'
+                  ? '● Market Closed — Quotes Unavailable'
+                  : chainMeta.data_source === 'offline'
+                    ? '⚠ Offline demo data'
+                    : '⚠ Simulated prices'}
             </div>
           )}
           {chainMeta.data_source === 'live' && (

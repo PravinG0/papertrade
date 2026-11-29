@@ -390,9 +390,10 @@ class AngelService:
                 lookup()
         if any(not q.get("_market_closed") for q in result.values()):
             self._last_live_ok = time.time()
-        # Bound idle REST cache independently of stream subscriptions.
+        # Bound idle REST cache independently of stream subscriptions (longer during market closure to save quota).
         now = time.time()
-        self._rest_quote_cache = {k:v for k,v in self._rest_quote_cache.items() if now-v[0]<60}
+        cache_retention = 300.0 if not self._nse_is_open() else 60.0
+        self._rest_quote_cache = {k:v for k,v in self._rest_quote_cache.items() if now-v[0]<cache_retention}
         return result
 
     # ── Spot Indices ─────────────────────────────────────────────────────────
@@ -409,7 +410,9 @@ class AngelService:
 
         quotes_by_sym: dict[str, dict[str, Any]] = {}
         fetched = await self.get_token_quotes(
-            [(e, t) for e, toks in exchange_tokens.items() for t in toks], ttl=4.0, allow_closed=True
+            [(e, t) for e, toks in exchange_tokens.items() for t in toks],
+            ttl=300.0 if not self._nse_is_open() else 4.0,
+            allow_closed=True,
         )
         vix_item = fetched.get("99926017")
         if vix_item and float(vix_item.get("ltp") or 0) > 0:
@@ -1384,7 +1387,9 @@ class AngelService:
             return None
 
         quotes = await self.get_token_quotes(
-            [(c.exchange, c.token) for c in contracts.values()], ttl=4.0, allow_closed=True
+            [(c.exchange, c.token) for c in contracts.values()],
+            ttl=300.0 if not self._nse_is_open() else 4.0,
+            allow_closed=True,
         )
         if not quotes:
             return None

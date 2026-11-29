@@ -181,3 +181,45 @@ async def test_closed_market_indices_display_real_close_while_spot_price_rejects
 
     with pytest.raises(ValueError):
         await svc.get_spot_price("NIFTY")
+
+
+@pytest.mark.asyncio
+async def test_closed_market_caches_quotes_to_avoid_quota_burn(monkeypatch):
+    from datetime import timedelta
+    from angel_service import AngelService
+
+    svc = AngelService()
+    monkeypatch.setattr(svc, "is_configured", lambda: True)
+    monkeypatch.setattr(svc, "_nse_is_open", lambda now_dt=None: False)
+    svc.stream.enabled = False
+
+    closed_ts = (datetime.now(tz=IST) - timedelta(hours=6)).strftime("%d-%b-%Y %H:%M:%S")
+    calls = 0
+
+    async def fake_fetch_quotes(exchange_tokens, *, priority=False, allow_closed=False):
+        import time as _t
+        nonlocal calls
+        calls += 1
+        item = {
+            "exchange": "NSE",
+            "symbolToken": "99926000",
+            "tradingSymbol": "Nifty 50",
+            "ltp": 25607.20,
+            "close": 25593.85,
+            "exchFeedTime": closed_ts,
+            "_transport": "rest",
+            "_market_closed": True,
+        }
+        svc._rest_quote_cache[("NSE", "99926000")] = (_t.time(), item)
+        return {"99926000": item}
+
+    monkeypatch.setattr(svc, "fetch_quotes", fake_fetch_quotes)
+
+    first = await svc.get_spot_indices()
+    assert next(r for r in first if r["symbol"] == "NIFTY")["source"] == "closed"
+    assert calls == 1
+
+    # Second call within closed-market 300s cache window must reuse cached quote
+    second = await svc.get_spot_indices()
+    assert next(r for r in second if r["symbol"] == "NIFTY")["ltp"] == 25607.2
+    assert calls == 1
