@@ -253,6 +253,14 @@ class AngelService:
         start_t, end_t = get_session_bounds(now_dt)
         return start_t <= now_dt.time() <= end_t
 
+    @classmethod
+    def _exchange_is_open(cls, exchange: str, now_dt: Optional[datetime] = None) -> bool:
+        now_dt = now_dt or datetime.now(tz=IST)
+        if str(exchange or "").upper() == "MCX":
+            bounds = configured_mcx_bounds(now_dt)
+            return bool(bounds and bounds[0] <= now_dt.time() <= bounds[1])
+        return cls._nse_is_open(now_dt)
+
     async def fetch_quotes(self, exchange_tokens: dict[str, list[str]], *, priority=False, allow_closed: bool = False) -> dict[str, dict[str, Any]]:
         """Throttled SmartAPI FULL-mode quote call. Returns {symbolToken: item}. Never raises."""
         exchange_tokens = {k: v for k, v in exchange_tokens.items() if v}
@@ -301,7 +309,7 @@ class AngelService:
                     item = dict(item, exchange=ex, _transport="rest")
                     if self._quote_is_current(item, settings.BROKER_QUOTE_MAX_AGE_SECONDS):
                         item.pop("_market_closed", None)
-                    elif allow_closed and not self._nse_is_open() and self._quote_is_current(item, 7 * 86400):
+                    elif allow_closed and not self._exchange_is_open(ex) and self._quote_is_current(item, 7 * 86400):
                         item["_market_closed"] = True
                     else:
                         continue
@@ -347,22 +355,29 @@ class AngelService:
         if self.stream.enabled:
             self.stream.watch(items)
         max_age = settings.BROKER_QUOTE_MAX_AGE_SECONDS
-        closed_ok = allow_closed and not self._nse_is_open()
-        effective_max_age = 7 * 86400 if closed_ok else max_age
         result = {}
         def lookup():
             missing = []
             for ex, tok in items:
+                ex_open = self._exchange_is_open(ex)
+                ex_closed_ok = allow_closed and not ex_open
+                effective_max_age = 7 * 86400 if ex_closed_ok else max_age
+                ex_ttl = max(ttl, 300.0) if ex_closed_ok else max(min(ttl, 10.0), 2.0)
                 q = self.stream.get(ex, tok, max_age=max_age) if self.stream.enabled else None
                 if q is None:
                     cached = self._rest_quote_cache.get((ex, tok))
-                    if cached and time.time()-cached[0] < max(ttl, 2.0) and self._quote_is_current(cached[1], effective_max_age):
+                    if (
+                        cached
+                        and not (ex_open and cached[1].get("_market_closed"))
+                        and time.time() - cached[0] < ex_ttl
+                        and self._quote_is_current(cached[1], effective_max_age)
+                    ):
                         q = cached[1]
-                if q is not None and self._quote_is_current(q, max_age):
+                if q is not None and not (ex_open and q.get("_market_closed")) and self._quote_is_current(q, max_age):
                     q_copy = q.copy()
                     q_copy.pop("_market_closed", None)
                     result[tok] = q_copy
-                elif q is not None and closed_ok and self._quote_is_current(q, effective_max_age):
+                elif q is not None and ex_closed_ok and self._quote_is_current(q, effective_max_age):
                     q_copy = q.copy()
                     q_copy["_market_closed"] = True
                     result[tok] = q_copy
@@ -390,10 +405,13 @@ class AngelService:
                 lookup()
         if any(not q.get("_market_closed") for q in result.values()):
             self._last_live_ok = time.time()
-        # Bound idle REST cache independently of stream subscriptions (longer during market closure to save quota).
+        # Bound idle REST cache per exchange: closed-display quotes keep 300s, live exchanges keep 60s, and stale closed quotes are evicted on reopen.
         now = time.time()
-        cache_retention = 300.0 if not self._nse_is_open() else 60.0
-        self._rest_quote_cache = {k:v for k,v in self._rest_quote_cache.items() if now-v[0]<cache_retention}
+        self._rest_quote_cache = {
+            k: v for k, v in self._rest_quote_cache.items()
+            if not (self._exchange_is_open(k[0]) and v[1].get("_market_closed"))
+            and (now - v[0]) < (300.0 if (not self._exchange_is_open(k[0]) and v[1].get("_market_closed")) else 60.0)
+        }
         return result
 
     # ── Spot Indices ─────────────────────────────────────────────────────────

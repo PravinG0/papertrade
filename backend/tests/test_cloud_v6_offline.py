@@ -223,3 +223,73 @@ async def test_closed_market_caches_quotes_to_avoid_quota_burn(monkeypatch):
     second = await svc.get_spot_indices()
     assert next(r for r in second if r["symbol"] == "NIFTY")["ltp"] == 25607.2
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_nse_closed_mcx_open_exchange_specific_cache_and_reopen_invalidation(monkeypatch):
+    import time as _t
+    from datetime import timedelta
+    from angel_service import AngelService
+
+    svc = AngelService()
+    monkeypatch.setattr(svc, "is_configured", lambda: True)
+    svc.stream.enabled = False
+
+    nse_open = False
+    mcx_open = True
+    monkeypatch.setattr(svc, "_exchange_is_open", lambda ex, now_dt=None: mcx_open if str(ex).upper() == "MCX" else nse_open)
+    monkeypatch.setattr(svc, "_nse_is_open", lambda now_dt=None: nse_open)
+
+    now_dt = datetime.now(tz=IST)
+    closed_ts = (now_dt - timedelta(hours=4)).strftime("%d-%b-%Y %H:%M:%S")
+    live_ts = now_dt.strftime("%d-%b-%Y %H:%M:%S")
+
+    # Seed an old (15s) MCX cache entry and a fresh-in-cache (15s) NSE closing entry
+    nse_closed_item = {
+        "exchange": "NSE", "symbolToken": "99926000", "tradingSymbol": "Nifty 50",
+        "ltp": 25607.20, "exchFeedTime": closed_ts, "_transport": "rest", "_market_closed": True,
+    }
+    mcx_old_item = {
+        "exchange": "MCX", "symbolToken": "444001", "tradingSymbol": "CRUDEOIL",
+        "ltp": 5800.0, "exchFeedTime": (now_dt - timedelta(seconds=20)).strftime("%d-%b-%Y %H:%M:%S"), "_transport": "rest",
+    }
+    svc._rest_quote_cache[("NSE", "99926000")] = (_t.time() - 15.0, nse_closed_item)
+    svc._rest_quote_cache[("MCX", "444001")] = (_t.time() - 15.0, mcx_old_item)
+
+    fetched_batches = []
+
+    async def fake_fetch_quotes(exchange_tokens, *, priority=False, allow_closed=False):
+        fetched_batches.append(dict(exchange_tokens))
+        out = {}
+        if "MCX" in exchange_tokens:
+            fresh_mcx = {
+                "exchange": "MCX", "symbolToken": "444001", "tradingSymbol": "CRUDEOIL",
+                "ltp": 5812.5, "exchFeedTime": live_ts, "_transport": "rest",
+            }
+            svc._rest_quote_cache[("MCX", "444001")] = (_t.time(), fresh_mcx)
+            out["444001"] = fresh_mcx
+        if "NSE" in exchange_tokens and not nse_open and allow_closed:
+            svc._rest_quote_cache[("NSE", "99926000")] = (_t.time(), nse_closed_item)
+            out["99926000"] = nse_closed_item
+        return out
+
+    monkeypatch.setattr(svc, "fetch_quotes", fake_fetch_quotes)
+
+    # 1. Mixed request with ttl=300 & allow_closed=True: NSE reuses 300s closed cache, MCX MUST fetch fresh
+    res = await svc.get_token_quotes([("NSE", "99926000"), ("MCX", "444001")], ttl=300.0, allow_closed=True)
+    assert res["99926000"]["_market_closed"] is True
+    assert res["444001"]["ltp"] == 5812.5
+    assert "_market_closed" not in res["444001"]
+    assert fetched_batches == [{"MCX": ["444001"]}]
+
+    # 2. Trading path (allow_closed=False) rejects NSE closed quote even while cached
+    trading_res = await svc.get_token_quotes([("NSE", "99926000"), ("MCX", "444001")], ttl=4.0, allow_closed=False)
+    assert "99926000" not in trading_res
+    assert trading_res["444001"]["ltp"] == 5812.5
+
+    # 3. When NSE reopens, cached closing quote is immediately evicted & not treated as fresh
+    nse_open = True
+    fetched_batches.clear()
+    reopen_res = await svc.get_token_quotes([("NSE", "99926000")], ttl=300.0, allow_closed=True)
+    assert "99926000" not in reopen_res
+    assert ("NSE", "99926000") not in svc._rest_quote_cache
