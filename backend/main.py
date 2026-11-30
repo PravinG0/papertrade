@@ -510,8 +510,9 @@ async def broker_quota_status(current_user: UserModel = Depends(get_current_user
 
 @app.get('/api/gemini/quota')
 async def gemini_quota_status(current_user: UserModel = Depends(get_current_user)):
-    from gemini_gateway import token_status
-    return await token_status()
+    from gemini_gateway import models_status, token_status
+    tok = await token_status()
+    return {**tok, "models": await models_status()}
 
 
 @app.get("/api/indices", dependencies=[Depends(require_market_access)])

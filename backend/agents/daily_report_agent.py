@@ -34,7 +34,7 @@ from google import genai
 from google.genai import types as genai_types
 from sqlalchemy import select
 
-from config import gemini_candidate_models, get_index_spec, normalize_index_symbol, settings
+from config import gemini_models_for_role, get_index_spec, normalize_index_symbol, settings
 from database import (
     DailyReportModel,
     DebateRecordModel,
@@ -43,7 +43,7 @@ from database import (
     ist_now_str,
 )
 
-from gemini_gateway import generate as generate_gemini
+from gemini_gateway import can_use_model, generate as generate_gemini
 
 logger = logging.getLogger("daily_report_agent")
 IST = ZoneInfo("Asia/Kolkata")
@@ -392,12 +392,15 @@ class DailyReportAgent:
         """Call Google Gemini to generate comprehensive analysis and report."""
         user_prompt = self._build_gemini_prompt(ctx)
 
-        models_to_try = gemini_candidate_models()
+        models_to_try = gemini_models_for_role("report")
 
-        for model_name in models_to_try:
+        for idx, model_name in enumerate(models_to_try):
+            if not await can_use_model(model_name):
+                continue
             try:
                 response = await asyncio.wait_for(
                     generate_gemini(self._client,
+                        is_fallback=(idx > 0),
                         model=model_name,
                         contents=user_prompt,
                         config=genai_types.GenerateContentConfig(

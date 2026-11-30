@@ -22,11 +22,11 @@ from google import genai
 from google.genai import types as genai_types
 from sqlalchemy import select
 
-from config import gemini_candidate_models, get_index_spec, normalize_index_symbol, settings
+from config import gemini_models_for_role, get_index_spec, normalize_index_symbol, settings
 from database import DailyReportModel, DebateRecordModel, PaperTradeModel, async_session_factory
 from paper_engine import paper_engine
 
-from gemini_gateway import generate as generate_gemini
+from gemini_gateway import can_use_model, generate as generate_gemini
 
 logger = logging.getLogger("report_agent")
 IST = ZoneInfo("Asia/Kolkata")
@@ -362,11 +362,14 @@ class ReportAgent:
                 f"Session Metrics:\n{json.dumps(metrics, indent=2)}\n\n"
                 f"Executed Trades & AI Debate Context:\n{json.dumps(enriched_trades, indent=2)}"
             )
-            models_to_try = gemini_candidate_models()
-            for model_name in models_to_try:
+            models_to_try = gemini_models_for_role("review")
+            for idx, model_name in enumerate(models_to_try):
+                if not await can_use_model(model_name):
+                    continue
                 try:
                     response = await asyncio.wait_for(
                         generate_gemini(self._client,
+                            is_fallback=(idx > 0),
                             model=model_name,
                             contents=prompt,
                             config=genai_types.GenerateContentConfig(

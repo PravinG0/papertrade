@@ -41,3 +41,15 @@
 - **New modules & wiring:** `exit_monitor.py` & `mcx_exit_monitor.py` (tick-triggered durable exit intents), `completed_cache.py` (bounded completed historical candle cache in `app_kv`), `broker_stream.py` (observed candle reconciliation), `token_budget.py` & `/api/gemini/quota` (Gemini input-token reservations), `market_push.py` & `marketStream.js` (browser WS quote streaming with stale protection), manual NSE monetary risk controls, and MCX manual order idempotency.
 - **Verified offline tests:** `447 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules) passed.
 - **Safety gates:** `V62_AUTO_EXECUTION_VERIFIED=false`, `V6_AUTO_EXECUTION_ENABLED=false`, `MCX_AUTO_EXECUTION_ENABLED=false`, `NSE_SHADOW_ENABLED=false`, `MCX_SHADOW_ENABLED=false`. No production DB migrations or wallet resets applied.
+
+---
+## Gemini Multi-Model Routing, Per-Model Quotas & Circuit Breakers
+- **Per-agent models (`config.py`):**
+  - Bull & Bear: `gemini-3.1-flash-lite` (fallback `gemini-3.5-flash-lite`)
+  - Judge & Daily Report: `gemini-3.5-flash-lite` (fallback `gemini-3.1-flash-lite`)
+  - Advanced Review (`report_agent.py`): `gemini-3.8-flash` (fallback `gemini-3.5-flash-lite`)
+- **Provisional per-model safety ceilings (`gemini_gateway.py`):**
+  - `gemini-3.1-flash-lite` & `gemini-3.5-flash-lite`: `12 RPM`, `200,000 TPM`, `400 RPD`
+  - `gemini-3.8-flash`: `4 RPM`, `200,000 TPM`, `15 RPD` (not a mandatory dependency for normal debates)
+- **Resilience & Monitoring:** Persistent per-model RPM/TPM/RPD tracking in `app_kv` (`gemini-models-v622:*`), automatic `429`/`503`/timeout circuit breakers, pre-debate quota reservation (`check_debate_quota`), `10m` staggered MCX scheduler, and expanded Gemini monitoring table in `BrokerQuotaPanel.jsx` (`/api/gemini/quota`).
+- **Verified offline tests:** `453 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules) passed.

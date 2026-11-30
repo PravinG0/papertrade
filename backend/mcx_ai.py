@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from config import automatic_execution_verified
-from gemini_gateway import generate as generate_gemini
+from gemini_gateway import can_use_model, generate as generate_gemini
 import asyncio
 import json
 import logging
@@ -108,7 +108,7 @@ def risk_guard(data, contract, now, risk, *, max_trades, max_risk_pct, max_loss_
 
 async def gemini_json(role, context, memory):
     """Use commodity prompts, not NSE's index-specific risk clamp or VIX assumptions."""
-    from config import settings, gemini_candidate_models
+    from config import settings, gemini_models_for_role
     from google import genai
     from google.genai import types
     if not settings.GEMINI_API_KEY:
@@ -126,9 +126,11 @@ async def gemini_json(role, context, memory):
             'Return integer confidence 1..10, thesis, arguments (nonempty array of strings). Acknowledge conflicting evidence.')
     client=genai.Client(api_key=settings.GEMINI_API_KEY)
     try:
-        for model in gemini_candidate_models()[:2]:
+        for idx, model in enumerate(gemini_models_for_role(role)):
+            if not await can_use_model(model):
+                continue
             try:
-                response=await asyncio.wait_for(generate_gemini(client,model=model,
+                response=await asyncio.wait_for(generate_gemini(client,is_fallback=(idx > 0),model=model,
                     contents=json.dumps(context,allow_nan=False),config=types.GenerateContentConfig(
                         system_instruction=prompt_with_memory(base,memory),response_mime_type='application/json',temperature=.2)),20)
                 result=json.loads(response.text)
@@ -210,7 +212,7 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
 
 
 def default_config():
-    return {'enabled':False,'auto_execute':False,'interval':5,'lots':1,'max_trades':5,'future':None,'expiry':None,
+    return {'enabled':False,'auto_execute':False,'interval':10,'lots':1,'max_trades':5,'future':None,'expiry':None,
         'generation':uuid.uuid4().hex,'next_run':None,'lease_until':None,'last_error':None}
 
 
@@ -255,7 +257,7 @@ async def claim(uid, scheduled):
         if scheduled and (not cfg['enabled'] or not session_active(now) or (due and due>now)): return None
         token=uuid.uuid4().hex
         cfg.update(lease_until=(now+timedelta(minutes=5)).isoformat(),lease_token=token)
-        if scheduled: cfg['next_run']=(now+timedelta(minutes=cfg['interval'])).isoformat()
+        if scheduled: cfg['next_run']=(now+timedelta(minutes=cfg['interval'],seconds=90)).isoformat()
         return dict(cfg)
 
 

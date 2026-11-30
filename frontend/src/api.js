@@ -63,6 +63,7 @@ api.auth = auth;
 // Market Feed Endpoints
 export const getStatus = () => api.get('/status');
 export const getBrokerQuota = () => api.get('/broker/quota');
+export const getGeminiQuota = () => api.get('/gemini/quota');
 
 export const getIndices = () => api.get('/indices');
 

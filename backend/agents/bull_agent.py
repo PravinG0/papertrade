@@ -16,11 +16,11 @@ from typing import Any, Optional
 from google import genai
 from google.genai import types as genai_types
 
-from config import gemini_candidate_models, settings
+from config import gemini_models_for_role, settings
 from adaptive_memory import prompt_with_memory
 from debate_schemas import BullAgentOutput, MarketSnapshot
 
-from gemini_gateway import generate as generate_gemini
+from gemini_gateway import can_use_model, generate as generate_gemini
 
 logger = logging.getLogger("bull_agent")
 
@@ -87,13 +87,16 @@ class BullAgent:
         user_prompt += "\nIndependent completed-bar multi-timeframe data (UNKNOWN means unavailable; do not invent). Regime: " + snapshot.market_regime + "; frames: " + json.dumps(snapshot.timeframes)
         user_prompt += f"\nSession open: {snapshot.day_open}; session price reference: {snapshot.session_reference}. If not VWAP, do not call it true VWAP."
 
-        models_to_try = gemini_candidate_models()
+        models_to_try = gemini_models_for_role("bull")
 
         if self._client:
-            for model_name in models_to_try:
+            for idx, model_name in enumerate(models_to_try):
+                if not await can_use_model(model_name):
+                    continue
                 try:
                     response = await asyncio.wait_for(
                         generate_gemini(self._client,
+                            is_fallback=(idx > 0),
                             model=model_name,
                             contents=user_prompt,
                             config=genai_types.GenerateContentConfig(

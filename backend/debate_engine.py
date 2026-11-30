@@ -459,11 +459,17 @@ class DebateEngine:
 
     async def run_debate(self, symbol: str = "NIFTY", user_id: Optional[int] = None) -> DebateSession:
         """Execute full three-agent debate sequence: Bull -> Bear -> Judge."""
+        import time as _t
+        t0 = _t.monotonic()
         sym = require_active_index(symbol)
         logger.info("Starting AI Debate round for %s", sym)
 
-        # 1. Ingest market snapshot
+        # 1. Ingest and validate market snapshot BEFORE consuming Gemini quota
         snapshot = await self.build_snapshot(sym)
+        snap_sec = _t.monotonic() - t0
+
+        from gemini_gateway import check_debate_quota
+        await check_debate_quota(("bull", "bear", "judge"))
 
         # Account-scoped memory per request; never mutate shared agent prompts.
         try:
@@ -472,12 +478,20 @@ class DebateEngine:
             logger.warning("Memory lookup unavailable: %s", type(exc).__name__)
             memory = "### EPISODIC TRADING MEMORY (LESSONS FROM RECENT LOSSES & WINS)\nHistorical memory unavailable; do not invent prior results."
         # 2. Run Bull Agent & Bear Agent in parallel for low latency
+        t_bb = _t.monotonic()
         bull_task = asyncio.create_task(self.bull_agent.analyze(snapshot, memory=memory))
         bear_task = asyncio.create_task(self.bear_agent.analyze(snapshot, memory=memory))
         bull_output, bear_output = await asyncio.gather(bull_task, bear_task)
+        bb_sec = _t.monotonic() - t_bb
 
         # 3. Run Judge Agent evaluation with cross-examination
+        t_j = _t.monotonic()
         judge_output = await self.judge_agent.evaluate(snapshot, bull_output, bear_output, memory=memory)
+        j_sec = _t.monotonic() - t_j
+        logger.info(
+            "Debate stage timings for %s: snapshot=%.2fs, bull_bear=%.2fs, judge=%.2fs, total=%.2fs",
+            sym, snap_sec, bb_sec, j_sec, _t.monotonic() - t0,
+        )
         original_verdict = judge_output.verdict
         original_proposal = judge_output.model_dump(mode="json")
         original_proposal["available_at"] = datetime.now(IST).isoformat()

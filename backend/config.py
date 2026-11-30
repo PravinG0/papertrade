@@ -108,11 +108,24 @@ class Settings(BaseSettings):
 
     # ── Gemini AI Configuration ──────────────────────────────────────────
     GEMINI_API_KEY: str = Field(default="")
-    GEMINI_MAX_REQUESTS_PER_MINUTE: int = Field(default=8, ge=1)
-    GEMINI_MAX_REQUESTS_PER_DAY: int = Field(default=300, ge=1)
-    GEMINI_MAX_INPUT_TOKENS_PER_MINUTE: int = Field(default=100000, ge=1)
+    GEMINI_MAX_REQUESTS_PER_MINUTE: int = Field(default=12, ge=1)
+    GEMINI_MAX_REQUESTS_PER_DAY: int = Field(default=400, ge=1)
+    GEMINI_MAX_INPUT_TOKENS_PER_MINUTE: int = Field(default=200000, ge=1)
     GEMINI_MAX_CONCURRENT: int = Field(default=2, ge=1)
-    GEMINI_MODEL: str = Field(default="gemini-3.8-flash")
+    GEMINI_MODEL: str = Field(default="gemini-3.1-flash-lite")
+
+    # Per-agent model and fallback configuration
+    GEMINI_BULL_MODEL: str = Field(default="gemini-3.1-flash-lite")
+    GEMINI_BEAR_MODEL: str = Field(default="gemini-3.1-flash-lite")
+    GEMINI_JUDGE_MODEL: str = Field(default="gemini-3.5-flash-lite")
+    GEMINI_REVIEW_MODEL: str = Field(default="gemini-3.8-flash")
+    GEMINI_REPORT_MODEL: str = Field(default="gemini-3.5-flash-lite")
+
+    GEMINI_BULL_FALLBACK_MODEL: str = Field(default="gemini-3.5-flash-lite")
+    GEMINI_BEAR_FALLBACK_MODEL: str = Field(default="gemini-3.5-flash-lite")
+    GEMINI_JUDGE_FALLBACK_MODEL: str = Field(default="gemini-3.1-flash-lite")
+    GEMINI_REVIEW_FALLBACK_MODEL: str = Field(default="gemini-3.5-flash-lite")
+    GEMINI_REPORT_FALLBACK_MODEL: str = Field(default="gemini-3.1-flash-lite")
 
     # Adaptive paper-trading memory and hard risk rules
     MEMORY_SHORT_DAYS: int = Field(default=5, ge=1, le=30)
@@ -321,8 +334,21 @@ def get_session_bounds(now):
     return session_bounds(now, parse_holidays(settings.EXCHANGE_HOLIDAYS), parse_special_sessions(settings.EXCHANGE_SPECIAL_SESSIONS))
 
 
+def gemini_models_for_role(role: str) -> list[str]:
+    """Return ordered [primary, fallback] models for an agent role without mandatory 3.8 dependency."""
+    key = str(role or "").strip().lower()
+    mapping = {
+        "bull": (settings.GEMINI_BULL_MODEL, settings.GEMINI_BULL_FALLBACK_MODEL),
+        "bear": (settings.GEMINI_BEAR_MODEL, settings.GEMINI_BEAR_FALLBACK_MODEL),
+        "judge": (settings.GEMINI_JUDGE_MODEL, settings.GEMINI_JUDGE_FALLBACK_MODEL),
+        "review": (settings.GEMINI_REVIEW_MODEL, settings.GEMINI_REVIEW_FALLBACK_MODEL),
+        "report": (settings.GEMINI_REPORT_MODEL, settings.GEMINI_REPORT_FALLBACK_MODEL),
+    }
+    primary, fallback = mapping.get(key, (settings.GEMINI_MODEL or "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"))
+    return list(dict.fromkeys(m for m in (primary, fallback) if m))
+
+
 def gemini_candidate_models() -> list[str]:
-    """Ordered Gemini models with one primary retry plus active free-tier failover."""
-    primary = settings.GEMINI_MODEL or "gemini-3.8-flash"
-    unique = list(dict.fromkeys([m for m in (primary, "gemini-3.8-flash", "gemini-3.5-flash-lite") if m]))
-    return [unique[0]] + unique
+    """Ordered Gemini models with active free-tier failover (3.8-flash optional)."""
+    primary = settings.GEMINI_MODEL or "gemini-3.1-flash-lite"
+    return list(dict.fromkeys([m for m in (primary, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite") if m]))

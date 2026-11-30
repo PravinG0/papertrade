@@ -156,3 +156,59 @@ async def test_scheduler_releases_slot_when_debate_fails(monkeypatch):
     await sched._run_cycle()
     assert sched.run_count == 1
     assert "Slot already claimed" in sched.status_text
+
+
+def test_gemini_role_model_config():
+    from config import gemini_models_for_role
+    assert gemini_models_for_role("bull") == ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    assert gemini_models_for_role("bear") == ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    assert gemini_models_for_role("judge") == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert gemini_models_for_role("review") == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert gemini_models_for_role("report") == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_503_fallback_and_429_circuit_breaker(monkeypatch):
+    import gemini_gateway
+    from api_quota import QuotaExceeded
+
+    gemini_gateway._model_state.clear()
+    gemini_gateway.quota.state.clear()
+    monkeypatch.setattr(gemini_gateway.settings, "GEMINI_API_KEY", "test-key")
+
+    class FakeResp:
+        text = '{"ok": true}'
+        usage_metadata = SimpleNamespace(prompt_token_count=120, candidates_token_count=30, total_token_count=150)
+
+    def fake_gen_503(**kwargs):
+        if kwargs["model"] == "gemini-3.1-flash-lite":
+            raise RuntimeError("503 UNAVAILABLE")
+        return FakeResp()
+
+    fake_client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_gen_503))
+
+    # Primary 503 opens circuit & fallback succeeds
+    with pytest.raises(RuntimeError, match="503"):
+        await gemini_gateway.generate(fake_client, model="gemini-3.1-flash-lite", contents="hello")
+    assert await gemini_gateway.can_use_model("gemini-3.1-flash-lite") is False
+
+    resp = await gemini_gateway.generate(fake_client, is_fallback=True, model="gemini-3.5-flash-lite", contents="hello")
+    assert resp.text == '{"ok": true}'
+
+    # 429 on 3.5-flash-lite opens 60s circuit & penalizes quota
+    def fake_gen_429(**kwargs):
+        raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+    fake_client_429 = SimpleNamespace(models=SimpleNamespace(generate_content=fake_gen_429))
+    with pytest.raises(RuntimeError, match="429"):
+        await gemini_gateway.generate(fake_client_429, model="gemini-3.5-flash-lite", contents="hello")
+
+    # Now both Bull candidates (3.1-flash-lite and 3.5-flash-lite) are in cooldown -> check_debate_quota rejects
+    with pytest.raises(QuotaExceeded, match="Insufficient Gemini quota"):
+        await gemini_gateway.check_debate_quota(("bull",))
+
+    statuses = {row["model"]: row for row in await gemini_gateway.models_status()}
+    assert statuses["gemini-3.1-flash-lite"]["circuit_open"] is True
+    assert statuses["gemini-3.5-flash-lite"]["fallback_count"] == 1
+    assert statuses["gemini-3.5-flash-lite"]["success_count"] == 1
+    assert statuses["gemini-3.5-flash-lite"]["failure_count"] == 1
