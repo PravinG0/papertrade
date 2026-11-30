@@ -457,7 +457,9 @@ class DebateScheduler:
             self._transient_retries = 0
 
             verdict = (session.judge.verdict or "").upper()
-            if verdict == "NO_TRADE":
+            if getattr(getattr(session, "market_snapshot", None), "data_quality", {}).get("analysis_only"):
+                self.status_text = "Recorded off-market test completed — NO TRADE" if session.market_snapshot.data_quality.get("mode") == "RECORDED_TEST" else "Partial-data analysis completed — NO TRADE"
+            elif verdict == "NO_TRADE":
                 self.status_text = "Last verdict: NO TRADE"
             elif self.auto_execute and scheduled_job:
                 await self._maybe_execute(session)
@@ -485,7 +487,9 @@ class DebateScheduler:
                 self.status_text = "Transient failure - retrying in 20s"
             else:
                 self._transient_retries = 0
-                self.status_text = "Last run failed - retrying next slot"
+                self.status_text = ("Waiting for market data — skipped until next slot"
+                                    if "market data not ready for analysis" in str(exc).lower()
+                                    else "Last run failed - retrying next slot")
             logger.error("Scheduled debate cycle failed: %s", exc, exc_info=True)
         finally:
             self._is_debating = False

@@ -153,6 +153,8 @@ async def record_debate_opportunity(user_id: Optional[int], session_obj: Any) ->
     from quant_engine import option_validation
     original = getattr(session_obj,'original_judge_proposal',None) or {}
     verdict = str(original.get('verdict') or getattr(session_obj,'original_judge_verdict',None) or 'NO_TRADE').upper()
+    from analysis_readiness import is_analysis_only
+    if is_analysis_only(session_obj.market_snapshot): return
     quant = getattr(session_obj,'quantitative_validation',None) or {}
     eligible = bool(quant.get('eligible')) and verdict in ('BUY CE','BUY PE')
     opp = {'id':f'opp-{uuid.uuid4().hex[:10]}','debate_id':session_obj.id,'timestamp':session_obj.timestamp,

@@ -133,6 +133,9 @@ def market_regime(frames):
 
 def validate_direction(snapshot, verdict, confidence, min_confidence=8):
     frames = snapshot.get('timeframes') or {}; reasons=[]; checks={}
+    quality = snapshot.get('data_quality') or {}
+    if quality and (quality.get('analysis_only') or quality.get('status') != 'FULL'):
+        return {'version':VERSION,'eligible':False,'reasons':['Partial or invalid market data: analysis only; trade execution blocked.'],'checks':{'data_quality':False},'regime':market_regime(frames)}
     if verdict not in ('BUY CE','BUY PE'):
         return {'version':VERSION,'eligible':False,'reasons':['Judge returned NO TRADE or invalid verdict.'],'checks':{},'regime':market_regime(frames)}
     desired = 'BULLISH' if verdict=='BUY CE' else 'BEARISH'
@@ -239,6 +242,9 @@ def complete_session_reference(rows, now, bounds):
 
 def snapshot_frames_current(snapshot, now, bounds):
     """Recheck timestamps under the wallet lock without network access."""
+    quality = snapshot.get("data_quality") or {}
+    if quality and (quality.get("analysis_only") or quality.get("status") != "FULL"):
+        return False
     for frame in FRAMES:
         start=(snapshot.get('timeframes') or {}).get(frame,{}).get('last_start')
         expected=expected_starts(now,frame,bounds,1)

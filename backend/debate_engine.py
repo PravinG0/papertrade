@@ -37,6 +37,7 @@ from database import DebateRecordModel, PaperTradeModel, async_session_factory
 from sqlalchemy import select
 from config import compute_clamped_sl_target
 from adaptive_memory import session_price_reference, trend_rejection, parse_time
+from analysis_readiness import require_analysis_frames, is_analysis_only, recorded_analysis_frames
 from quant_engine import validated_bars, frame_features, market_regime, validate_direction, option_validation, expected_starts
 from config import get_session_bounds
 from paper_engine import calculate_trade_charges
@@ -281,17 +282,48 @@ class DebateEngine:
             out.append(item)
         return out
 
+    async def _recorded_snapshot(self, sym: str, now: datetime) -> MarketSnapshot:
+        """Off-hours test using only recorded cache; never request live quotes."""
+        from quant_engine import complete_session_reference
+        from market_indicators import prior_session_cpr, supertrend
+        raw = await bounded(lambda: angel_service.analysis_market_frames(sym), 8, name="historical_readiness_sec")
+        selected, frames, quality, end = recorded_analysis_frames(raw, now, get_session_bounds)
+        candles = selected['5m']
+        spot = float(candles[-1]['close'])
+        tech = _calc_indicators(candles[-200:], spot)
+        opening, ref, kind = complete_session_reference(candles, end, get_session_bounds)
+        tech.update(prior_session_cpr(candles, end) or dict(cpr_pivot=None,cpr_bc=None,cpr_tc=None,cpr_width_type='UNAVAILABLE'))
+        tech.update(supertrend(candles) or dict(supertrend_direction='UNAVAILABLE',supertrend_value=None))
+        step = get_index_spec(sym)['strike_step']
+        return MarketSnapshot(symbol=sym, spot_price=spot, ema_20=tech['ema_20'], ema_50=tech['ema_50'],
+            rsi=tech['rsi'], atr=tech['atr'], vwap=ref, session_reference=kind, day_open=opening,
+            volume=None, vix=None, pcr=None, ce_oi_change=None, pe_oi_change=None, atm_strike=round(spot/step)*step,
+            cpr_pivot=tech['cpr_pivot'], cpr_bc=tech['cpr_bc'], cpr_tc=tech['cpr_tc'], cpr_width_type=tech['cpr_width_type'],
+            supertrend_direction=tech['supertrend_direction'], supertrend_value=tech['supertrend_value'],
+            higher_tf_trend=frames.get('1h',{}).get('direction','UNKNOWN'), advance_decline_ratio=None,
+            heavyweights_alignment='UNAVAILABLE', fii_sentiment='UNAVAILABLE', global_sentiment='UNAVAILABLE',
+            timestamp=end.strftime('%Y-%m-%d %H:%M:%S IST'), data_status='recorded_test', data_quality=quality,
+            last_candle_ist=datetime.fromtimestamp(candles[-1]['time'],IST).strftime('%Y-%m-%d %H:%M IST'),
+            candle_count=len(candles), timeframes=frames, market_regime=market_regime(frames), spot_fresh=False,
+            session_active=False, candle_provenance='mixed_observed_websocket' if any('websocket' in r.get('provenance','') for rows in selected.values() for r in rows) else 'broker_history')
+
     async def build_snapshot(self, symbol: str = "NIFTY") -> MarketSnapshot:
         """Construct full point-in-time MarketSnapshot from Angel One live feed."""
         sym = normalize_index_symbol(symbol)
         spec = get_index_spec(sym)
         step = spec.get("strike_step", 50)
 
+        now = datetime.now(IST)
+        bounds = get_session_bounds(now)
+        if settings.CLOUD_PRODUCTION and not (bounds and bounds[0] <= now.time() < bounds[1]):
+            return await self._recorded_snapshot(sym, now)
+
         # 1. Spot price
         require_live = angel_service.is_configured() or not settings.ALLOW_SIMULATED_TRADING
         cache_frames = None
+        quality = {}
         if require_live and settings.CLOUD_PRODUCTION:
-            cache_frames = await bounded(lambda: angel_service.ready_market_frames(sym), 8, name="historical_readiness_sec")
+            cache_frames = await bounded(lambda: angel_service.analysis_market_frames(sym), 8, name="historical_readiness_sec")
         spots = await bounded(angel_service.get_spot_indices, 6, name="spot_quote_sec")
         selected = next((s for s in spots if s.get("symbol") == sym), {})
         if require_live and selected.get("source") != "live":
@@ -330,9 +362,8 @@ class DebateEngine:
         frame_rows = {}
         if cache_frames is not None:
             frame_rows=cache_frames
-            for frame, rows in frame_rows.items():
-                frames[frame]=frame_features(validated_bars(rows, now-timedelta(seconds=2),frame,get_session_bounds))
-            candles=validated_bars(frame_rows['5m'],now-timedelta(seconds=2),'5m',get_session_bounds)
+            selected_frames, frames, quality = require_analysis_frames(frame_rows, now, get_session_bounds)
+            candles=selected_frames['5m']
         elif require_live:
             from completed_cache import aggregate_candles
             candles = validated_bars(candles, now, '5m', get_session_bounds)
@@ -432,15 +463,27 @@ class DebateEngine:
             # A slow request crossing a bar boundary cannot claim current analysis.
             validation_at=observed_at-timedelta(seconds=2) if cache_frames is not None else observed_at
             if cache_frames is not None:
-                candles=frame_rows['5m']
-            candles = validated_bars(candles, validation_at, '5m', get_session_bounds)
+                # Re-read after network I/O so crossing a candle boundary does not
+                # validate an obsolete cache snapshot. Never perform REST here.
+                frame_rows = await bounded(lambda: angel_service.analysis_market_frames(sym), 3, name="historical_recheck_sec")
+                observed_at = datetime.now(IST)
+                spot_fresh = bool(spot_stamp and 0 <= (observed_at-spot_stamp).total_seconds() <= 30 and selected.get('source')=='live')
+                selected_frames, frames, quality = require_analysis_frames(frame_rows, observed_at, get_session_bounds)
+                candles = selected_frames['5m']
+                tech = _calc_indicators(candles[-200:], spot)
+                today_candles = [c for c in candles if datetime.fromtimestamp(float(c['time']), IST).date() == observed_at.date()]
+                if today_candles:
+                    tech['day_high'] = max(float(c['high']) for c in today_candles)
+                    tech['day_low'] = min(float(c['low']) for c in today_candles)
+                tech.update(supertrend(candles) or dict(supertrend_direction='UNAVAILABLE',supertrend_value=None))
+            else:
+                candles = validated_bars(candles, validation_at, '5m', get_session_bounds)
+                for frame, rows in frame_rows.items():
+                    try:
+                        frames[frame] = frame_features(validated_bars(rows, validation_at, frame, get_session_bounds))
+                    except ValueError as exc:
+                        frames[frame] = {'direction':'UNKNOWN','reason':str(exc)}
             last_candle_ist = datetime.fromtimestamp(candles[-1]['time'], IST).strftime('%Y-%m-%d %H:%M IST')
-            for frame, rows in frame_rows.items():
-                try:
-                    frames[frame] = frame_features(validated_bars(rows, validation_at, frame, get_session_bounds))
-                except ValueError as exc:
-                    if cache_frames is not None: raise
-                    frames[frame] = {'direction':'UNKNOWN','reason':str(exc)}
             if chain_spot and abs(spot-float(chain_spot)) > step:
                 raise ValueError('Spot moved materially during option-chain collection; retry.')
             # A session reference must cover every completed candle since session open.
@@ -457,7 +500,7 @@ class DebateEngine:
             spot_price=round(spot, 2),
             ema_20=tech["ema_20"],
             ema_50=tech["ema_50"],
-            vwap=round(session_vwap, 2) if session_vwap is not None else tech["vwap"],
+            vwap=round(session_vwap, 2) if session_vwap is not None else (None if quality.get("analysis_only") else tech["vwap"]),
             session_reference=reference,
             rsi=tech["rsi"],
             atr=tech["atr"],
@@ -468,8 +511,8 @@ class DebateEngine:
             higher_tf_trend=frames.get("1h", {}).get("direction", "UNKNOWN"),
             timestamp=ist_now_str(),
             atm_strike=atm_strike,
-            day_high=tech.get("day_high", spot + tech["atr"]),
-            day_low=tech.get("day_low", spot - tech["atr"]),
+            day_high=None if quality.get("analysis_only") and reference == "UNKNOWN" else tech.get("day_high", spot + tech["atr"]),
+            day_low=None if quality.get("analysis_only") and reference == "UNKNOWN" else tech.get("day_low", spot - tech["atr"]),
             day_open=opening,
             max_pain=max_pain,
             call_oi_wall=call_wall,
@@ -488,7 +531,7 @@ class DebateEngine:
             candle_provenance=("mixed_observed_websocket" if any("websocket" in row.get("provenance", "") for rows in frame_rows.values() for row in rows) else "broker_history" if require_live else "unknown"),
             last_candle_ist=last_candle_ist,
             candle_count=len(candles),
-            timeframes=frames, market_regime=market_regime(frames), spot_fresh=spot_fresh, session_active=session_active,
+            data_quality=quality, timeframes=frames, market_regime=market_regime(frames), spot_fresh=spot_fresh, session_active=session_active,
             spot_exchange_timestamp=selected.get("exchange_timestamp"), option_expiry=option_expiry,
         )
 
@@ -697,6 +740,8 @@ class DebateEngine:
         if session.executed:
             raise ValueError("This debate verdict was already executed.")
 
+        if is_analysis_only(session.market_snapshot):
+            raise ValueError("Partial-data debate is analysis only; run a new full-data debate before executing.")
         judge = session.judge
         from config import automatic_execution_verified
         if auto and not (settings.V6_AUTO_EXECUTION_ENABLED and automatic_execution_verified()):

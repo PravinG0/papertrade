@@ -544,10 +544,10 @@ async def historical_readiness_endpoint(symbol: str = Query(default="NIFTY"), cu
         _, future, _, _, _=select_contracts(scrip_master.mcx_contracts(),datetime.now(ZoneInfo('Asia/Kolkata')).date())
         if not future: return {'symbol':'MCX','timeframes':[]}
         await angel_service.refresh_market_cache('CRUDEOIL',future,restore=False,persist=False)
-        return {'symbol':future.symbol,'timeframes':angel_service.historical_readiness('CRUDEOIL',future)}
+        return {'symbol':future.symbol,'timeframes':angel_service.historical_readiness('CRUDEOIL',future),'analysis_quality':angel_service.analysis_readiness('CRUDEOIL',future)}
     sym = active_index_or_400(symbol)
     await angel_service.refresh_market_cache(sym,restore=False,persist=False)
-    return {"symbol": sym, "timeframes": angel_service.historical_readiness(sym)}
+    return {"symbol": sym, "timeframes": angel_service.historical_readiness(sym), "analysis_quality": angel_service.analysis_readiness(sym)}
 
 
 @app.get("/api/indices", dependencies=[Depends(require_market_access)])

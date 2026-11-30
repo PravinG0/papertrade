@@ -16,6 +16,7 @@ from adaptive_memory import number, parse_time, prompt_with_memory
 from mcx_market import (IST, configured_mcx_bounds, historical_mcx_bounds, select_contracts,
     get_mcx_paper_state, place_mcx_paper_order, settle_mcx_positions, calculate_mcx_charges,
     ledger_key, _empty_mcx_ledger)
+from analysis_readiness import require_analysis_frames, is_analysis_only, recorded_analysis_frames
 from quant_engine import validated_bars, frame_features, market_regime, validate_direction, option_validation
 from verdict_validation import validated_verdict
 from mcx_storage import read, edit, keys
@@ -126,6 +127,9 @@ async def gemini_json(role, context, memory):
     else:
         base += ('Present the '+('bullish CE' if role=='Bull' else 'bearish PE')+' case. '
             'Return integer confidence 1..10, thesis, arguments (nonempty array of strings). Acknowledge conflicting evidence.')
+    evidence=context.get('market',context)
+    if is_analysis_only(evidence):
+        base += ' ANALYSIS ONLY: RECORDED_TEST refers to historical candle close, not a current quote. Do not infer unavailable indicators or propose an executable trade. Return NO_TRADE for Judge.'
     client=genai.Client(api_key=settings.GEMINI_API_KEY)
     try:
         role_deadline=time.monotonic()+31
@@ -162,41 +166,68 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
     from scrip_master import scrip_master
     from mcx_market import quote_view
     now=datetime.now(IST)
-    if not session_active(now):
+    recorded = not session_active(now)
+    if recorded and not settings.CLOUD_PRODUCTION:
         raise ValueError('MCX market session is closed or calendar unverified')
     await service.ensure_contracts()
     _, fut, _, expiry, opts=select_contracts(scrip_master.mcx_contracts(),now.date(),future,expiry)
     if not fut:
         raise ValueError('MCX future unavailable')
-    frames={}; missing={}; five=[]
-    cache_frames=await service.ready_market_frames('CRUDEOIL',fut) if settings.CLOUD_PRODUCTION else None
-    for frame,span in FRAMES.items():
-        meta={'source':'cached','candles':cache_frames[frame]} if cache_frames is not None else await service.get_candles_with_meta('CRUDEOIL',frame,span,contract=fut)
-        try:
-            if meta.get('source') not in ('live','cached'):
-                raise ValueError(meta.get('reason') or 'Historical candles unavailable')
-            rows=validated_bars(meta['candles'],datetime.now(IST)-timedelta(seconds=2) if cache_frames is not None else datetime.now(IST),frame,historical_mcx_bounds)
-            frames[frame]=frame_features(rows)
-            if frame=='5m': five=rows
-        except ValueError as exc:
-            frames[frame]={'direction':'UNKNOWN'};missing[frame]=str(exc)
-    if cache_frames is not None and missing:
-        raise ValueError('MCX history not ready: '+str(missing))
-    if not five:
-        raise ValueError('MCX 5m data: '+missing.get('5m','Unavailable'))
-    fq=(await service.get_token_quotes([('MCX',fut.token)])).get(fut.token)
-    if not fq or not service._quote_is_current(fq,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
-        raise ValueError('Fresh MCX futures quote unavailable')
-    spot=float(fq['ltp']); now=datetime.now(IST)
-    strikes=sorted({c.strike for c in opts},key=lambda s:abs(s-spot))[:5]
-    choices=[c for c in opts if c.strike in strikes]
-    quotes=await service.get_token_quotes([('MCX',c.token) for c in choices])
-    mapped=json.loads(settings.MCX_OPTION_FUTURE_MAP).get(expiry)==fut.symbol
-    ref,kind=session_reference(five,now)
-    snap={'future':fut.symbol,'expiry':expiry,'spot_price':spot,'timeframes':frames,'market_regime':market_regime(frames),
-        'data_status':'cached' if cache_frames is not None else 'live','candle_provenance':'mixed_observed_websocket' if cache_frames and any('websocket' in r.get('provenance','') for rows in cache_frames.values() for r in rows) else 'broker_history','spot_fresh':True,'session_active':session_active(now),'vwap':ref,'session_reference':kind,
-        'supertrend_direction':frames['5m'].get('supertrend'),'external_macro':'UNAVAILABLE','option_mapping_verified':mapped,
-        'options':[quote_view(c,quotes.get(c.token)) for c in choices if quotes.get(c.token)],'missing_frames':missing}
+    frames={}; missing={}; five=[]; quality={}
+    cache_frames=await service.analysis_market_frames('CRUDEOIL',fut) if settings.CLOUD_PRODUCTION else None
+    if recorded:
+        selected, frames, quality, end = recorded_analysis_frames(cache_frames or {}, now, historical_mcx_bounds)
+        five=selected['5m']
+        from quant_engine import complete_session_reference
+        _,ref,kind=complete_session_reference(five,end,historical_mcx_bounds)
+        missing={f:d['reason'] for f,d in quality['frames'].items() if d['status']=='UNAVAILABLE'}
+        spot=float(five[-1]['close']); mapped=False
+        snap={'future':fut.symbol,'expiry':expiry,'spot_price':spot,'timeframes':frames,'market_regime':market_regime(frames),
+            'data_quality':quality,'data_status':'recorded_test','candle_provenance':'mixed_observed_websocket' if any('websocket' in r.get('provenance','') for rows in selected.values() for r in rows) else 'broker_history',
+            'spot_fresh':False,'session_active':False,'vwap':ref,'session_reference':kind,'supertrend_direction':frames['5m'].get('supertrend'),
+            'external_macro':'UNAVAILABLE','option_mapping_verified':False,'options':[],'missing_frames':missing}
+    else:
+        if cache_frames is not None:
+            selected, frames, quality = require_analysis_frames(cache_frames, datetime.now(IST), historical_mcx_bounds)
+            five=selected['5m']
+            missing={f:d['reason'] for f,d in quality['frames'].items() if d['status']=='UNAVAILABLE'}
+        else:
+            for frame,span in FRAMES.items():
+                meta=await service.get_candles_with_meta('CRUDEOIL',frame,span,contract=fut)
+                try:
+                    if meta.get('source') not in ('live','cached'):
+                        raise ValueError(meta.get('reason') or 'Historical candles unavailable')
+                    rows=validated_bars(meta['candles'],datetime.now(IST),frame,historical_mcx_bounds)
+                    frames[frame]=frame_features(rows)
+                    if frame=='5m': five=rows
+                except ValueError as exc:
+                    frames[frame]={'direction':'UNKNOWN'};missing[frame]=str(exc)
+        if not five:
+            raise ValueError('MCX 5m data: '+missing.get('5m','Unavailable'))
+        fq=(await service.get_token_quotes([('MCX',fut.token)])).get(fut.token)
+        if not fq or not service._quote_is_current(fq,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
+            raise ValueError('Fresh MCX futures quote unavailable')
+        spot=float(fq['ltp']); now=datetime.now(IST)
+        strikes=sorted({c.strike for c in opts},key=lambda s:abs(s-spot))[:5]
+        choices=[c for c in opts if c.strike in strikes]
+        quotes=await service.get_token_quotes([('MCX',c.token) for c in choices])
+        mapped=json.loads(settings.MCX_OPTION_FUTURE_MAP).get(expiry)==fut.symbol
+        if cache_frames is not None:
+            cache_frames=await service.analysis_market_frames('CRUDEOIL',fut)
+            now=datetime.now(IST)
+            if not session_active(now) or not service._quote_is_current(fq,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
+                raise ValueError('Fresh MCX futures quote and active session required before analysis')
+            selected, frames, quality = require_analysis_frames(cache_frames, now, historical_mcx_bounds)
+            five=selected['5m']
+            missing={f:d['reason'] for f,d in quality['frames'].items() if d['status']=='UNAVAILABLE'}
+            from quant_engine import complete_session_reference
+            _,ref,kind=complete_session_reference(five,now,historical_mcx_bounds)
+        else:
+            ref,kind=session_reference(five,now)
+        snap={'future':fut.symbol,'expiry':expiry,'spot_price':spot,'timeframes':frames,'market_regime':market_regime(frames),
+            'data_quality':quality,'data_status':'cached' if cache_frames is not None else 'live','candle_provenance':'mixed_observed_websocket' if cache_frames and any('websocket' in r.get('provenance','') for rows in cache_frames.values() for r in rows) else 'broker_history','spot_fresh':True,'session_active':session_active(now),'vwap':ref,'session_reference':kind,
+            'supertrend_direction':frames['5m'].get('supertrend'),'external_macro':'UNAVAILABLE','option_mapping_verified':mapped,
+            'options':[quote_view(c,quotes.get(c.token)) for c in choices if quotes.get(c.token)],'missing_frames':missing}
     primary=await read(ledger_key(user_id,'paper'),_empty_mcx_ledger)
     memory={'primary':memory_summary(primary.get('trades',[]),now)}
     for ledger in ('champion','challenger'):
@@ -276,6 +307,7 @@ async def execution_candidate(result,lots):
     from angel_service import angel_service as service
     from scrip_master import scrip_master
     from quant_engine import snapshot_frames_current
+    if is_analysis_only(result['market_snapshot']): raise ValueError('Partial-data MCX debate is analysis only; execution blocked')
     now=datetime.now(IST); j=result['judge']; verdict=j['verdict']
     if verdict not in ('BUY CE','BUY PE'): raise ValueError('No eligible AI proposal')
     if not settings.MCX_SPECIFICATIONS_VERIFIED or not settings.MCX_CALENDAR_VERIFIED: raise ValueError('Commodity specifications and official calendar not verified')
@@ -319,7 +351,9 @@ async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
             result=await asyncio.wait_for(build_debate(uid,future or cfg['future'],expiry or cfg['expiry']),DEBATE_TIMEOUT_SECONDS)
         result['timings']={**timings,'analysis_total_sec':round(time.monotonic()-started,3)}
         result['execution']={'status':'NOT_EXECUTED'}
-        if settings.MCX_SHADOW_ENABLED or (scheduled and cfg['auto_execute'] and (settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())):
+        if is_analysis_only(result.get('market_snapshot', {})):
+            result['execution']={'status':'BLOCKED','reason':'Partial data — analysis only'}
+        elif settings.MCX_SHADOW_ENABLED or (scheduled and cfg['auto_execute'] and (settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())):
             try:
                 c,entry,sl,target,validation=await execution_candidate(result,cfg['lots'])
                 result['option_validation']=validation

@@ -1808,6 +1808,11 @@ class AngelService:
             rows={f:[r for r in bars if 'websocket' not in r.get('provenance','')] for f,bars in rows.items()}
         return rows
 
+    async def analysis_market_frames(self,symbol,contract=None):
+        """Read a detached cache snapshot without historical REST or strict gating."""
+        await self.refresh_market_cache(symbol,contract,restore=False,persist=False)
+        return {frame: [row.copy() for row in rows] for frame,rows in self._analysis_rows(symbol,contract).items()}
+
     async def ready_market_frames(self,symbol,contract=None):
         from quant_engine import validated_bars
         await self.refresh_market_cache(symbol,contract,restore=False,persist=False)
@@ -1817,6 +1822,11 @@ class AngelService:
         for f in rows: validated_bars(rows[f],now,f,bounds)
         # Return full raw history: callers must not aggregate from the 200-row validation slice.
         return rows
+
+    def analysis_readiness(self,symbol='NIFTY',contract=None):
+        from analysis_readiness import assess_analysis_frames
+        _, _, quality = assess_analysis_frames(self._analysis_rows(symbol,contract),datetime.now(IST),self._market_identity(symbol,contract)[2])
+        return quality
 
     def historical_readiness(self,symbol='NIFTY',contract=None):
         from quant_engine import candle_diagnostics

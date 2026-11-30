@@ -136,6 +136,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
     ? (isHistoricalSession ? 'historical_live' : isOutdatedSnapshot ? 'outdated_snapshot' : dataStatus)
     : dataStatus;
   const statusStyles = {
+    recorded_test: 'bg-amber-100 text-amber-900 border-amber-700',
     live: 'bg-emerald-950 text-emerald-300 border-emerald-700/60',
     historical_live: 'bg-slate-900 text-slate-300 border-slate-700/60',
     outdated_snapshot: 'bg-amber-950 text-amber-300 border-amber-700/60',
@@ -146,6 +147,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
     unknown: 'bg-slate-900 text-slate-300 border-slate-700/60',
   };
   const statusLabel = {
+    recorded_test: 'OFF-MARKET TEST · RECORDED DATA',
     live: 'RECORDED LIVE SNAPSHOT',
     historical_live: 'RECORDED LIVE',
     outdated_snapshot: 'RECORDED SNAPSHOT (OUTDATED)',
@@ -163,6 +165,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${statusStyles[effectiveStatus] || statusStyles.unknown}`}>
             {statusLabel}
           </span>
+          {snapshot.data_quality?.analysis_only && <span className="rounded border border-amber-700 bg-amber-100 px-2 py-1 font-bold text-amber-900">{snapshot.data_quality?.mode === "RECORDED_TEST" ? "OFF-MARKET TEST · ANALYSIS ONLY" : "PARTIAL DATA · ANALYSIS ONLY"}</span>}
           {snapshot.candle_provenance === "mixed_observed_websocket" && <span className="text-amber-700 font-semibold">Contains observed WebSocket candles (paper analysis)</span>}
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${
             isArchived
@@ -184,7 +187,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
       <div className="overflow-x-auto">
       <div className="debate-metrics flex items-center justify-between gap-4 min-w-[760px]">
         <div className="flex items-center gap-1.5">
-          <span className="text-slate-400 uppercase text-[10px] font-semibold">Spot</span>
+          <span className="text-slate-400 uppercase text-[10px] font-semibold">{dataStatus === "recorded_test" ? "Recorded close" : "Spot"}</span>
           <span className="font-mono font-bold text-ink text-xs">₹{snapshot.spot_price?.toFixed(2)}</span>
         </div>
         <div className="h-3 w-px bg-slate-800" />
@@ -197,7 +200,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
         <div className="h-3 w-px bg-slate-800" />
         <div className="flex items-center gap-1.5">
           <span className="text-slate-400 uppercase text-[10px] font-semibold">VWAP</span>
-          <span className="font-mono font-medium text-indigo-300 text-xs">₹{snapshot.vwap?.toFixed(1)}</span>
+          <span className="font-mono font-medium text-indigo-300 text-xs">{snapshot.vwap == null ? 'UNAVAILABLE' : `₹${snapshot.vwap.toFixed(1)}`}</span>
         </div>
         <div className="h-3 w-px bg-slate-800" />
         <div className="flex items-center gap-1.5">
@@ -809,7 +812,7 @@ export default function DebateArena({
                 }}
                 className="w-3.5 h-3.5 rounded focus:ring-0 focus:ring-offset-0 bg-slate-900 border-slate-700 cursor-pointer accent-cyan-500"
               />
-              <span className="text-xs text-slate-300 font-medium whitespace-nowrap">Market hours only</span>
+              <span className="text-xs text-slate-300 font-medium whitespace-nowrap">Market hours only (uncheck for recorded-data tests)</span>
             </label>
 
             {/* Stats Pill */}
@@ -1045,6 +1048,14 @@ export default function DebateArena({
             debateTimestamp={debate?.timestamp}
           />
 
+          {snapshot?.data_quality?.analysis_only && (
+            <div role="status" className="rounded-xl border border-amber-600 bg-amber-50 p-3 text-sm text-amber-900">
+              <strong>{snapshot.data_quality?.mode === "RECORDED_TEST" ? "Off-market test — trade execution blocked" : "Partial market data — trade execution blocked"}</strong>
+              {snapshot.data_quality?.recorded_as_of && <p>Recorded data as of {new Date(snapshot.data_quality.recorded_as_of).toLocaleString("en-IN", {timeZone:"Asia/Kolkata"})} IST. Not a live price.</p>}
+              <p>All three agents can analyse available evidence. Unavailable indicators are not estimated; strict eligibility still applies.</p>
+              <ul className="mt-2 list-disc pl-5">{(snapshot.data_quality.warnings || []).map((warning,i) => <li key={i}>{warning}</li>)}</ul>
+            </div>
+          )}
           {debate.quantitative_validation && (
             <details open className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4 text-ink shadow-sm">
               <summary className="cursor-pointer text-sm font-bold text-ink">Quantitative validation · {debate.quantitative_validation.eligible ? 'Direction & option checks passed' : 'NO TRADE / blocked'}</summary>
@@ -1380,7 +1391,7 @@ export default function DebateArena({
                       {/* 1-Click Execution Button */}
                       <button
                         onClick={handleExecuteJudge}
-                        disabled={executing || debate.executed || Boolean(archivedDebate) || debate.symbol !== currentSymbol}
+                        disabled={executing || debate.executed || Boolean(archivedDebate) || debate.symbol !== currentSymbol || Boolean(snapshot?.data_quality?.analysis_only)}
                         className={`w-full mt-2 py-3 px-4 rounded-xl font-black text-xs flex items-center justify-center gap-2 shadow-lg transition-all ${
                           (debate.executed || archivedDebate)
                             ? 'bg-slate-800 text-slate-400 cursor-not-allowed border border-slate-700'

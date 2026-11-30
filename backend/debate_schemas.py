@@ -31,14 +31,14 @@ class MarketSnapshot(BaseModel):
     spot_price: float = Field(..., description="Current index spot price")
     ema_20: float = Field(..., description="20-period Exponential Moving Average")
     ema_50: float = Field(..., description="50-period Exponential Moving Average")
-    vwap: float = Field(..., description="Volume Weighted Average Price")
+    vwap: Optional[float] = Field(..., description="Volume Weighted Average Price; null when unavailable")
     rsi: float = Field(..., description="14-period Relative Strength Index")
-    volume: float = Field(default=1000000.0, description="Session volume")
+    volume: Optional[float] = Field(default=1000000.0, description="Session volume")
     atr: float = Field(default=120.0, description="14-period Average True Range")
     vix: Optional[float] = Field(default=None, description="India VIX")
     pcr: Optional[float] = Field(default=None, description="Put-Call Ratio (OI)")
-    ce_oi_change: float = Field(default=0.0, description="Net CE Open Interest change")
-    pe_oi_change: float = Field(default=0.0, description="Net PE Open Interest change")
+    ce_oi_change: Optional[float] = Field(default=0.0, description="Net CE Open Interest change")
+    pe_oi_change: Optional[float] = Field(default=0.0, description="Net PE Open Interest change")
     higher_tf_trend: str = Field(default="NEUTRAL", description="BULLISH / BEARISH / NEUTRAL")
     timestamp: str = Field(default_factory=ist_now_str)
     atm_strike: float = Field(default=24500.0, description="ATM strike price")
@@ -62,6 +62,7 @@ class MarketSnapshot(BaseModel):
     data_status: str = Field(default="unknown", description="live, cached, stale, simulated, or unavailable")
     candle_provenance: str = "unknown"  # broker_history or mixed_observed_websocket
     last_candle_ist: Optional[str] = Field(default=None, description="Timestamp of last validated candle in IST")
+    data_quality: dict[str, Any] = Field(default_factory=dict)  # absent on legacy records
     timeframes: dict[str, Any] = Field(default_factory=dict)
     market_regime: str = "UNKNOWN"
     spot_fresh: bool = False

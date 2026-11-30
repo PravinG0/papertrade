@@ -87,6 +87,8 @@ class BearAgent:
         """Run bear analysis and return structured BearAgentOutput."""
         user_prompt = self._build_prompt(snapshot)
         user_prompt += "\nIndependent completed-bar multi-timeframe data (UNKNOWN means unavailable; do not invent). Regime: " + snapshot.market_regime + "; frames: " + json.dumps(snapshot.timeframes, separators=(",", ":"))
+        if getattr(snapshot, "data_quality", {}).get('analysis_only'):
+            user_prompt += "\nANALYSIS ONLY. For RECORDED_TEST, spot is the recorded candle close, not a current price; discuss historical evidence only. Do not invent unavailable indicators or treat missing evidence as confirmation. No executable trade. Judge must return NO_TRADE. Quality: " + json.dumps(snapshot.data_quality, default=str, separators=(",", ":"))
         user_prompt += f"\nSession open: {snapshot.day_open}; session price reference: {snapshot.session_reference}. If not VWAP, do not call it true VWAP."
 
         models_to_try = gemini_models_for_role("bear")
@@ -145,6 +147,9 @@ class BearAgent:
                     logger.warning("BearAgent attempt with %s failed: %s", model_name, type(exc).__name__)
                     continue
 
+        # A synthetic fallback cannot supply missing evidence in partial analysis.
+        if getattr(snapshot, "data_quality", {}).get("analysis_only"):
+            raise ValueError("Bear Gemini analysis unavailable; partial data cannot use mathematical fallback.")
         # Fallback when LLM is unavailable
         logger.info("BearAgent utilizing institutional mathematical fallback")
         return self._fallback_output(snapshot).model_copy(update={"analysis_source": "fallback"})
@@ -156,12 +161,12 @@ class BearAgent:
             f"Spot Price: {s.spot_price:.2f}\n"
             f"ATM Strike: {s.atm_strike:.0f}\n"
             f"EMA-20: {s.ema_20:.2f} | EMA-50: {s.ema_50:.2f}\n"
-            f"VWAP: {s.vwap:.2f}\n"
+            f"VWAP: {format(s.vwap, '.2f') if s.vwap is not None else 'UNAVAILABLE'}\n"
             f"RSI (14): {s.rsi:.2f}\n"
             f"ATR (14): {s.atr:.2f}\n"
             f"India VIX: {format(s.vix, '.2f') if s.vix is not None else 'UNAVAILABLE'}\n"
             f"PCR: {format(s.pcr, '.2f') if s.pcr is not None else 'UNAVAILABLE'}\n"
-            f"CE OI Change: {s.ce_oi_change:+,.0f} | PE OI Change: {s.pe_oi_change:+,.0f}\n"
+            f"CE OI Change: {format(s.ce_oi_change, '+,.0f') if s.ce_oi_change is not None else 'UNAVAILABLE'} | PE OI Change: {format(s.pe_oi_change, '+,.0f') if s.pe_oi_change is not None else 'UNAVAILABLE'}\n"
             f"Higher TF Trend: {s.higher_tf_trend}\n"
             f"Max Pain: {s.max_pain or 'N/A'}\n"
             f"Call OI Wall (Resistance): {s.call_oi_wall or 'N/A'}\n"
@@ -180,8 +185,8 @@ class BearAgent:
             thesis=f"Intraday rallies are being met with aggressive institutional distribution and heavy Call writing near {s.spot_price + s.atr:.0f}.",
             arguments=[
                 f"Overhead Resistance: Spot (₹{s.spot_price:.2f}) faces continuous selling pressure near recent highs, with EMA-20 at ₹{s.ema_20:.2f} capping sharp upward extensions.",
-                f"VWAP Discount: Inability to sustain clear separation above VWAP (₹{s.vwap:.2f}) highlights buyer fatigue and lack of institutional aggressive market buying.",
-                f"Derivatives Ceiling: Call OI additions (+{s.ce_oi_change:+,.0f} CE OI) combined with PCR at {format(s.pcr, '.2f') if s.pcr is not None else 'UNAVAILABLE'} demonstrate smart money hedging and resistance building overhead.",
+                f"VWAP Discount: Inability to sustain clear separation above VWAP (₹{format(s.vwap, '.2f') if s.vwap is not None else 'UNAVAILABLE'}) highlights buyer fatigue and lack of institutional aggressive market buying.",
+                f"Derivatives Ceiling: Call OI additions (+{format(s.ce_oi_change, '+,.0f') if s.ce_oi_change is not None else 'UNAVAILABLE'} CE OI) combined with PCR at {format(s.pcr, '.2f') if s.pcr is not None else 'UNAVAILABLE'} demonstrate smart money hedging and resistance building overhead.",
                 f"Downside Convexity: Any breakdown below immediate support (₹{round(s.spot_price - s.atr, 2)}) threatens to trigger rapid Put delta expansion towards breakdown targets.",
             ],
             recommended_strike=f"{int(strike_val)}PE",

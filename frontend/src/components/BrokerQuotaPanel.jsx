@@ -136,12 +136,14 @@ export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
             <div className="border-t border-slate-200 pt-3">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <span className="font-semibold text-ink">Historical Candle Readiness · {readiness.symbol}</span>
+                {readiness.analysis_quality && <span className={`rounded px-2 py-1 font-semibold ${readiness.analysis_quality.status === 'FULL' ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'}`}>Analysis candles: {readiness.analysis_quality.status} {readiness.analysis_quality.analysis_only ? '· No execution' : '· Live quote still required'}</span>}
+
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left min-w-[760px]">
                   <thead>
                     <tr>
-                      {['Timeframe', 'Status', 'Req / Avail / Consecutive', 'Coverage', 'Missing Timestamps', 'Oldest', 'Latest Completed', 'Expected', 'Source / WS bars', 'Last Backfill', 'Cooldown', 'Error'].map(t => (
+                      {['Timeframe', 'Strict status', 'Analysis', 'Req / Avail / Consecutive', 'Coverage', 'Missing Timestamps', 'Oldest', 'Latest Completed', 'Expected', 'Source / WS bars', 'Last Backfill', 'Cooldown', 'Error'].map(t => (
                         <th key={t} className="p-1.5 whitespace-nowrap">{t}</th>
                       ))}
                     </tr>
@@ -161,6 +163,7 @@ export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
                             {tf.status}
                           </span>
                         </td>
+                        <td className="p-1.5 font-semibold text-ink" title={readiness.analysis_quality?.frames?.[tf.timeframe]?.reason || ''}>{readiness.analysis_quality?.frames?.[tf.timeframe]?.status || '—'}</td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.required} / {tf.available} / {tf.consecutive_valid}</td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.coverage ?? "—"} / {tf.expected ?? "—"}</td>
                         <td className="p-1.5 max-w-[220px] truncate text-slate-700 font-mono text-[10px]" title={(tf.missing_timestamps || []).join(', ')}>

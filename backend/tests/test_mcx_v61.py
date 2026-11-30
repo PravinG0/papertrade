@@ -153,7 +153,8 @@ def test_historical_calendar_explicit(monkeypatch):
     assert historical_mcx_bounds(date(2026,11,27))==(time(9),time(23,55))
 
 @pytest.mark.asyncio
-async def test_three_agent_flow_and_memory(storage,monkeypatch):
+@pytest.mark.parametrize("cloud_partial,recorded", [(False,False),(True,False),(True,True)])
+async def test_three_agent_flow_and_memory(storage,monkeypatch,cloud_partial,recorded):
     import sys
     from unittest.mock import AsyncMock
     from quant_engine import expected_starts
@@ -162,8 +163,11 @@ async def test_three_agent_flow_and_memory(storage,monkeypatch):
     # Freeze clock for deterministic completed-bar boundaries.
     class Clock(datetime):
         @classmethod
-        def now(cls,tz=None):return NOW if tz else NOW.replace(tzinfo=None)
+        def now(cls,tz=None):
+            when=NOW+timedelta(days=1) if recorded else NOW
+            return when if tz else when.replace(tzinfo=None)
     monkeypatch.setattr(mcx_ai,'datetime',Clock)
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',cloud_partial)
     monkeypatch.setattr(settings,'MCX_HISTORICAL_SESSIONS','2026-01-01/2026-10-30/09:00/23:30')
     monkeypatch.setattr(settings,'MCX_OPTION_FUTURE_MAP','{"2026-12-16":"CRUDEOIL20DEC26FUT"}')
     async def candles(sym,frame,span,contract):
@@ -175,7 +179,13 @@ async def test_three_agent_flow_and_memory(storage,monkeypatch):
             rows.append({'time':timestamp,'open':px,'high':px+1,'low':px-1,'close':px,'volume':100})
         return {'source':'live','candles':rows}
     q={'ltp':8000,'depth':{'buy':[{'price':99.9}],'sell':[{'price':100}]},'exchFeedTime':NOW.isoformat()}
-    service=SimpleNamespace(ensure_contracts=AsyncMock(),get_candles_with_meta=candles,get_token_quotes=AsyncMock(return_value={'567':q,'123':q}),_quote_is_current=lambda *_:True)
+    async def cache_rows(sym,contract):
+        raw={f:(await candles(sym,f,span,contract))['candles'] for f,span in mcx_ai.FRAMES.items()}
+        if cloud_partial:
+            del raw['1m'][-4]
+        return raw
+    historical=AsyncMock(side_effect=candles)
+    service=SimpleNamespace(ensure_contracts=AsyncMock(),get_candles_with_meta=historical,analysis_market_frames=AsyncMock(side_effect=cache_rows),get_token_quotes=AsyncMock(return_value={'567':q,'123':q}),_quote_is_current=lambda *_:True)
     monkeypatch.setitem(sys.modules,'angel_service',SimpleNamespace(angel_service=service))
     monkeypatch.setitem(sys.modules,'scrip_master',SimpleNamespace(scrip_master=SimpleNamespace(mcx_contracts=lambda:[fut,CONTRACT])))
     storage['mcx-paper:1']={**_empty_mcx_ledger(),'trades':[{'closed_at':(NOW-timedelta(days=1)).isoformat(),'net_pnl':-100,'exit_reason':'STOP_LOSS_HIT'}]}
@@ -191,7 +201,17 @@ async def test_three_agent_flow_and_memory(storage,monkeypatch):
     assert len(result['market_snapshot']['timeframes'])==5
     assert result['judge']['verdict']=='BUY PE'
     assert result['verdict']=='NO_TRADE' # Bullish completed bars independently reject PE
-    assert result['market_snapshot']['option_mapping_verified']
+    assert result['market_snapshot']['option_mapping_verified'] is (not recorded)
+    if recorded:
+        assert result['market_snapshot']['data_quality']['mode']=='RECORDED_TEST'
+        assert result['market_snapshot']['spot_fresh'] is False
+        service.get_token_quotes.assert_not_awaited()
+    if cloud_partial:
+        assert result['market_snapshot']['data_quality']['status']=='PARTIAL'
+        assert result['market_snapshot']['timeframes']['1m']['direction']=='UNKNOWN'
+        assert 'analysis only' in ' '.join(result['quantitative_validation']['reasons'])
+        historical.assert_not_awaited()
+        assert service.analysis_market_frames.await_count==(1 if recorded else 2)
 
 @pytest.mark.asyncio
 async def test_manual_debate_persists_without_auto_fill(storage,monkeypatch):
@@ -222,3 +242,20 @@ def test_daily_reports_use_exit_date_and_fees():
     from mcx_ai import daily_summaries
     rows=[{'entered_at':(NOW-timedelta(days=1)).isoformat(),'closed_at':NOW.isoformat(),'net_pnl':100,'charges':20,'exit_reason':'TARGET_HIT'}, {'closed_at':NOW.isoformat(),'net_pnl':-40,'charges':5,'exit_reason':'STOP_LOSS_HIT'}]
     assert daily_summaries(rows)==[{'date':'2026-11-27','trades':2,'wins':1,'losses':1,'net_pnl':60.,'estimated_charges':25.,'exit_reasons':{'TARGET_HIT':1,'STOP_LOSS_HIT':1}}]
+
+@pytest.mark.asyncio
+async def test_partial_mcx_never_reaches_shadow_or_execution(storage,monkeypatch):
+    import mcx_ai
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(settings,'MCX_SHADOW_ENABLED',True)
+    monkeypatch.setattr(settings,'MCX_AUTO_EXECUTION_ENABLED',True)
+    fake={'id':'partial-debate','verdict':'NO_TRADE','quantitative_validation':{'eligible':False},
+          'market_snapshot':{'data_quality':{'status':'PARTIAL','analysis_only':True}}}
+    monkeypatch.setattr(mcx_ai,'build_debate',AsyncMock(return_value=fake))
+    candidate=AsyncMock();fill=AsyncMock()
+    monkeypatch.setattr(mcx_ai,'execution_candidate',candidate)
+    monkeypatch.setattr(mcx_ai,'place_mcx_paper_order',fill)
+    result=await mcx_ai.run(1,future='FUT',expiry='2026-12-16')
+    assert result['execution']['status']=='BLOCKED'
+    candidate.assert_not_awaited();fill.assert_not_awaited()
+    assert storage['mcx-paper:1']['debates'][0]['id']=='partial-debate'

@@ -91,6 +91,8 @@ class JudgeAgent:
         """Arbitrate between Bull and Bear, applying institutional risk guardrails."""
         user_prompt = self._build_prompt(snapshot, bull, bear)
         user_prompt += "\nIndependent completed-bar multi-timeframe data (UNKNOWN means unavailable; do not invent). Regime: " + snapshot.market_regime + "; frames: " + json.dumps(snapshot.timeframes, separators=(",", ":"))
+        if getattr(snapshot, "data_quality", {}).get('analysis_only'):
+            user_prompt += "\nANALYSIS ONLY. For RECORDED_TEST, spot is the recorded candle close, not a current price; discuss historical evidence only. Do not invent unavailable indicators or treat missing evidence as confirmation. No executable trade. Judge must return NO_TRADE. Quality: " + json.dumps(snapshot.data_quality, default=str, separators=(",", ":"))
         user_prompt += f"\nSession open: {snapshot.day_open}; session price reference: {snapshot.session_reference}. If not VWAP, do not call it true VWAP."
 
         models_to_try = gemini_models_for_role("judge")
@@ -138,6 +140,9 @@ class JudgeAgent:
                     logger.warning("JudgeAgent attempt with %s failed: %s", model_name, type(exc).__name__)
                     continue
 
+        # A synthetic fallback cannot supply missing evidence in partial analysis.
+        if getattr(snapshot, "data_quality", {}).get("analysis_only"):
+            raise ValueError("Judge Gemini analysis unavailable; partial data cannot use mathematical fallback.")
         # Fallback when LLM is unavailable
         logger.info("JudgeAgent utilizing institutional quantitative fallback")
         return self._fallback_output(snapshot, bull, bear).model_copy(update={"analysis_source": "fallback"})
@@ -152,9 +157,9 @@ class JudgeAgent:
             f"Adjudicate this options trade decision for {s.symbol}:\n\n"
             f"=== 1. MARKET GROUND TRUTH ===\n"
             f"Spot Price: {s.spot_price:.2f} | ATM Strike: {s.atm_strike:.0f}\n"
-            f"EMA-20: {s.ema_20:.2f} | EMA-50: {s.ema_50:.2f} | VWAP: {s.vwap:.2f}\n"
+            f"EMA-20: {s.ema_20:.2f} | EMA-50: {s.ema_50:.2f} | VWAP: {format(s.vwap, '.2f') if s.vwap is not None else 'UNAVAILABLE'}\n"
             f"RSI: {s.rsi:.2f} | VIX: {format(s.vix, '.2f') if s.vix is not None else 'UNAVAILABLE'} | PCR: {format(s.pcr, '.2f') if s.pcr is not None else 'UNAVAILABLE'}\n"
-            f"CE OI Change: {s.ce_oi_change:+,.0f} | PE OI Change: {s.pe_oi_change:+,.0f}\n"
+            f"CE OI Change: {format(s.ce_oi_change, '+,.0f') if s.ce_oi_change is not None else 'UNAVAILABLE'} | PE OI Change: {format(s.pe_oi_change, '+,.0f') if s.pe_oi_change is not None else 'UNAVAILABLE'}\n"
             f"Higher TF Trend: {s.higher_tf_trend} | CPR Regime: {s.cpr_width_type}\n"
             f"Call OI Wall: {s.call_oi_wall or 'N/A'} | Put OI Wall: {s.put_oi_wall or 'N/A'}\n\n"
             f"=== 2. BULL AGENT (Advocating Call CE) ===\n"

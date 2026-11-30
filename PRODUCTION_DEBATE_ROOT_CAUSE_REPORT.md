@@ -73,3 +73,8 @@
   - Added lightweight `app_kv` (`debate-jobs-v1`) job metadata persistence and `get_debate_job_with_recovery()` in `debate_engine.py` / `main.py`.
   - **Verified (`2026-11-30`):** `491 passed, 1 skipped` (`pytest`), `36 passed, 0 failed` (`node --test frontend/tests/*.test.js`), `vite build` (`dist/assets/index-FF7BmtVJ.js`).
 - Authenticated live production timings, genuine Gemini agent `analysis_source` verification, and scheduled cycles to be verified post-deploy on Render & Vercel.
+
+## Partial-data analysis readiness & off-market recorded-data testing (`3643149` → current)
+- Integrated `TradeLab_Partial_Data_Off_Market_Updated` (backup `backup-pre-offmarket`, tag `rollback-3643149`): separates `FULL` / `PARTIAL` / `INVALID` analysis readiness (`analysis_readiness.py`), adds off-market `RECORDED_TEST` mode for closed NSE/MCX sessions using latest validated completed 5m candle (within 7 days, zero fabricated prices/candles, permanent execution/shadow block), and preserves strict trade eligibility.
+- **Full verification (`2026-11-30`):** `524 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `36 passed, 0 failed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules, `dist/assets/index-BQZnmLgF.js`), `python3 -m compileall -q backend`, `git diff --check`.
+- Live off-market NIFTY & MCX production verification to be completed post-deploy on Render & Vercel.
