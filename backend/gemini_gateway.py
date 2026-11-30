@@ -48,6 +48,39 @@ _gate = asyncio.Semaphore(max(1, settings.GEMINI_MAX_CONCURRENT))
 _model_lock = asyncio.Lock()
 _model_state: dict[str, Any] = {}
 _models_cache: Optional[tuple[float, dict[str, Any]]] = None
+_global_cache: Optional[tuple[float, dict[str, Any]]] = None
+_flush_task: Optional[asyncio.Task] = None
+
+
+async def _flush_cloud_quota() -> None:
+    """Persist in-memory global and per-model quota state to Supabase without blocking agent calls."""
+    if not settings.CLOUD_PRODUCTION:
+        return
+    try:
+        from mcx_storage import edit
+        if _global_cache is not None:
+            g_snap = dict(_global_cache[1])
+            async with edit(_key, dict) as data:
+                data.update(g_snap)
+        if _models_cache is not None:
+            m_snap = {k: dict(v) if isinstance(v, dict) else v for k, v in _models_cache[1].items()}
+            async with edit(_model_key, dict) as data:
+                for k, v in m_snap.items():
+                    data[k] = v
+    except Exception as exc:
+        logger.debug("Background Gemini quota flush skipped: %s", exc)
+
+
+def _schedule_flush() -> None:
+    global _flush_task
+    if not settings.CLOUD_PRODUCTION:
+        return
+    if _flush_task is not None and not _flush_task.done():
+        return
+    try:
+        _flush_task = asyncio.create_task(_flush_cloud_quota())
+    except RuntimeError:
+        pass
 
 
 def model_limits(model_name: str) -> dict[str, int]:
@@ -105,10 +138,13 @@ async def _edit_models(fn):
     global _models_cache
     async with _model_lock:
         if settings.CLOUD_PRODUCTION:
-            async with _model_storage() as data:
-                res = fn(data)
-                _models_cache = (time.monotonic(), {k: dict(v) if isinstance(v, dict) else v for k, v in data.items()})
-                return res
+            if _models_cache is None:
+                await _read_models(max_age=0.0)
+            data = _models_cache[1] if _models_cache is not None else {}
+            res = fn(data)
+            _models_cache = (time.monotonic(), data)
+            _schedule_flush()
+            return res
         return fn(_model_state)
 
 
@@ -120,14 +156,14 @@ async def _read_models(max_age: float = 0.0) -> dict[str, Any]:
         from mcx_storage import read
         data = await read(_model_key, dict)
         _models_cache = (time.monotonic(), {k: dict(v) if isinstance(v, dict) else v for k, v in data.items()})
-        return data
+        return _models_cache[1]
     return _model_state
 
 
 async def can_use_model(model_name: str, est_tokens: int = 0) -> bool:
     now = time.time()
     today = _today_pt()
-    data = await _read_models(max_age=10.0)
+    data = await _read_models(max_age=30.0)
     row = _prune_model_row(dict(data.get(model_name) or {}), now, today)
     ok, _ = _check_model_eligible(row, model_name, now, est_tokens)
     return ok
@@ -135,9 +171,14 @@ async def can_use_model(model_name: str, est_tokens: int = 0) -> bool:
 
 async def check_debate_quota(roles: tuple[str, ...] = ("bull", "bear", "judge"), est_tokens_per_agent: int = 3500) -> None:
     """Verify sufficient quota exists for all debate roles before starting a debate."""
+    global _global_cache
     now = time.time()
     today = _today_pt()
-    if quota.storage:
+    if quota.storage and settings.CLOUD_PRODUCTION:
+        from mcx_storage import read
+        data, global_data = await asyncio.gather(_read_models(max_age=0.0), read(_key, dict))
+        _global_cache = (time.monotonic(), dict(global_data))
+    elif quota.storage:
         from mcx_storage import read
         data, global_data = await asyncio.gather(_read_models(max_age=0.0), read(_key, dict))
     else:
@@ -177,6 +218,7 @@ async def check_debate_quota(roles: tuple[str, ...] = ("bull", "bear", "judge"),
 
 async def _reserve_request_and_tokens(kwargs):
     """One global transaction instead of two; failed requests retain charges."""
+    global _global_cache
     amount = estimated_input(kwargs.get("contents"), kwargs.get("config"))
     def apply(data):
         delay = quota.reserve(data, "gemini", quota.clock())
@@ -185,7 +227,14 @@ async def _reserve_request_and_tokens(kwargs):
         ident = reserve(data, time.time(), amount, settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
         return ident, None if ident else "Gemini local input-token minute budget exhausted."
     async with quota.lock:
-        if quota.storage:
+        if quota.storage and settings.CLOUD_PRODUCTION:
+            if _global_cache is None:
+                from mcx_storage import read
+                _global_cache = (time.monotonic(), await read(_key, dict))
+            ident, error = apply(_global_cache[1])
+            _global_cache = (time.monotonic(), _global_cache[1])
+            _schedule_flush()
+        elif quota.storage:
             async with quota.storage() as data:
                 ident, error = apply(data)
         else:
@@ -196,10 +245,16 @@ async def _reserve_request_and_tokens(kwargs):
 
 
 async def _reconcile_tokens(ident, response):
+    global _global_cache
     usage = getattr(response, "usage_metadata", None)
     count = getattr(usage, "prompt_token_count", None)
     async with quota.lock:
-        if quota.storage:
+        if quota.storage and settings.CLOUD_PRODUCTION:
+            if _global_cache is not None:
+                reconcile(_global_cache[1], ident, count)
+                _global_cache = (time.monotonic(), _global_cache[1])
+                _schedule_flush()
+        elif quota.storage:
             async with quota.storage() as data:
                 reconcile(data, ident, count)
         else:

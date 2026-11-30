@@ -558,16 +558,18 @@ class DebateEngine:
         _stage("RESERVING_QUOTA")
         t_q = _t.monotonic()
         from gemini_gateway import check_debate_quota
-        await bounded(lambda: check_debate_quota(("bull", "bear", "judge")), 10, name="quota_preflight_sec")
+        async def _load_mem():
+            try:
+                return await bounded(lambda: retrieve_memory(user_id, snapshot.model_dump()), 8, name="memory_sec")
+            except Exception as exc:
+                logger.warning("Memory lookup unavailable: %s", type(exc).__name__)
+                return "### EPISODIC TRADING MEMORY (LESSONS FROM RECENT LOSSES & WINS)\nHistorical memory unavailable; do not invent prior results."
+        _, memory = await asyncio.gather(
+            bounded(lambda: check_debate_quota(("bull", "bear", "judge")), 10, name="quota_preflight_sec"),
+            _load_mem(),
+        )
         quota_sec = _t.monotonic() - t_q
-
-        # Account-scoped memory per request; never mutate shared agent prompts.
         _stage("LOADING_MEMORY", {"quota_sec": round(quota_sec, 2)})
-        try:
-            memory = await bounded(lambda: retrieve_memory(user_id, snapshot.model_dump()), 6, name="memory_sec")
-        except Exception as exc:
-            logger.warning("Memory lookup unavailable: %s", type(exc).__name__)
-            memory = "### EPISODIC TRADING MEMORY (LESSONS FROM RECENT LOSSES & WINS)\nHistorical memory unavailable; do not invent prior results."
         # 2. Run Bull Agent & Bear Agent in parallel for low latency
         _stage("BULL_ANALYZING")
         t_bb = _t.monotonic()
