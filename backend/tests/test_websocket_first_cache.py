@@ -232,3 +232,123 @@ async def test_stream_cache_does_not_hold_lock_during_persistence(monkeypatch):
         release.set()
         await task
     assert key in service._series_dirty and key not in service._series_saving
+
+
+def test_gap_diagnostics_and_readiness_states(monkeypatch):
+    from quant_engine import candle_diagnostics, expected_starts
+    from angel_service import AngelService
+    import angel_service as as_mod
+    from config import get_session_bounds
+
+    now = datetime(2026, 11, 30, 14, 15, 2, tzinfo=IST)
+    real_dt = as_mod.datetime
+    class FrozenDT(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(as_mod, 'datetime', FrozenDT)
+    expected = expected_starts(now, '1m', get_session_bounds, 200)
+    # Simulate 2 missing candles at -3 and -4 (leaving 2 consecutive at the tail, coverage 198/200)
+    gap_rows = [
+        {'time': t, 'open': 25000.0, 'high': 25005.0, 'low': 24995.0, 'close': 25002.0, 'volume': 0.0}
+        for i, t in enumerate(expected) if i not in (196, 197)
+    ]
+    diag = candle_diagnostics(gap_rows, now, '1m', get_session_bounds)
+    assert diag['status'] == 'INSUFFICIENT HISTORY'
+    assert diag['consecutive'] == 2
+    assert diag['coverage'] == 198
+    assert diag['missing'] == 2
+    assert len(diag['missing_timestamps']) == 2
+
+    # Invalid OHLC candle at index 197 -> flagged in invalid_timestamps
+    bad_rows = list(gap_rows) + [
+        {'time': expected[197], 'open': 25000.0, 'high': 24990.0, 'low': 25010.0, 'close': 25002.0, 'volume': 0.0}
+    ]
+    bad_diag = candle_diagnostics(bad_rows, now, '1m', get_session_bounds)
+    assert len(bad_diag['invalid_timestamps']) == 1
+
+    svc = AngelService()
+    key_1m = 'NSE_99926000_ONE_MINUTE_5d'
+    svc._completed_candles[key_1m] = (now.timestamp(), gap_rows)
+    row = next(r for r in svc.historical_readiness('NIFTY') if r['timeframe'] == '1m')
+    assert row['status'] in ('MISSING RECENT CANDLE', 'STALE DATA', 'INSUFFICIENT HISTORY')
+    assert row['missing'] == 2
+    assert len(row['missing_timestamps']) == 2
+
+    svc._completed_candles[key_1m] = (now.timestamp(), bad_rows)
+    bad_row = next(r for r in svc.historical_readiness('NIFTY') if r['timeframe'] == '1m')
+    assert bad_row['status'] == 'INVALID CANDLE'
+
+
+@pytest.mark.asyncio
+async def test_targeted_gap_recovery_requests_only_missing_window(monkeypatch):
+    from angel_service import AngelService
+    from quant_engine import expected_starts
+    from config import get_session_bounds
+
+    svc = AngelService()
+    monkeypatch.setattr(svc, 'is_configured', lambda: True)
+    svc._jwt_token = 'tok'
+    now = datetime(2026, 11, 30, 14, 15, 2, tzinfo=IST)
+    expected = expected_starts(now, '1m', get_session_bounds, 200)
+    gap_rows = [
+        {'time': t, 'open': 25000.0, 'high': 25005.0, 'low': 24995.0, 'close': 25002.0, 'volume': 0.0}
+        for i, t in enumerate(expected) if i not in (196, 197)
+    ]
+    key_1m = 'NSE_99926000_ONE_MINUTE_5d'
+    svc._completed_candles[key_1m] = (now.timestamp(), gap_rows)
+    svc._series_restored.add(key_1m)
+
+    captured_payloads = []
+
+    class FakeResp:
+        status_code = 200
+        headers = {'content-type': 'application/json'}
+        def json(self):
+            return {
+                'status': True,
+                'data': [
+                    [datetime.fromtimestamp(expected[i], IST).strftime('%Y-%m-%dT%H:%M:%S+05:30'), 25001, 25006, 24998, 25003, 0]
+                    for i in (196, 197, 198, 199)
+                ]
+            }
+
+    class FakeClient:
+        async def post(self, url, json, headers):
+            captured_payloads.append(json)
+            return FakeResp()
+
+    async def fake_client():
+        return FakeClient()
+
+    async def fake_auth():
+        return True
+
+    async def fake_post(url, json=None, headers=None, **kwargs):
+        return await FakeClient().post(url, json=json, headers=headers)
+
+    async def fake_save(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(svc, 'authenticate', fake_auth)
+    monkeypatch.setattr(svc, '_broker_post', fake_post)
+    import completed_cache
+    monkeypatch.setattr(completed_cache, 'save_series', fake_save)
+
+    # Freeze datetime.now(IST) inside angel_service to our test 'now'
+    import angel_service as as_mod
+    monkeypatch.setattr(as_mod.settings, 'CLOUD_PRODUCTION', True)
+    real_dt = as_mod.datetime
+    class FrozenDT(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(as_mod, 'datetime', FrozenDT)
+
+    meta = await svc._fetch_candles_singleflight('NIFTY', {'exchange': 'NSE', 'token': '99926000'}, '1m', 'ONE_MINUTE', '5d', key_1m, None)
+    assert meta['source'] == 'live'
+    assert len(captured_payloads) == 1
+    from_dt = datetime.strptime(captured_payloads[0]['fromdate'], '%Y-%m-%d %H:%M').replace(tzinfo=IST)
+    # Must request targeted recent gap window (~10m before gap), NOT 5 full days
+    assert (now - from_dt) < timedelta(hours=1)
+    assert len(svc._completed_candles[key_1m][1]) == 200

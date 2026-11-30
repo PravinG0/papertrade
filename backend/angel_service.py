@@ -917,6 +917,7 @@ class AngelService:
             last_candle_dt = datetime.fromtimestamp(prev_entry[1][-1]["time"], tz=IST)
             overlap_dt = last_candle_dt - timedelta(hours=2)
             enough_history=True
+            targeted_from: Optional[datetime] = None
             if self._canonical_key(cache_key):
                 from quant_engine import candle_diagnostics
                 from completed_cache import FRAME_INTERVALS, MINUTES
@@ -927,8 +928,18 @@ class AngelService:
                     diag=candle_diagnostics(prev_entry[1],cutoff,frame,bounds_fn)
                     enough_history=diag['status']=='READY'
                     if angel_interval=='FIVE_MINUTE': enough_history &= len(prev_entry[1])>=600
+                    if not enough_history and len(prev_entry[1]) >= 50:
+                        live_diag = candle_diagnostics(prev_entry[1], now_dt - timedelta(seconds=2), frame, bounds_fn)
+                        if live_diag['coverage'] >= int(0.85 * live_diag['expected']) and live_diag.get('missing_keys'):
+                            earliest_gap = min(k for k in live_diag['missing_keys'] if isinstance(k, (int, float)))
+                            pad_mins = max(10, MINUTES[angel_interval] * 2)
+                            gap_dt = datetime.fromtimestamp(earliest_gap, tz=IST) - timedelta(minutes=pad_mins)
+                            if gap_dt < now_dt:
+                                targeted_from = gap_dt
             if overlap_dt < now_dt and enough_history:
                 incremental_from = overlap_dt.strftime("%Y-%m-%d %H:%M")
+            elif targeted_from is not None:
+                incremental_from = targeted_from.strftime("%Y-%m-%d %H:%M")
 
         from_date = incremental_from or full_from_date
         last_reason = f"Historical candle data for {sym_norm} is unavailable."
@@ -1817,10 +1828,25 @@ class AngelService:
         def fmt(t): return datetime.fromtimestamp(t,IST).strftime('%Y-%m-%d %H:%M IST')
         for f,key in keys.items():
             rows=data[f]; d=candle_diagnostics(rows,now,f,bounds); status=d['status']
-            if not rows: status='BROKER COOLDOWN' if cool else ('BROKER REJECTED' if last_err and '403' in last_err else 'WARMING UP')
+            inflight_task = self._candle_inflight.get(key)
+            recovering = bool(inflight_task and not inflight_task.done())
+            if status != 'READY':
+                if recovering:
+                    status = 'RECOVERY IN PROGRESS'
+                elif cool > 0:
+                    status = 'BROKER COOLDOWN'
+                elif not rows:
+                    status = 'BROKER REJECTED' if last_err and '403' in last_err else 'WARMING UP'
+                elif d.get('invalid_timestamps'):
+                    status = 'INVALID CANDLE'
+                elif status == 'STALE DATA':
+                    status = 'STALE DATA'
+                elif d['coverage'] >= int(0.85 * d['expected']) and d['missing'] > 0:
+                    status = 'MISSING RECENT CANDLE'
             entry=self._completed_candles.get(key,(0,[]))
             out.append(dict(instrument=contract.symbol if contract else symbol,timeframe=f,required=50,available=len(rows),
                 consecutive_valid=d['consecutive'],coverage=d['coverage'],expected=d['expected'],missing=d['missing'],
+                missing_timestamps=d.get('missing_timestamps', []),invalid_timestamps=d.get('invalid_timestamps', []),
                 oldest_ts=fmt(rows[0]['time']) if rows else None,latest_ts=fmt(rows[-1]['time']) if rows else None,
                 latest_expected=(fmt(d['latest_expected']) if isinstance(d['latest_expected'],int) else str(d['latest_expected'] or '')),
                 source='mixed / observed WS' if any('websocket' in r.get('provenance','') for r in rows) else ('completed_cache' if rows else 'none'),
@@ -1835,9 +1861,10 @@ class AngelService:
         from completed_cache import FRAME_SPANS, FRAME_INTERVALS
         await self.refresh_market_cache(symbol,contract)
         ex,tok,_=self._market_identity(symbol,contract); keys=self._market_keys(symbol,contract)
+        readiness_map = {r['timeframe']: r for r in self.historical_readiness(symbol, contract)}
         results={}
-        for frame in sorted(FRAME_SPANS, key=lambda f:self._series_backfill_attempts.get(keys[f],0)):
-            row=next(r for r in self.historical_readiness(symbol,contract) if r['timeframe']==frame)
+        for frame in sorted(FRAME_SPANS, key=lambda f:(0 if 0 < readiness_map[f]['missing'] <= 15 else 1, self._series_backfill_attempts.get(keys[f],0))):
+            row=readiness_map[frame]
             key=keys[frame]
             if row['status']=='READY': continue
             if len(results)>=2 or time.time()<self._candle_cooldown_until: break

@@ -141,7 +141,7 @@ export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
                 <table className="w-full text-left min-w-[760px]">
                   <thead>
                     <tr>
-                      {['Timeframe', 'Status', 'Req / Avail / Consecutive', 'Coverage', 'Oldest', 'Latest Completed', 'Expected', 'Source / WS bars', 'Last Backfill', 'Cooldown', 'Error'].map(t => (
+                      {['Timeframe', 'Status', 'Req / Avail / Consecutive', 'Coverage', 'Missing Timestamps', 'Oldest', 'Latest Completed', 'Expected', 'Source / WS bars', 'Last Backfill', 'Cooldown', 'Error'].map(t => (
                         <th key={t} className="p-1.5 whitespace-nowrap">{t}</th>
                       ))}
                     </tr>
@@ -153,16 +153,19 @@ export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
                         <td className="p-1.5 whitespace-nowrap">
                           <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                             tf.status === 'READY'
-                              ? 'bg-emerald-50 text-emerald-700'
-                              : tf.status === 'WARMING UP'
-                                ? 'bg-cyan-50 text-cyan-700'
-                                : 'bg-rose-50 text-rose-700'
+                              ? 'bg-emerald-50 text-emerald-800'
+                              : (tf.status === 'WARMING UP' || tf.status === 'RECOVERY IN PROGRESS')
+                                ? 'bg-cyan-50 text-cyan-800'
+                                : 'bg-rose-50 text-rose-800'
                           }`}>
                             {tf.status}
                           </span>
                         </td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.required} / {tf.available} / {tf.consecutive_valid}</td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.coverage ?? "—"} / {tf.expected ?? "—"}</td>
+                        <td className="p-1.5 max-w-[220px] truncate text-slate-700 font-mono text-[10px]" title={(tf.missing_timestamps || []).join(', ')}>
+                          {Array.isArray(tf.missing_timestamps) && tf.missing_timestamps.length > 0 ? tf.missing_timestamps.join(', ') : '—'}
+                        </td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.oldest_ts || '—'}</td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.latest_ts || '—'}</td>
                         <td className="p-1.5 whitespace-nowrap">{tf.latest_expected || "—"}</td>

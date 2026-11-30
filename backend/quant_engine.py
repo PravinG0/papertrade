@@ -40,7 +40,7 @@ def expected_starts(now, frame, bounds, count=50):
 def candle_diagnostics(rows, now, frame, bounds, minimum=50):
     """Return a contiguous tail, rejecting gaps, future/partial and malformed bars."""
     expected = expected_starts(now, frame, bounds, max(200, minimum))
-    keys = set(expected); actual = {}; duplicates = set()
+    keys = set(expected); actual = {}; duplicates = set(); invalid_keys = set()
     for row in rows or []:
         try:
             dt = datetime.fromtimestamp(float(row['time']), IST)
@@ -50,9 +50,11 @@ def candle_diagnostics(rows, now, frame, bounds, minimum=50):
             o,h,l,c = (number(row.get(x)) for x in ('open','high','low','close'))
             v = number(row.get('volume', 0))
             if any(x is None or x <= 0 for x in (o,h,l,c)) or v is None or v < 0 or l > min(o,c) or h < max(o,c):
+                invalid_keys.add(k)
                 continue
             if k in actual:
                 duplicates.add(k)
+                invalid_keys.add(k)
             actual[k] = dict(row, open=o, high=h, low=l, close=c, volume=v)
         except (ValueError, TypeError, KeyError, OverflowError, OSError):
             continue
@@ -63,8 +65,15 @@ def candle_diagnostics(rows, now, frame, bounds, minimum=50):
         tail.append(actual[k])
     tail.reverse()
     clean = [actual[k] for k in expected if k in actual and k not in duplicates]
+    missing_keys = [k for k in expected if k not in actual or k in duplicates]
+    def _fmt_k(k):
+        return k.isoformat() if frame == '1d' else datetime.fromtimestamp(k, IST).strftime('%Y-%m-%d %H:%M IST')
+    missing_ts = [_fmt_k(k) for k in missing_keys[-10:]]
+    invalid_ts = [_fmt_k(k) for k in missing_keys if k in invalid_keys][-10:]
     diagnostics = dict(consecutive=len(tail), coverage=len(clean), expected=len(expected),
-        latest_expected=expected[-1] if expected else None, missing=len(expected)-len(clean), rows=[], status="INSUFFICIENT HISTORY")
+        latest_expected=expected[-1] if expected else None, missing=len(expected)-len(clean),
+        missing_keys=missing_keys, missing_timestamps=missing_ts, invalid_timestamps=invalid_ts,
+        rows=[], status="INSUFFICIENT HISTORY")
     if expected and (expected[-1] not in actual or expected[-1] in duplicates):
         diagnostics["status"]="STALE DATA"
     if len(tail) >= minimum:
