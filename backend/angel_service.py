@@ -85,7 +85,7 @@ class AngelService:
         # Historical candle rate-limiting, deduplication, and cooldown state
         self._candle_lock = asyncio.Lock()
         self._last_candle_ts: float = 0.0
-        self._candle_min_interval: float = 1.2
+        self._candle_min_interval: float = 2.5
         self._candle_cooldown_until: float = 0.0
         self._candle_inflight: dict[str, asyncio.Task] = {}
 
@@ -927,7 +927,12 @@ class AngelService:
                     retry_after = self._parse_retry_after(resp, default_sec=12.0 if resp.status_code == 429 else 8.0)
                     last_code = f"HTTP_{resp.status_code}"
                     last_reason = f"Angel One historical API rate-limited/rejected (HTTP {resp.status_code}); retry in {int(retry_after)}s."
-                    logger.warning("Historical candles HTTP %s for %s (attempt %d/%d)", resp.status_code, sym_norm, attempt + 1, max_attempts)
+                    body_snippet = (resp.text or "")[:180].replace("\n", " ")
+                    logger.warning(
+                        "Historical candles HTTP %s for %s (attempt %d/%d, ct=%s): %s",
+                        resp.status_code, sym_norm, attempt + 1, max_attempts,
+                        resp.headers.get("content-type", ""), body_snippet,
+                    )
                     self._candle_cooldown_until = max(self._candle_cooldown_until, time.time() + retry_after)
                     break
 

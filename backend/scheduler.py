@@ -186,7 +186,9 @@ class DebateScheduler:
             self.last_error = None
 
             now = datetime.now(IST)
+            self._transient_retries = 0
             if immediate and self._market_ok(now):
+                await self._release_slot(now)
                 self.next_run = now.isoformat()
                 self.status_text = "Starting - first debate now"
             else:
@@ -345,6 +347,7 @@ class DebateScheduler:
             self.last_session_id = session.id
             self.run_count += 1
             self.last_error = None
+            self._transient_retries = 0
 
             verdict = (session.judge.verdict or "").upper()
             if verdict == "NO_TRADE":
@@ -367,7 +370,13 @@ class DebateScheduler:
             if claimed:
                 await self._release_slot(now)
             self.last_error = f"{type(exc).__name__}: {exc}"
-            self.status_text = "Last run failed - retrying next slot"
+            if getattr(self, "_transient_retries", 0) < 1 and self.is_running and self._market_ok(now):
+                self._transient_retries = getattr(self, "_transient_retries", 0) + 1
+                self.next_run = (datetime.now(IST) + timedelta(seconds=20)).isoformat()
+                self.status_text = "Transient failure - retrying in 20s"
+            else:
+                self._transient_retries = 0
+                self.status_text = "Last run failed - retrying next slot"
             logger.error("Scheduled debate cycle failed: %s", exc, exc_info=True)
         finally:
             self._is_debating = False
