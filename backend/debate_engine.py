@@ -297,8 +297,8 @@ class DebateEngine:
         # ATM Strike
         atm_strike = float(round(spot / step) * step)
 
-        # 2. Candlestick feed (5-minute interval)
-        candle_meta = await angel_service.get_candles_with_meta(sym, interval="5m", range_period="5d")
+        # 2. Candlestick feed (5-minute interval, 15d allows aggregating 15m and 1h without extra broker calls)
+        candle_meta = await angel_service.get_candles_with_meta(sym, interval="5m", range_period="15d")
         candles = candle_meta.get("candles") or []
         candle_source = str(candle_meta.get("source") or "unavailable")
         last_candle_ist = candle_meta.get("last_candle_ist")
@@ -320,19 +320,33 @@ class DebateEngine:
         frames = {}
         frame_rows = {}
         if require_live:
+            from completed_cache import aggregate_candles
             candles = validated_bars(candles, now, '5m', get_session_bounds)
             frames['5m'] = frame_features(candles)
             frame_rows['5m'] = candles
-            for frame, span in (('1d','1y'), ('1h','30d'), ('15m','15d'), ('1m','5d')):
+
+            # Aggregate 15m and 1h from genuine completed 5m bars first to cut historical API load
+            for frame, mins, span in (('15m', 15, '15d'), ('1h', 60, '30d')):
+                agg = aggregate_candles(candles, mins, get_session_bounds)
+                if len(agg) >= 50:
+                    try:
+                        frame_rows[frame] = validated_bars(agg, now, frame, get_session_bounds)
+                        frames[frame] = frame_features(frame_rows[frame])
+                        continue
+                    except ValueError:
+                        pass
                 meta = await angel_service.get_candles_with_meta(sym, interval=frame, range_period=span)
-                if meta.get('source') not in ('live','cached'):
-                    frames[frame] = {'direction':'UNKNOWN','reason':meta.get('reason') or 'Broker data unavailable'}
-                    continue
-                try:
-                    frame_rows[frame] = meta.get('candles') or []
-                    frames[frame] = frame_features(validated_bars(frame_rows[frame], now, frame, get_session_bounds))
-                except ValueError as exc:
-                    frames[frame] = {'direction':'UNKNOWN','reason':str(exc)}
+                if meta.get('source') not in ('live', 'cached'):
+                    raise ValueError(f"Required {frame} historical candles unavailable for {sym}: {meta.get('reason') or meta.get('error_code') or 'unavailable'}")
+                frame_rows[frame] = meta.get('candles') or []
+                frames[frame] = frame_features(validated_bars(frame_rows[frame], now, frame, get_session_bounds))
+
+            for frame, span in (('1d', '1y'), ('1m', '5d')):
+                meta = await angel_service.get_candles_with_meta(sym, interval=frame, range_period=span)
+                if meta.get('source') not in ('live', 'cached'):
+                    raise ValueError(f"Required {frame} historical candles unavailable for {sym}: {meta.get('reason') or meta.get('error_code') or 'unavailable'}")
+                frame_rows[frame] = meta.get('candles') or []
+                frames[frame] = frame_features(validated_bars(frame_rows[frame], now, frame, get_session_bounds))
         opening, session_vwap, reference = session_price_reference(candles, now)
         # Use the broker's actual day-open if the opening candle was unavailable.
         if opening is None and selected.get("open") and float(selected["open"]) != spot:
@@ -862,15 +876,22 @@ class DebateEngine:
                 job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
                 job["stage"] = "FAILED"
                 job["status"] = "FAILED"
-                job["error"] = f"AI Debate timed out after {job['elapsed_sec']}s."
+                job["error"] = f"AI Debate timed out after {job['elapsed_sec']}s (last stage: {job.get('stage')})."
+                self._last_trace = {k: v for k, v in job.items() if k not in ("task", "session", "user_id")}
             except Exception as exc:
                 job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
                 job["stage"] = "FAILED"
                 job["status"] = "FAILED"
                 job["error"] = str(exc) or type(exc).__name__
+                self._last_trace = {k: v for k, v in job.items() if k not in ("task", "session", "user_id")}
+            else:
+                self._last_trace = {k: v for k, v in job.items() if k not in ("task", "session", "user_id")}
 
         job["task"] = asyncio.create_task(_runner())
         return {k: v for k, v in job.items() if k != "task"}
+
+    def last_trace(self) -> Optional[dict[str, Any]]:
+        return getattr(self, "_last_trace", None)
 
     def get_debate_job(self, job_id: str, user_id: Optional[int] = None) -> Optional[dict[str, Any]]:
         if not hasattr(self, "_jobs"):

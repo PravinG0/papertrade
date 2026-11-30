@@ -72,3 +72,55 @@ async def save(key,rows,fetched):
     from mcx_storage import edit
     async with edit(KEY,dict) as data:
         retain(data,key,rows,fetched)
+
+
+def aggregate_candles(rows_5m, target_minutes, bounds):
+    """Aggregate complete 5m bars into 15m or 60m bars anchored to session start.
+    Never fabricates a bar if any underlying 5m slot in the bucket is missing.
+    """
+    if target_minutes not in (15, 60) or not rows_5m:
+        return []
+    step_5m = timedelta(minutes=5)
+    step_target = timedelta(minutes=target_minutes)
+    by_ts = {}
+    for r in rows_5m:
+        try:
+            t = int(r['time'])
+            by_ts[t] = r
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    grouped = {}
+    for ts, r in by_ts.items():
+        dt = datetime.fromtimestamp(ts, IST)
+        span = bounds(dt.date())
+        if not span:
+            continue
+        start, end = (datetime.combine(dt.date(), x, IST) for x in span)
+        if not start <= dt < end:
+            continue
+        offset_sec = int((dt - start).total_seconds())
+        if offset_sec % int(step_5m.total_seconds()) != 0:
+            continue
+        bucket_idx = offset_sec // int(step_target.total_seconds())
+        b_start = start + timedelta(seconds=bucket_idx * int(step_target.total_seconds()))
+        b_end = min(b_start + step_target, end)
+        b_key = int(b_start.timestamp())
+        grouped.setdefault(b_key, {'start': b_start, 'end': b_end, 'bars': {}})[ 'bars'][ts] = r
+
+    out = []
+    for b_key in sorted(grouped):
+        info = grouped[b_key]
+        expected = int((info['end'] - info['start']).total_seconds()) // 300
+        if expected <= 0 or len(info['bars']) != expected:
+            continue
+        ordered = [info['bars'][k] for k in sorted(info['bars'])]
+        out.append({
+            'time': b_key,
+            'open': float(ordered[0]['open']),
+            'high': max(float(b['high']) for b in ordered),
+            'low': min(float(b['low']) for b in ordered),
+            'close': float(ordered[-1]['close']),
+            'volume': sum(float(b.get('volume') or 0.0) for b in ordered),
+        })
+    return out

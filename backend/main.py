@@ -487,6 +487,7 @@ async def get_system_status():
         "replay_active": replay_state["is_replaying"],
         "virtual_capital": settings.VIRTUAL_STARTING_CAPITAL,
         "available_indices": list(ACTIVE_INDEX_SYMBOLS),
+        "last_debate_trace": debate_engine.last_trace(),
     }
 
 

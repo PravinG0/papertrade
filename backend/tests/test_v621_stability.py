@@ -244,3 +244,37 @@ async def test_gemini_pt_daily_rollover_and_debate_job_dedup(monkeypatch):
     assert done["status"] == "COMPLETED"
     assert done["stage"] == "COMPLETED"
     assert done["session"].id == "deb-job-1"
+
+
+def test_aggregate_candles_from_5m():
+    from completed_cache import aggregate_candles
+
+    # Build 12 consecutive 5m bars from 09:15 to 10:15 (1 full 1h bar = 12 bars; 4 full 15m bars = 3 each)
+    bars_5m = []
+    for i in range(12):
+        dt = START + timedelta(minutes=5 * i)
+        bars_5m.append({
+            "time": int(dt.timestamp()),
+            "open": 25000.0 + i,
+            "high": 25010.0 + i,
+            "low": 24990.0 + i,
+            "close": 25005.0 + i,
+            "volume": 100.0,
+        })
+
+    agg_15m = aggregate_candles(bars_5m, 15, bounds)
+    assert len(agg_15m) == 4
+    assert agg_15m[0]["open"] == 25000.0
+    assert agg_15m[0]["high"] == 25012.0
+    assert agg_15m[0]["low"] == 24990.0
+    assert agg_15m[0]["close"] == 25007.0
+    assert agg_15m[0]["volume"] == 300.0
+
+    agg_1h = aggregate_candles(bars_5m, 60, bounds)
+    assert len(agg_1h) == 1
+    assert agg_1h[0]["volume"] == 1200.0
+
+    # Drop one 5m bar -> incomplete 1h bucket must NOT be fabricated
+    incomplete = bars_5m[:-1]
+    assert len(aggregate_candles(incomplete, 60, bounds)) == 0
+    assert len(aggregate_candles(incomplete, 15, bounds)) == 3

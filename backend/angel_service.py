@@ -85,7 +85,7 @@ class AngelService:
         # Historical candle rate-limiting, deduplication, and cooldown state
         self._candle_lock = asyncio.Lock()
         self._last_candle_ts: float = 0.0
-        self._candle_min_interval: float = 2.5
+        self._candle_min_interval: float = 2.0
         self._candle_cooldown_until: float = 0.0
         self._candle_inflight: dict[str, asyncio.Task] = {}
 
