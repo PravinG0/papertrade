@@ -37,7 +37,7 @@ def expected_starts(now, frame, bounds, count=50):
     return list(reversed(result[:count]))
 
 
-def validated_bars(rows, now, frame, bounds, minimum=50):
+def candle_diagnostics(rows, now, frame, bounds, minimum=50):
     """Return a contiguous tail, rejecting gaps, future/partial and malformed bars."""
     expected = expected_starts(now, frame, bounds, max(200, minimum))
     keys = set(expected); actual = {}; duplicates = set()
@@ -62,8 +62,13 @@ def validated_bars(rows, now, frame, bounds, minimum=50):
             break
         tail.append(actual[k])
     tail.reverse()
+    clean = [actual[k] for k in expected if k in actual and k not in duplicates]
+    diagnostics = dict(consecutive=len(tail), coverage=len(clean), expected=len(expected),
+        latest_expected=expected[-1] if expected else None, missing=len(expected)-len(clean), rows=[], status="INSUFFICIENT HISTORY")
+    if expected and (expected[-1] not in actual or expected[-1] in duplicates):
+        diagnostics["status"]="STALE DATA"
     if len(tail) >= minimum:
-        return tail
+        return dict(diagnostics, rows=tail, status="READY")
 
     # Allow isolated prior-day broker gaps / unlisted past holidays ONLY when the recent
     # live tail is strictly contiguous (all of today's session or >=12 bars intraday, >=5 for 1d)
@@ -78,9 +83,15 @@ def validated_bars(rows, now, frame, bounds, minimum=50):
     if len(tail) >= min(len(expected), required_contiguous):
         clean = [actual[k] for k in expected if k in actual and k not in duplicates]
         if len(clean) >= minimum and len(clean) >= int(0.85 * len(expected)):
-            return clean
+            return dict(diagnostics, rows=clean, status="READY")
 
-    raise ValueError(f'{frame}: only {len(tail)} consecutive completed candles; minimum {minimum} required (stale, gaps or insufficient warm-up).')
+    return diagnostics
+
+
+def validated_bars(rows, now, frame, bounds, minimum=50):
+    diagnostics=candle_diagnostics(rows,now,frame,bounds,minimum)
+    if diagnostics['status']=='READY': return diagnostics['rows']
+    raise ValueError(f"{frame}: only {diagnostics['consecutive']} consecutive completed candles; minimum {minimum} required (stale, gaps or insufficient warm-up). Coverage {diagnostics['coverage']}/{diagnostics['expected']}.")
 
 
 def ema(values, n):

@@ -62,3 +62,11 @@
   - Added `60d`/`2mo` support in `angel_service.get_candles_with_meta()` and updated `debate_engine.build_snapshot()` to fetch native `1h` (`60d`) while keeping `15m` aggregated from `5m` (`15d` when `>= 170`, else REST fallback), failing fast before Gemini quota reservation if any timeframe is unavailable.
   - Added paced background `warmup_historical()` (`_historical_warmup_loop()` in `main.py` lifespan), `GET /api/market/historical-readiness`, Historical Candle Readiness table in `BrokerQuotaPanel.jsx`, and `RECORDED SNAPSHOT (OUTDATED)` badge in `DebateArena.jsx` for today snapshots older than `10` minutes.
   - **Verified offline tests:** `456 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules) passed.
+
+## WebSocket-first cache update (integrated & verified offline, based on `f0e1c63`)
+
+- Backup branch `backup-pre-ws-first` and rollback tag `rollback-f0e1c63` created at `f0e1c63`.
+- Integrated `TradeLab_WebSocket_First_Updated` (`stream_candles.py`, `completed_cache.py` `series_storage_key`/`merge_series`/`load_series`/`save_series`, `session_calendar.py` NSE 2026 holiday list, `quant_engine.py` `candle_diagnostics`, `angel_service.py` cache-only `ready_market_frames` + `refresh_market_cache` + `warmup_historical` + `historical_readiness` + bounded 403/429 exponential cooldown, `debate_engine.py`/`mcx_ai.py`/`scheduler.py` cache-only readiness, `BrokerQuotaPanel.jsx`, `DebateArena.jsx`).
+- Audit fix: rebound `self._series_lock = asyncio.Lock()` inside `AngelService._ensure_loop()`.
+- **Verified full offline tests:** `476 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`, including 20 new tests in `test_websocket_first_cache.py`), `33 passed, 0 failed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules, `dist/assets/index-CvuK8P71.js`) passed.
+- **Safety gates:** `V62_AUTO_EXECUTION_VERIFIED=false`, `V6_AUTO_EXECUTION_ENABLED=false`, `MCX_AUTO_EXECUTION_ENABLED=false`, `NSE_SHADOW_ENABLED=false`, `MCX_SHADOW_ENABLED=false`.

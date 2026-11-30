@@ -57,3 +57,12 @@ def session_bounds(now, holidays, special_sessions=None, default_open=time(9, 15
     if day.weekday() >= 5:
         return None
     return default_open, default_close
+
+
+def nse_holidays(extra=''):
+    # NSE Capital Market circular NSE/CMTR/71775, 12 Dec 2025.
+    # Operator still supplies amendments, special sessions and other years.
+    return parse_holidays(extra) | parse_holidays(
+        '2026-01-26,2026-03-03,2026-03-26,2026-03-31,2026-04-03,2026-04-14,'
+        '2026-05-01,2026-05-28,2026-06-26,2026-09-14,2026-10-02,2026-10-20,'
+        '2026-11-10,2026-11-24,2026-12-25')

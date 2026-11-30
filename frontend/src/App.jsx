@@ -587,7 +587,7 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="app-main flex-1 min-w-0 p-3 lg:p-4 pb-24 md:pb-4 max-w-[1920px] w-full mx-auto">
-        {user && <BrokerQuotaPanel key={user.id} />}
+        {user && <BrokerQuotaPanel key={`${user.id}-${activeTab === "mcx" ? "MCX" : selectedIndex}`} symbol={activeTab === "mcx" ? "MCX" : selectedIndex} />}
         {/* Terminal navigation: panels stay mounted to preserve chart and debate state. */}
         {activeTab === 'terminal' && (
           <div className="terminal-nav mb-4 bg-white border border-slate-200 rounded-2xl p-2 sm:p-3 shadow-sm">

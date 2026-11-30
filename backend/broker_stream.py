@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from collections import defaultdict
+from stream_candles import StreamCandles
 
 LOG = logging.getLogger(__name__)
 EXCHANGE = {'NSE': 1, 'NFO': 2, 'BSE': 3, 'BFO': 4, 'MCX': 5}
@@ -84,6 +85,7 @@ class BrokerStream:
         self.observed_completed={}
         self.reconciled_bars=0
         self.observed_mismatches=0
+        self.completed_observations=StreamCandles()
 
     def watch(self, pairs, persistent=False, priority=False):
         now=time.time()
@@ -100,9 +102,9 @@ class BrokerStream:
 
     def desired(self):
         now=time.time()
-        self.wanted={k:v for k,v in self.wanted.items() if k in self.priorities or now-v<60}
+        self.wanted={k:v for k,v in self.wanted.items() if k in self.priorities or now-v<(600 if k in self.completed_observations.keys else 60)}
         self.position_priorities={k:v for k,v in self.position_priorities.items() if now-v<30}
-        ordered=sorted(self.wanted,key=lambda k:(k not in self.position_priorities,k not in self.priorities,-self.wanted[k]))
+        ordered=sorted(self.wanted,key=lambda k:(k not in self.position_priorities,k not in self.priorities,k not in self.completed_observations.keys,-self.wanted[k]))
         return set(ordered[:self.limit])
 
     def get(self, exchange, token, max_age=3.):
@@ -118,6 +120,10 @@ class BrokerStream:
         if previous and (q['_feed_epoch']<previous['_feed_epoch'] or (q['_feed_epoch']==previous['_feed_epoch'] and q['_sequence']<=previous['_sequence'])): return False
         self.quotes[key]=q
         self._observe_bars(key,q)
+        if key in self.completed_observations.keys:
+            from config import get_session_bounds
+            from mcx_market import configured_mcx_bounds
+            self.completed_observations.ingest(key,q,configured_mcx_bounds if key[0]=='MCX' else get_session_bounds)
         for listener in tuple(self.tick_listeners):
             try: listener(key,q)
             except Exception: LOG.exception('Broker tick listener failed')
@@ -173,6 +179,7 @@ class BrokerStream:
         return {'enabled':self.enabled,'connected':self.connected,'subscribed':len(self.active),'ticks':self.ticks,
                 'last_tick_age_seconds':round(time.time()-self.last_frame,2) if self.last_frame else None,
                 'p95_transport_seconds':round(samples[int((len(samples)-1)*.95)],3) if samples else None,
+                'stream_completed_observed':sum(map(len,self.completed_observations.closed.values())), 'stream_rejected_minutes':self.completed_observations.rejected,
                 'reconnects':self.reconnects,'error':self.error,'observed_bars_reconciled':self.reconciled_bars,'observed_ohlc_differences':self.observed_mismatches}
 
     async def _subscription(self, ws, keys, action):
@@ -199,6 +206,7 @@ class BrokerStream:
                             desired=self.desired(); removed=self.active-desired; added=desired-self.active
                             if removed: await self._subscription(ws,removed,0); self.active-=removed
                             for key in removed:
+                                self.completed_observations.reset(key)
                                 self.quotes.pop(key,None)
                                 for k in list(self.bars):
                                     if k[0]==key: self.bars.pop(k,None)
@@ -231,11 +239,11 @@ class BrokerStream:
                 self.error=f'{type(exc).__name__}' + (f' HTTP {status}' if status else '')
                 self.reconnects+=1; LOG.warning('Broker feed reconnect: %s',self.error)
             finally:
-                self.connected=False; self.active.clear(); self.quotes.clear(); self.changed.set()
+                self.connected=False; self.active.clear(); self.quotes.clear(); self.completed_observations.reset(); self.changed.set()
             await asyncio.sleep(delay); delay=min(delay*2,60)
 
     async def close(self):
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task,return_exceptions=True)
-        self.connected=False; self.quotes.clear(); self.active.clear()
+        self.connected=False; self.quotes.clear(); self.active.clear(); self.completed_observations.reset()

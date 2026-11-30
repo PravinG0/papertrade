@@ -1,8 +1,9 @@
 """Bounded derived candle cache in existing app_kv; never stores live or simulated bars.
-Only the broker's historical endpoint can promote a bar to completed evidence.
+Broker history is authoritative; explicitly labelled checked stream observations may supplement paper analysis.
 """
 from datetime import datetime, timedelta
 import math
+import hashlib
 from zoneinfo import ZoneInfo
 IST=ZoneInfo('Asia/Kolkata')
 MINUTES={'ONE_MINUTE':1,'THREE_MINUTE':3,'FIVE_MINUTE':5,'TEN_MINUTE':10,'FIFTEEN_MINUTE':15,'THIRTY_MINUTE':30,'ONE_HOUR':60,'ONE_DAY':1440}
@@ -28,6 +29,8 @@ def completed(rows, asof, interval, bounds):
             o,h,l,c,v=(float(r[k]) for k in ('open','high','low','close','volume'))
             if not all(math.isfinite(x) for x in (o,h,l,c,v)) or min(o,h,l,c)<=0 or v<0 or l>min(o,c) or h<max(o,c): continue
             result[int(t.timestamp())]={'time':int(t.timestamp()),'open':o,'high':h,'low':l,'close':c,'volume':v}
+            if r.get('provenance') in ('websocket_observed','aggregated_websocket','aggregated_rest'):
+                result[int(t.timestamp())]['provenance']=r['provenance']
         except (KeyError,ValueError,TypeError,OverflowError,OSError): continue
     return [result[k] for k in sorted(result)]
 
@@ -74,13 +77,13 @@ async def save(key,rows,fetched):
         retain(data,key,rows,fetched)
 
 
-def aggregate_candles(rows_5m, target_minutes, bounds):
+def aggregate_candles(rows_5m, target_minutes, bounds, source_minutes=5):
     """Aggregate complete 5m bars into 15m or 60m bars anchored to session start.
     Never fabricates a bar if any underlying 5m slot in the bucket is missing.
     """
-    if target_minutes not in (15, 60) or not rows_5m:
+    if source_minutes not in (1, 5, 15, 60) or target_minutes not in (5, 15, 60, 1440) or target_minutes <= source_minutes or target_minutes % source_minutes or not rows_5m:
         return []
-    step_5m = timedelta(minutes=5)
+    step_5m = timedelta(minutes=source_minutes)
     step_target = timedelta(minutes=target_minutes)
     by_ts = {}
     for r in rows_5m:
@@ -111,7 +114,7 @@ def aggregate_candles(rows_5m, target_minutes, bounds):
     out = []
     for b_key in sorted(grouped):
         info = grouped[b_key]
-        expected = int((info['end'] - info['start']).total_seconds()) // 300
+        expected = math.ceil((info['end'] - info['start']).total_seconds() / (source_minutes * 60))
         if expected <= 0 or len(info['bars']) != expected:
             continue
         ordered = [info['bars'][k] for k in sorted(info['bars'])]
@@ -122,5 +125,42 @@ def aggregate_candles(rows_5m, target_minutes, bounds):
             'low': min(float(b['low']) for b in ordered),
             'close': float(ordered[-1]['close']),
             'volume': sum(float(b.get('volume') or 0.0) for b in ordered),
+            **({'provenance': 'aggregated_websocket'} if any('websocket' in b.get('provenance','') for b in ordered) else {'provenance':'aggregated_rest'}),
         })
     return out
+
+
+# Dedicated bounded series for debate underlyings, using existing app_kv schema.
+FRAME_SPANS = {'1m':'5d','5m':'15d','15m':'15d','1h':'60d','1d':'1y'}
+FRAME_INTERVALS = {'1m':'ONE_MINUTE','5m':'FIVE_MINUTE','15m':'FIFTEEN_MINUTE','1h':'ONE_HOUR','1d':'ONE_DAY'}
+FRAME_LIMITS = {'ONE_MINUTE':3000,'FIVE_MINUTE':1800,'FIFTEEN_MINUTE':700,'ONE_HOUR':400,'ONE_DAY':400}
+
+def merge_series(existing, incoming, interval):
+    # Native REST > aggregated REST > checked quote observations.
+    def rank(r):
+        p=r.get('provenance','rest')
+        return 0 if 'websocket' in p else 1 if p=='aggregated_rest' else 2
+    def key(r):
+        return datetime.fromtimestamp(r['time'],IST).date() if interval=='ONE_DAY' else r['time']
+    out={}
+    for row in [*existing,*incoming]:
+        k=key(row)
+        if k not in out or rank(row)>=rank(out[k]): out[k]=row.copy()
+    return [out[k] for k in sorted(out)][-FRAME_LIMITS.get(interval,8000):]
+
+def series_storage_key(key):
+    # app_kv.key is VARCHAR(64); raw MCX contract keys can exceed that length.
+    return 'market-candles-v623:'+hashlib.sha256(key.encode()).hexdigest()[:40]
+
+async def load_series(key):
+    from mcx_storage import read
+    entry=await read(series_storage_key(key),dict)
+    return entry or await load(key)
+
+async def save_series(key,rows,fetched,interval,broker_fetched=None):
+    from mcx_storage import edit
+    async with edit(series_storage_key(key),dict) as data:
+        data['series_key']=key
+        data['rows']=merge_series(data.get('rows',[]),rows,interval)
+        data['fetched']=max(fetched,data.get('fetched',0))
+        if broker_fetched is not None: data['broker_fetched']=max(broker_fetched,data.get('broker_fetched',0))

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { getBrokerQuota, getGeminiQuota, getHistoricalReadiness } from '../api';
 
-export default function BrokerQuotaPanel() {
+export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState(null);
   const [gemini, setGemini] = useState(null);
@@ -16,7 +16,7 @@ export default function BrokerQuotaPanel() {
         const [brokerRes, geminiRes, readyRes] = await Promise.allSettled([
           getBrokerQuota(),
           getGeminiQuota(),
-          getHistoricalReadiness('NIFTY'),
+          getHistoricalReadiness(symbol),
         ]);
         if (!alive) return;
         if (brokerRes.status === 'fulfilled') {
@@ -30,7 +30,7 @@ export default function BrokerQuotaPanel() {
         }
         if (readyRes.status === 'fulfilled') {
           setReadiness(readyRes.value.data);
-        }
+        } else { setReadiness(null); }
       } catch {
         if (alive) setError(true);
       } finally {
@@ -39,7 +39,7 @@ export default function BrokerQuotaPanel() {
     }
     refresh();
     return () => { alive = false; clearTimeout(timer); };
-  }, [open]);
+  }, [open, symbol]);
 
   return (
     <details className="mb-3 rounded-xl bg-white border border-slate-200 p-3" onToggle={e => setOpen(e.currentTarget.open)}>
@@ -141,7 +141,7 @@ export default function BrokerQuotaPanel() {
                 <table className="w-full text-left min-w-[760px]">
                   <thead>
                     <tr>
-                      {['Timeframe', 'Status', 'Req / Avail / Valid', 'Oldest', 'Latest Completed', 'Source', 'Last Backfill', 'Cooldown', 'Error'].map(t => (
+                      {['Timeframe', 'Status', 'Req / Avail / Consecutive', 'Coverage', 'Oldest', 'Latest Completed', 'Expected', 'Source / WS bars', 'Last Backfill', 'Cooldown', 'Error'].map(t => (
                         <th key={t} className="p-1.5 whitespace-nowrap">{t}</th>
                       ))}
                     </tr>
@@ -162,9 +162,11 @@ export default function BrokerQuotaPanel() {
                           </span>
                         </td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.required} / {tf.available} / {tf.consecutive_valid}</td>
+                        <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.coverage ?? "—"} / {tf.expected ?? "—"}</td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.oldest_ts || '—'}</td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.latest_ts || '—'}</td>
-                        <td className="p-1.5 whitespace-nowrap">{tf.source}</td>
+                        <td className="p-1.5 whitespace-nowrap">{tf.latest_expected || "—"}</td>
+                        <td className="p-1.5 whitespace-nowrap">{tf.source} / {tf.websocket_bars ?? 0}</td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.last_backfill || '—'}</td>
                         <td className="p-1.5 tabular-nums whitespace-nowrap">{Math.ceil(tf.cooldown_seconds || 0)}s</td>
                         <td className="p-1.5 max-w-[200px] truncate text-rose-700" title={tf.error || ''}>{tf.error || '—'}</td>

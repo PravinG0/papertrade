@@ -54,3 +54,10 @@
   - `PYTHONPATH=backend:. python3 -m pytest -q backend/tests`: **456 passed, 1 skipped** (includes `test_historical_readiness_states`).
   - `node --test frontend/tests/*.test.js`: **33 passed, 0 failed**.
   - `cd frontend && npm run build`: Passed (`1,598` modules, `dist/assets/index-CzyLRVxo.js`).
+
+## Follow-up WebSocket-first source integration (`f0e1c63` → current)
+
+- Integrated `TradeLab_WebSocket_First_Updated` (backup `backup-pre-ws-first`, tag `rollback-f0e1c63`): fixes 500-row incremental cap, 5m validation slice truncation before 15m aggregation, default NSE 2026 holidays (`NSE/CMTR/71775`), readiness failure diagnostics, bounded per-series `app_kv` persistence (`market-candles-v623:*`), checked WebSocket 1m observations (`stream_candles.py`), and cache-only cloud debate validation (`ready_market_frames`).
+- Audit fix: rebound `self._series_lock` inside `AngelService._ensure_loop()`.
+- **Full verification (`2026-11-30`):** `476 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed, 0 failed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules, `dist/assets/index-CvuK8P71.js`), `python3 -m compileall -q backend`, `git diff --check`.
+- Live production historical readiness and authenticated NIFTY/MCX debates to be verified post-deploy on Render & Vercel.

@@ -12,6 +12,7 @@ Serves complete TradeLab API:
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 import logging
 import os
@@ -224,13 +225,19 @@ async def _historical_warmup_loop():
     await asyncio.sleep(8.0)
     while True:
         try:
-            if angel_service.is_configured():
+            if settings.CLOUD_PRODUCTION and angel_service.is_configured():
                 await angel_service.warmup_historical("NIFTY")
+                if settings.MCX_RESEARCH_ENABLED:
+                    await angel_service.ensure_contracts()
+                    _, future, _, _, _=select_contracts(scrip_master.mcx_contracts(),datetime.now(ZoneInfo('Asia/Kolkata')).date())
+                    requested=[c for ts,c in angel_service._requested_futures.values() if time.time()-ts<600 and c.expiry>=datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()]
+                    targets={c.symbol:c for c in ([future] if future else [])+requested}
+                    for c in targets.values(): await angel_service.warmup_historical('CRUDEOIL',c)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.debug("Historical warmup cycle skipped: %s", exc)
-        await asyncio.sleep(90.0 if _is_market_open() else 300.0)
+        await asyncio.sleep(15.0 if _is_market_open() else 60.0)
 
 
 @asynccontextmanager
@@ -531,7 +538,14 @@ async def gemini_quota_status(current_user: UserModel = Depends(get_current_user
 
 @app.get('/api/market/historical-readiness')
 async def historical_readiness_endpoint(symbol: str = Query(default="NIFTY"), current_user: UserModel = Depends(get_current_user)):
+    if symbol.upper() in ('MCX','CRUDEOIL'):
+        await angel_service.ensure_contracts()
+        _, future, _, _, _=select_contracts(scrip_master.mcx_contracts(),datetime.now(ZoneInfo('Asia/Kolkata')).date())
+        if not future: return {'symbol':'MCX','timeframes':[]}
+        await angel_service.refresh_market_cache('CRUDEOIL',future,restore=False,persist=False)
+        return {'symbol':future.symbol,'timeframes':angel_service.historical_readiness('CRUDEOIL',future)}
     sym = active_index_or_400(symbol)
+    await angel_service.refresh_market_cache(sym,restore=False,persist=False)
     return {"symbol": sym, "timeframes": angel_service.historical_readiness(sym)}
 
 

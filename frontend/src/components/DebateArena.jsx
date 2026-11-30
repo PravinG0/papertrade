@@ -132,8 +132,8 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
       isOutdatedSnapshot = true;
     }
   }
-  const effectiveStatus = dataStatus === 'live'
-    ? (isHistoricalSession ? 'historical_live' : isOutdatedSnapshot ? 'outdated_snapshot' : 'live')
+  const effectiveStatus = ['live', 'cached'].includes(dataStatus)
+    ? (isHistoricalSession ? 'historical_live' : isOutdatedSnapshot ? 'outdated_snapshot' : dataStatus)
     : dataStatus;
   const statusStyles = {
     live: 'bg-emerald-950 text-emerald-300 border-emerald-700/60',
@@ -146,10 +146,10 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
     unknown: 'bg-slate-900 text-slate-300 border-slate-700/60',
   };
   const statusLabel = {
-    live: 'LIVE DATA',
+    live: 'RECORDED LIVE SNAPSHOT',
     historical_live: 'RECORDED LIVE',
     outdated_snapshot: 'RECORDED SNAPSHOT (OUTDATED)',
-    cached: 'CACHED DATA',
+    cached: 'RECORDED CACHE SNAPSHOT',
     stale: 'STALE DATA',
     simulated: 'SIMULATED',
     unavailable: 'UNAVAILABLE',
@@ -163,12 +163,13 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${statusStyles[effectiveStatus] || statusStyles.unknown}`}>
             {statusLabel}
           </span>
+          {snapshot.candle_provenance === "mixed_observed_websocket" && <span className="text-amber-700 font-semibold">Contains observed WebSocket candles (paper analysis)</span>}
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${
             isArchived
               ? 'bg-amber-950 text-amber-300 border-amber-700/60'
               : 'bg-slate-900 text-slate-300 border-slate-700/60'
           }`}>
-            {isArchived ? 'PREVIOUS DEBATE INDICATORS' : 'CURRENT DEBATE INDICATORS'}
+            {isArchived ? 'PREVIOUS DEBATE INDICATORS' : 'LAST DEBATE INDICATORS'}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-300">

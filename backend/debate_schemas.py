@@ -60,6 +60,7 @@ class MarketSnapshot(BaseModel):
     fii_sentiment: Optional[str] = "NEUTRAL"
     global_sentiment: Optional[str] = "POSITIVE"
     data_status: str = Field(default="unknown", description="live, cached, stale, simulated, or unavailable")
+    candle_provenance: str = "unknown"  # broker_history or mixed_observed_websocket
     last_candle_ist: Optional[str] = Field(default=None, description="Timestamp of last validated candle in IST")
     timeframes: dict[str, Any] = Field(default_factory=dict)
     market_regime: str = "UNKNOWN"

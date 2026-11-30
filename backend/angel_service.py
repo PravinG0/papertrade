@@ -76,6 +76,14 @@ class AngelService:
         # In-memory caches
         self._candle_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._completed_candles = {}
+        self._series_restored = set()
+        self._series_lock = asyncio.Lock()
+        self._series_dirty = set()
+        self._series_persisted = {}
+        self._series_backfill_attempts = {}
+        self._series_updated = {}
+        self._series_broker_fetched = {}
+        self._requested_futures = {}
         self._last_valid_candles: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._quote_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._spot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -87,6 +95,7 @@ class AngelService:
         self._last_candle_ts: float = 0.0
         self._candle_min_interval: float = 2.0
         self._candle_cooldown_until: float = 0.0
+        self._historical_rejections = 0
         self._candle_inflight: dict[str, asyncio.Task] = {}
 
         # Live-quote plumbing (SmartAPI allows ~1 quote request / second)
@@ -134,6 +143,7 @@ class AngelService:
             self._candle_lock = asyncio.Lock()
             self._quote_lock = asyncio.Lock()
             self._fallback_lock = asyncio.Lock()
+            self._series_lock = asyncio.Lock()
             self._candle_inflight = {}
             if self._client is not None and not self._client.is_closed:
                 self._client = None
@@ -640,7 +650,8 @@ class AngelService:
                 c for c in merged
                 if datetime.fromtimestamp(c["time"], tz=IST).date() == last_day
             ]
-        return merged[-500:] if len(merged) > 500 else merged
+        from completed_cache import FRAME_LIMITS
+        return merged[-FRAME_LIMITS.get(angel_interval, 8000):]
 
     @staticmethod
     def _assess_candle_freshness(
@@ -700,6 +711,26 @@ class AngelService:
         cache_key = f"{spec['exchange']}_{spec['token']}_{angel_interval}_{range_period.lower()}"
         if contract is not None:
             cache_key += f"_{contract.symbol}_{contract.expiry}"
+        from completed_cache import FRAME_SPANS
+        span_days={'1d':1,'today':1,'5d':5,'10d':10,'15d':15,'1mo':30,'30d':30,'60d':60,'2mo':60,'1y':365,'1year':365}.get(range_period.lower(),5)
+        canonical = interval.lower() in FRAME_SPANS and (contract is None or (contract.exchange=='MCX' and contract.option_type=='FUT'))
+        if settings.CLOUD_PRODUCTION and self.is_configured() and canonical and span_days<=int(FRAME_SPANS[interval.lower()][:-1])*(365 if FRAME_SPANS[interval.lower()].endswith('y') else 1):
+            # Share validated history across chart ranges. The chart gets the requested date slice.
+            await self.refresh_market_cache(symbol,contract,restore=False,persist=False)
+            rows=self._analysis_rows(symbol,contract).get(interval.lower(),[])
+            now_dt=datetime.now(IST)
+            # Intraday 1d charts need today's rows, or the latest session on a closed day.
+            if rows and range_period.lower() in ('1d','today') and angel_interval!='ONE_DAY':
+                last_day=datetime.fromtimestamp(rows[-1]['time'],IST).date()
+                rows=[r for r in rows if datetime.fromtimestamp(r['time'],IST).date()==last_day]
+            else:
+                rows=[r for r in rows if datetime.fromtimestamp(r['time'],IST).date()>=now_dt.date()-timedelta(days=span_days)]
+            from completed_cache import current
+            bounds=self._market_identity(symbol,contract)[2]
+            if rows and current(rows,datetime.now(IST),angel_interval,bounds):
+                return self._cache_meta(rows)
+            # Charts must not compete with the background backfill. Return recorded data explicitly.
+            return dict(self._cache_meta(rows),source='stale' if rows else 'unavailable',error='Historical cache warming or stale',reason='Historical cache warming or stale',error_code='CACHE_NOT_READY')
         ttl = self._candle_ttl(angel_interval)
         now = time.time()
         use_completed = settings.CLOUD_PRODUCTION and self.is_configured() and range_period.lower() not in ('1d','today')
@@ -815,21 +846,21 @@ class AngelService:
         # Restore only broker-completed derived evidence. Storage failures fall back to REST.
         use_completed=settings.CLOUD_PRODUCTION and not one_day
         if use_completed:
-            from completed_cache import load, current, completed, MINUTES
+            from completed_cache import load, current, completed, MINUTES, load_series
             from mcx_market import historical_mcx_bounds
             from config import get_session_bounds
             bounds_fn=historical_mcx_bounds if spec['exchange']=='MCX' else get_session_bounds
             if angel_interval not in MINUTES: use_completed=False
-        if use_completed and cache_key not in self._last_valid_candles:
+        if use_completed and cache_key not in self._completed_candles:
             try:
-                stored=await load(cache_key)
+                stored=await load_series(cache_key) if self._canonical_key(cache_key) else await load(cache_key)
                 if stored:
                     rows=completed(stored['rows'],datetime.fromtimestamp(stored['fetched'],IST),angel_interval,bounds_fn)
                     if rows:
                         entry=(stored['fetched'],rows)
                         self._last_valid_candles[cache_key]=entry
                         self._completed_candles[cache_key]=entry
-                        if current(rows,datetime.now(IST),angel_interval,bounds_fn):
+                        if current(rows,datetime.now(IST),angel_interval,bounds_fn) and not self._canonical_key(cache_key):
                             return {'candles':[c.copy() for c in rows],'source':'cached',
                                     'last_candle_ist':datetime.fromtimestamp(rows[-1]['time'],IST).strftime('%Y-%m-%d %H:%M IST'),
                                     'cached_age_seconds':round(max(0,time.time()-entry[0]),1),'error':None,'error_code':None,'reason':None,'completed_only':True}
@@ -877,12 +908,24 @@ class AngelService:
         to_date = min(now_dt, end).strftime("%Y-%m-%d %H:%M")
 
         # Incremental tail fetch when we already have validated candles >= 20
-        prev_entry = self._last_valid_candles.get(cache_key)
+        prev_entry = self._completed_candles.get(cache_key) if use_completed else None
+        prev_entry = prev_entry or self._last_valid_candles.get(cache_key)
         incremental_from: Optional[str] = None
         if prev_entry and len(prev_entry[1]) >= 20 and angel_interval != "ONE_DAY" and not one_day:
             last_candle_dt = datetime.fromtimestamp(prev_entry[1][-1]["time"], tz=IST)
             overlap_dt = last_candle_dt - timedelta(hours=2)
-            if overlap_dt < now_dt:
+            enough_history=True
+            if self._canonical_key(cache_key):
+                from quant_engine import candle_diagnostics
+                from completed_cache import FRAME_INTERVALS, MINUTES
+                frame=next((f for f,i in FRAME_INTERVALS.items() if i==angel_interval),None)
+                if frame:
+                    # Assess history at the last known candle, not wall-clock freshness.
+                    cutoff=last_candle_dt+timedelta(minutes=MINUTES[angel_interval],seconds=2)
+                    diag=candle_diagnostics(prev_entry[1],cutoff,frame,bounds_fn)
+                    enough_history=diag['status']=='READY'
+                    if angel_interval=='FIVE_MINUTE': enough_history &= len(prev_entry[1])>=600
+            if overlap_dt < now_dt and enough_history:
                 incremental_from = overlap_dt.strftime("%Y-%m-%d %H:%M")
 
         from_date = incremental_from or full_from_date
@@ -903,9 +946,13 @@ class AngelService:
 
             try:
                 async with self._candle_lock:
+                    if time.time() < self._candle_cooldown_until:
+                        return _stale_or_unavailable('Historical broker cooldown active', 'RATE_LIMIT_COOLDOWN')
                     wait = self._candle_min_interval - (time.time() - self._last_candle_ts)
                     if wait > 0:
                         await asyncio.sleep(wait)
+                    if time.time() < self._candle_cooldown_until:
+                        return _stale_or_unavailable('Historical broker cooldown active', 'RATE_LIMIT_COOLDOWN')
                     self._last_candle_ts = time.time()
                     client = await self.get_http_client()
                     requested_at=time.time()
@@ -914,6 +961,11 @@ class AngelService:
                         json=payload,
                         headers=headers,
                     )
+                    if resp.status_code in (403,429):
+                        self._historical_rejections+=1
+                        delay=max(self._parse_retry_after(resp,default_sec=12.0 if resp.status_code==429 else 8.0),
+                                  min(300., 15.*2**min(self._historical_rejections-1,5))+random.uniform(0,.5))
+                        self._candle_cooldown_until=max(self._candle_cooldown_until,time.time()+delay)
 
                 if resp.status_code == 401:
                     last_code = "HTTP_401"
@@ -926,16 +978,17 @@ class AngelService:
                     break
 
                 if resp.status_code in (429, 403):
-                    retry_after = self._parse_retry_after(resp, default_sec=12.0 if resp.status_code == 429 else 8.0)
+                    retry_after = max(self._parse_retry_after(resp, default_sec=12.0 if resp.status_code == 429 else 8.0), self._candle_cooldown_until-time.time())
                     last_code = f"HTTP_{resp.status_code}"
-                    last_reason = f"Angel One historical API rate-limited/rejected (HTTP {resp.status_code}); retry in {int(retry_after)}s."
-                    body_snippet = (resp.text or "")[:180].replace("\n", " ")
+                    last_reason = f"Angel One historical API rejected (HTTP {resp.status_code}); cooldown {int(retry_after)}s."
+                    body_snippet = "broker response withheld (may contain credentials)"
                     logger.warning(
                         "Historical candles HTTP %s for %s (attempt %d/%d, ct=%s): %s",
                         resp.status_code, sym_norm, attempt + 1, max_attempts,
                         resp.headers.get("content-type", ""), body_snippet,
                     )
                     self._candle_cooldown_until = max(self._candle_cooldown_until, time.time() + retry_after)
+                    self._last_candle_error=last_reason
                     break
 
                 if resp.status_code >= 500:
@@ -981,6 +1034,7 @@ class AngelService:
                     break
 
                 parsed = self._parse_and_validate_candles(data.get("data"), one_day=one_day, angel_interval=angel_interval)
+                if parsed: self._historical_rejections=0
                 if not parsed and incremental_from is not None:
                     # Incremental tail returned empty; fall back to full range once
                     incremental_from = None
@@ -995,16 +1049,21 @@ class AngelService:
 
                 if use_completed:
                     # Never promote a previously captured partial bar merely because time elapsed.
-                    from completed_cache import completed, save, current
+                    from completed_cache import completed, save, current, merge_series, save_series
                     incoming=completed(parsed,datetime.fromtimestamp(requested_at,IST),angel_interval,bounds_fn)
                     old=self._completed_candles.get(cache_key)
-                    candles=self._merge_candles(old[1],incoming,one_day=False,angel_interval=angel_interval) if incremental_from and old else incoming
-                    if not current(candles,datetime.now(IST),angel_interval,bounds_fn):
-                        return _stale_or_unavailable('Latest completed broker candle not yet available.', 'COMPLETED_BAR_PENDING')
+                    candles=merge_series(old[1] if old else [],incoming,angel_interval)
+                    if not candles: return _stale_or_unavailable('No completed broker candles', 'COMPLETED_BAR_PENDING')
                     self._completed_candles[cache_key]=(requested_at,candles)
+                    self._series_broker_fetched[cache_key]=requested_at
                     self.stream.reconcile_completed(spec['exchange'],spec['token'],angel_interval,incoming)
-                    try: await save(cache_key,candles,requested_at)
+                    try:
+                        if self._canonical_key(cache_key): await save_series(cache_key,candles,requested_at,angel_interval,broker_fetched=requested_at)
+                        else: await save(cache_key,candles,requested_at)
                     except Exception: logger.warning('Completed candle cache persistence failed')
+                    if not current(candles,datetime.now(IST),angel_interval,bounds_fn):
+                        self._last_valid_candles[cache_key]=(requested_at,candles)
+                        return _stale_or_unavailable('Latest completed broker candle not yet available.', 'COMPLETED_BAR_PENDING')
                 elif incremental_from is not None and prev_entry:
                     candles = self._merge_candles(prev_entry[1], parsed, one_day=one_day, angel_interval=angel_interval)
                 else:
@@ -1636,93 +1695,154 @@ class AngelService:
             "timestamp": now_dt.isoformat(),
         }
 
-    def historical_readiness(self, symbol: str = "NIFTY") -> list[dict[str, Any]]:
-        """Return per-timeframe historical cache readiness without hitting the broker."""
-        from config import get_session_bounds
+    @staticmethod
+    def _canonical_key(key):
+        from completed_cache import FRAME_SPANS, FRAME_INTERVALS
+        return any(f'_{FRAME_INTERVALS[f]}_{span}' in key for f,span in FRAME_SPANS.items()) and (key.startswith('NSE_') or (key.startswith('MCX_') and 'FUT_' in key))
+
+    @staticmethod
+    def _market_identity(symbol,contract=None):
+        from mcx_market import historical_mcx_bounds
+        if contract is not None:
+            if contract.exchange!='MCX' or contract.option_type!='FUT': raise ValueError('Exact MCX future required')
+            return str(contract.exchange),str(contract.token),historical_mcx_bounds
+        spec=INDEX_CONFIG[normalize_index_symbol(symbol)]
+        return spec['exchange'],str(spec['token']),get_session_bounds
+
+    def _market_keys(self,symbol,contract=None):
+        from completed_cache import FRAME_SPANS,FRAME_INTERVALS
+        ex,tok,_=self._market_identity(symbol,contract)
+        suffix=f'_{contract.symbol}_{contract.expiry}' if contract is not None else ''
+        return {f:f'{ex}_{tok}_{FRAME_INTERVALS[f]}_{span}{suffix}' for f,span in FRAME_SPANS.items()}
+
+    def _market_rows(self,symbol,contract=None):
+        return {f:self._completed_candles.get(k,(0,[]))[1] for f,k in self._market_keys(symbol,contract).items()}
+
+    @staticmethod
+    def _cache_meta(rows):
+        return dict(candles=[r.copy() for r in rows],source='cached',completed_only=True,
+            last_candle_ist=datetime.fromtimestamp(rows[-1]['time'],IST).strftime('%Y-%m-%d %H:%M IST') if rows else None,
+            cached_age_seconds=None,error=None,error_code=None,reason=None)
+
+    async def refresh_market_cache(self,symbol,contract=None,*,restore=True,persist=True):
+        """No broker REST. Restore persistent history once; merge complete observed bars."""
+        from completed_cache import load_series, save_series, completed, merge_series, aggregate_candles, FRAME_INTERVALS
+        self._ensure_loop()
+        ex,tok,bounds=self._market_identity(symbol,contract)
+        keys=self._market_keys(symbol,contract)
+        now=datetime.now(IST)
+        if contract is not None and not restore:
+            self._requested_futures[contract.symbol]=(now.timestamp(),contract)
+            if len(self._requested_futures)>4: self._requested_futures.pop(min(self._requested_futures,key=lambda k:self._requested_futures[k][0]),None)
+        self.stream.completed_observations.track((ex,tok))
+        self.stream.watch([(ex,tok)],persistent=contract is None)
+        if not restore and self._series_lock.locked(): return
+        async with self._series_lock:
+            if not restore and now.timestamp()-self._series_updated.get((ex,tok),0)<1: return
+            for f,key in keys.items():
+                if restore and key not in self._series_restored:
+                    try:
+                        entry=await asyncio.wait_for(load_series(key),5)
+                        # Read legacy MCX keys from the previous 5d/30d configuration, without deleting anything.
+                        if not entry and contract is not None and f in ('5m','1h'):
+                            legacy=key.replace('_15d_','_5d_') if f=='5m' else key.replace('_60d_','_30d_')
+                            entry=await asyncio.wait_for(load_series(legacy),5)
+                        if entry:
+                            rows=completed(entry['rows'],datetime.fromtimestamp(entry['fetched'],IST),FRAME_INTERVALS[f],bounds)
+                            old=self._completed_candles.get(key,(0,[]))
+                            self._completed_candles[key]=(max(old[0],entry['fetched']),merge_series(old[1],rows,FRAME_INTERVALS[f]))
+                        self._series_broker_fetched[key]=entry.get('broker_fetched',entry['fetched']) if entry else 0
+                        self._series_restored.add(key)
+                    except Exception: logger.warning('Historical series restore failed')
+            allow_stream=settings.WS_CANDLE_ANALYSIS_ENABLED and not any((settings.V6_AUTO_EXECUTION_ENABLED,settings.MCX_AUTO_EXECUTION_ENABLED,settings.NSE_SHADOW_ENABLED,settings.MCX_SHADOW_ENABLED))
+            def update(f, incoming):
+                key=keys[f]; old=self._completed_candles.get(key,(0,[]))
+                rows=merge_series(old[1],completed(incoming,now,FRAME_INTERVALS[f],bounds),FRAME_INTERVALS[f])
+                if rows!=old[1]:
+                    self._completed_candles[key]=(now.timestamp(),rows); self._series_dirty.add(key)
+                return [r for r in rows if allow_stream or 'websocket' not in r.get('provenance','')]
+            one=update('1m',self.stream.completed_observations.rows((ex,tok)) if allow_stream else [])
+            five=update('5m',aggregate_candles(one,5,bounds,source_minutes=1))
+            update('15m',aggregate_candles(five,15,bounds))
+            update('1h',aggregate_candles(five,60,bounds))
+            update('1d',aggregate_candles(five,1440,bounds))
+            self._series_updated[(ex,tok)]=now.timestamp()
+            # At most one persist per series per minute; retry dirty writes on failure.
+            if not persist: return
+            for f,key in keys.items():
+                if key in self._series_dirty and now.timestamp()-self._series_persisted.get(key,0)>=60:
+                    try:
+                        entry=self._completed_candles[key]
+                        await asyncio.wait_for(save_series(key,entry[1],entry[0],FRAME_INTERVALS[f]),5)
+                        self._series_persisted[key]=now.timestamp(); self._series_dirty.discard(key)
+                    except Exception: logger.warning('Historical series persistence failed')
+
+    def _analysis_rows(self,symbol,contract=None):
+        rows=self._market_rows(symbol,contract)
+        if not settings.WS_CANDLE_ANALYSIS_ENABLED or any((settings.V6_AUTO_EXECUTION_ENABLED,settings.MCX_AUTO_EXECUTION_ENABLED,settings.NSE_SHADOW_ENABLED,settings.MCX_SHADOW_ENABLED)):
+            rows={f:[r for r in bars if 'websocket' not in r.get('provenance','')] for f,bars in rows.items()}
+        return rows
+
+    async def ready_market_frames(self,symbol,contract=None):
         from quant_engine import validated_bars
-        from completed_cache import current as cache_current, aggregate_candles
+        await self.refresh_market_cache(symbol,contract,restore=False,persist=False)
+        now=datetime.now(IST)-timedelta(seconds=2)
+        bounds=self._market_identity(symbol,contract)[2]
+        rows=self._analysis_rows(symbol,contract)
+        for f in rows: validated_bars(rows[f],now,f,bounds)
+        # Return full raw history: callers must not aggregate from the 200-row validation slice.
+        return rows
 
-        sym_norm = normalize_index_symbol(symbol)
-        spec = INDEX_CONFIG.get(sym_norm, INDEX_CONFIG["NIFTY"])
-        now_dt = datetime.now(tz=IST)
-        cooldown_rem = max(0.0, self._candle_cooldown_until - time.time())
-        last_err = getattr(self, "_last_candle_error", None)
-
-        frames_cfg = [
-            ("1m", "ONE_MINUTE", "5d"),
-            ("5m", "FIVE_MINUTE", "15d"),
-            ("15m", "FIFTEEN_MINUTE", "15d"),
-            ("1h", "ONE_HOUR", "60d"),
-            ("1d", "ONE_DAY", "1y"),
-        ]
-        rows_5m_entry = self._completed_candles.get(f"{spec['exchange']}_{spec['token']}_FIVE_MINUTE_15d") or self._last_valid_candles.get(f"{spec['exchange']}_{spec['token']}_FIVE_MINUTE_15d")
-        rows_5m = rows_5m_entry[1] if rows_5m_entry else []
-
-        out = []
-        for frame, angel_iv, span in frames_cfg:
-            ckey = f"{spec['exchange']}_{spec['token']}_{angel_iv}_{span}"
-            entry = self._completed_candles.get(ckey) or self._last_valid_candles.get(ckey)
-            rows = entry[1] if entry else []
-            fetched_ts = entry[0] if entry else None
-            src = "completed_cache" if ckey in self._completed_candles else ("memory" if entry else "none")
-            if frame == "15m" and not rows and rows_5m:
-                rows = aggregate_candles(rows_5m, 15, get_session_bounds)
-                fetched_ts = rows_5m_entry[0] if rows_5m_entry else None
-                src = "aggregated_5m"
-
-            consecutive = 0
-            status = "WARMING UP"
-            err_msg = None
-            if rows:
-                try:
-                    v = validated_bars(rows, now_dt, frame, get_session_bounds)
-                    consecutive = len(v)
-                    status = "READY" if cache_current(rows, now_dt, angel_iv, get_session_bounds) else "STALE DATA"
-                except ValueError as exc:
-                    err_msg = str(exc)
-                    status = "INSUFFICIENT HISTORY"
-            elif cooldown_rem > 0:
-                status = "BROKER COOLDOWN"
-                err_msg = last_err
-            elif last_err and "403" in str(last_err):
-                status = "BROKER REJECTED"
-                err_msg = last_err
-
-            oldest_ist = datetime.fromtimestamp(rows[0]["time"], IST).strftime("%Y-%m-%d %H:%M IST") if rows else None
-            latest_ist = datetime.fromtimestamp(rows[-1]["time"], IST).strftime("%Y-%m-%d %H:%M IST") if rows else None
-            out.append({
-                "instrument": sym_norm,
-                "timeframe": frame,
-                "required": 50,
-                "available": len(rows),
-                "consecutive_valid": consecutive,
-                "oldest_ts": oldest_ist,
-                "latest_ts": latest_ist,
-                "missing": max(0, 50 - consecutive),
-                "source": src,
-                "last_backfill": datetime.fromtimestamp(fetched_ts, IST).strftime("%H:%M:%S IST") if fetched_ts else None,
-                "error": err_msg or (last_err if status != "READY" else None),
-                "cooldown_seconds": round(cooldown_rem, 1),
-                "status": status,
-            })
+    def historical_readiness(self,symbol='NIFTY',contract=None):
+        from quant_engine import candle_diagnostics
+        ex,tok,bounds=self._market_identity(symbol,contract)
+        keys=self._market_keys(symbol,contract); data=self._analysis_rows(symbol,contract)
+        now=datetime.now(IST)-timedelta(seconds=2)
+        cool=max(0,self._candle_cooldown_until-time.time()); last_err=getattr(self,'_last_candle_error',None)
+        out=[]
+        def fmt(t): return datetime.fromtimestamp(t,IST).strftime('%Y-%m-%d %H:%M IST')
+        for f,key in keys.items():
+            rows=data[f]; d=candle_diagnostics(rows,now,f,bounds); status=d['status']
+            if not rows: status='BROKER COOLDOWN' if cool else ('BROKER REJECTED' if last_err and '403' in last_err else 'WARMING UP')
+            entry=self._completed_candles.get(key,(0,[]))
+            out.append(dict(instrument=contract.symbol if contract else symbol,timeframe=f,required=50,available=len(rows),
+                consecutive_valid=d['consecutive'],coverage=d['coverage'],expected=d['expected'],missing=d['missing'],
+                oldest_ts=fmt(rows[0]['time']) if rows else None,latest_ts=fmt(rows[-1]['time']) if rows else None,
+                latest_expected=(fmt(d['latest_expected']) if isinstance(d['latest_expected'],int) else str(d['latest_expected'] or '')),
+                source='mixed / observed WS' if any('websocket' in r.get('provenance','') for r in rows) else ('completed_cache' if rows else 'none'),
+                websocket_bars=sum('websocket' in r.get('provenance','') for r in rows),
+                last_backfill=fmt(self._series_broker_fetched[key]) if self._series_broker_fetched.get(key) else None,cooldown_seconds=round(cool,1),status=status,
+                error=None if status=='READY' else f"{f}: {d['consecutive']} consecutive; coverage {d['coverage']}/{d['expected']}. {last_err or ''}"))
         return out
 
-    async def warmup_historical(self, symbol: str = "NIFTY") -> dict[str, Any]:
-        """Paced background backfill of NIFTY historical timeframes into completed_cache."""
-        if not self.is_configured():
-            return {"skipped": "not_configured"}
-        sym_norm = normalize_index_symbol(symbol)
-        results = {}
-        # Warm 5m (15d -> also covers 15m), 1h (60d), 1d (1y), and 1m (5d)
-        for frame, span in (("5m", "15d"), ("1h", "60d"), ("1d", "1y"), ("1m", "5d")):
-            if time.time() < self._candle_cooldown_until:
-                results[frame] = "cooldown"
-                break
-            meta = await self.get_candles_with_meta(sym_norm, interval=frame, range_period=span)
-            results[frame] = f"{meta.get('source')}:{len(meta.get('candles') or [])}"
-            if meta.get("error_code") in ("HTTP_403", "HTTP_429", "RATE_LIMIT_COOLDOWN", "QuotaExceeded"):
-                self._last_candle_error = meta.get("reason") or meta.get("error_code")
-                break
+    async def warmup_historical(self,symbol='NIFTY',contract=None):
+        """Only background path performs historical recovery for the analysis series."""
+        if not self.is_configured(): return {'skipped':'not_configured'}
+        from completed_cache import FRAME_SPANS, FRAME_INTERVALS
+        await self.refresh_market_cache(symbol,contract)
+        ex,tok,_=self._market_identity(symbol,contract); keys=self._market_keys(symbol,contract)
+        results={}
+        for frame in sorted(FRAME_SPANS, key=lambda f:self._series_backfill_attempts.get(keys[f],0)):
+            row=next(r for r in self.historical_readiness(symbol,contract) if r['timeframe']==frame)
+            key=keys[frame]
+            if row['status']=='READY': continue
+            if len(results)>=2 or time.time()<self._candle_cooldown_until: break
+            if time.time()-self._series_backfill_attempts.get(key,0)<60: continue
+            self._series_backfill_attempts[key]=time.time()
+            # Serialize warmup for this exact range with any already running request.
+            task=self._candle_inflight.get(key)
+            if task and not task.done(): continue
+            task=asyncio.create_task(self._fetch_candles_singleflight(symbol,{'exchange':ex,'token':tok},frame,FRAME_INTERVALS[frame],FRAME_SPANS[frame],key,contract))
+            self._candle_inflight[key]=task
+            try: meta=await task
+            finally:
+                if self._candle_inflight.get(key) is task: self._candle_inflight.pop(key,None)
+            results[frame]=f"{meta.get('source')}:{len(meta.get('candles') or [])}"
+            if meta.get('error_code') in ('HTTP_403','HTTP_429','RATE_LIMIT_COOLDOWN','QuotaExceeded'):
+                self._last_candle_error=meta.get('reason') or meta.get('error_code'); break
+            if meta.get('source')=='live': self._last_candle_error=None
+            elif meta.get('error_code'): self._last_candle_error=meta.get('error_code')
+            await self.refresh_market_cache(symbol,contract)
         return results
 
 

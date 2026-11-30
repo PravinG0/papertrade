@@ -19,7 +19,7 @@ from verdict_validation import validated_verdict
 from mcx_storage import read, edit, keys
 
 logger = logging.getLogger(__name__)
-FRAMES = {'1m':'5d','5m':'5d','15m':'15d','1h':'30d','1d':'1y'}
+FRAMES = {'1m':'5d','5m':'15d','15m':'15d','1h':'60d','1d':'1y'}
 
 
 def session_active(now):
@@ -164,16 +164,19 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
     if not fut:
         raise ValueError('MCX future unavailable')
     frames={}; missing={}; five=[]
+    cache_frames=await service.ready_market_frames('CRUDEOIL',fut) if settings.CLOUD_PRODUCTION else None
     for frame,span in FRAMES.items():
-        meta=await service.get_candles_with_meta('CRUDEOIL',frame,span,contract=fut)
+        meta={'source':'cached','candles':cache_frames[frame]} if cache_frames is not None else await service.get_candles_with_meta('CRUDEOIL',frame,span,contract=fut)
         try:
             if meta.get('source') not in ('live','cached'):
                 raise ValueError(meta.get('reason') or 'Historical candles unavailable')
-            rows=validated_bars(meta['candles'],datetime.now(IST),frame,historical_mcx_bounds)
+            rows=validated_bars(meta['candles'],datetime.now(IST)-timedelta(seconds=2) if cache_frames is not None else datetime.now(IST),frame,historical_mcx_bounds)
             frames[frame]=frame_features(rows)
             if frame=='5m': five=rows
         except ValueError as exc:
             frames[frame]={'direction':'UNKNOWN'};missing[frame]=str(exc)
+    if cache_frames is not None and missing:
+        raise ValueError('MCX history not ready: '+str(missing))
     if not five:
         raise ValueError('MCX 5m data: '+missing.get('5m','Unavailable'))
     fq=(await service.get_token_quotes([('MCX',fut.token)])).get(fut.token)
@@ -186,7 +189,7 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
     mapped=json.loads(settings.MCX_OPTION_FUTURE_MAP).get(expiry)==fut.symbol
     ref,kind=session_reference(five,now)
     snap={'future':fut.symbol,'expiry':expiry,'spot_price':spot,'timeframes':frames,'market_regime':market_regime(frames),
-        'data_status':'live','spot_fresh':True,'session_active':session_active(now),'vwap':ref,'session_reference':kind,
+        'data_status':'cached' if cache_frames is not None else 'live','candle_provenance':'mixed_observed_websocket' if cache_frames and any('websocket' in r.get('provenance','') for rows in cache_frames.values() for r in rows) else 'broker_history','spot_fresh':True,'session_active':session_active(now),'vwap':ref,'session_reference':kind,
         'supertrend_direction':frames['5m'].get('supertrend'),'external_macro':'UNAVAILABLE','option_mapping_verified':mapped,
         'options':[quote_view(c,quotes.get(c.token)) for c in choices if quotes.get(c.token)],'missing_frames':missing}
     primary=await read(ledger_key(user_id,'paper'),_empty_mcx_ledger)

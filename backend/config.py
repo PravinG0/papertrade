@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     MARKET_OPEN: str = Field(default="09:15")
     MARKET_CLOSE: str = Field(default="15:30")
     EXCHANGE_HOLIDAYS: str = Field(default="")
+    # Checked quote observations are for paper analysis, not certified exchange OHLC.
+    WS_CANDLE_ANALYSIS_ENABLED: bool = Field(default=True)
     EXCHANGE_SPECIAL_SESSIONS: str = Field(default="")
 
     @field_validator('EXCHANGE_HOLIDAYS')
@@ -325,13 +327,13 @@ def compute_clamped_sl_target(
 
 
 def is_trading_day(now):
-    from session_calendar import parse_holidays, parse_special_sessions, trading_day
-    return trading_day(now, parse_holidays(settings.EXCHANGE_HOLIDAYS), parse_special_sessions(settings.EXCHANGE_SPECIAL_SESSIONS))
+    from session_calendar import nse_holidays, parse_special_sessions, trading_day
+    return trading_day(now, nse_holidays(settings.EXCHANGE_HOLIDAYS), parse_special_sessions(settings.EXCHANGE_SPECIAL_SESSIONS))
 
 
 def get_session_bounds(now):
-    from session_calendar import parse_holidays, parse_special_sessions, session_bounds
-    return session_bounds(now, parse_holidays(settings.EXCHANGE_HOLIDAYS), parse_special_sessions(settings.EXCHANGE_SPECIAL_SESSIONS))
+    from session_calendar import nse_holidays, parse_special_sessions, session_bounds
+    return session_bounds(now, nse_holidays(settings.EXCHANGE_HOLIDAYS), parse_special_sessions(settings.EXCHANGE_SPECIAL_SESSIONS))
 
 
 def gemini_models_for_role(role: str) -> list[str]:

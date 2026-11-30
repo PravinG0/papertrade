@@ -334,6 +334,14 @@ class DebateScheduler:
         now = datetime.now(IST)
         claimed = False
         try:
+            if settings.CLOUD_PRODUCTION:
+                from angel_service import angel_service
+                try: await angel_service.ready_market_frames(self.symbol)
+                except ValueError as exc:
+                    self.last_error=str(exc)
+                    self.status_text="Skipped: historical market data not ready"
+                    self._transient_retries=0
+                    return
             if not await self._claim_slot(now):
                 self.status_text = "Slot already claimed (restart/duplicate guard)"
                 logger.info("Skipped duplicate scheduler slot for user=%s symbol=%s", self.user_id, self.symbol)

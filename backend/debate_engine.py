@@ -16,7 +16,7 @@ import json
 import logging
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -298,7 +298,12 @@ class DebateEngine:
         atm_strike = float(round(spot / step) * step)
 
         # 2. Candlestick feed (5-minute interval, 15d allows aggregating 15m and 1h without extra broker calls)
-        candle_meta = await angel_service.get_candles_with_meta(sym, interval="5m", range_period="15d")
+        cache_frames = None
+        if require_live and settings.CLOUD_PRODUCTION:
+            cache_frames = await angel_service.ready_market_frames(sym)
+            candle_meta = angel_service._cache_meta(cache_frames['5m'])
+        else:
+            candle_meta = await angel_service.get_candles_with_meta(sym, interval="5m", range_period="15d")
         candles = candle_meta.get("candles") or []
         candle_source = str(candle_meta.get("source") or "unavailable")
         last_candle_ist = candle_meta.get("last_candle_ist")
@@ -319,7 +324,12 @@ class DebateEngine:
         # Pin the data cutoff across all timeframes. Ignore still-forming candles.
         frames = {}
         frame_rows = {}
-        if require_live:
+        if cache_frames is not None:
+            frame_rows=cache_frames
+            for frame, rows in frame_rows.items():
+                frames[frame]=frame_features(validated_bars(rows, now-timedelta(seconds=2),frame,get_session_bounds))
+            candles=validated_bars(frame_rows['5m'],now-timedelta(seconds=2),'5m',get_session_bounds)
+        elif require_live:
             from completed_cache import aggregate_candles
             candles = validated_bars(candles, now, '5m', get_session_bounds)
             frames['5m'] = frame_features(candles)
@@ -327,7 +337,7 @@ class DebateEngine:
 
             # Aggregate 15m from genuine completed 5m bars (15d => ~250 bars) to cut historical API load;
             # fetch 1h natively with 60d (~290 bars) so validated_bars(minimum=50, 85% of 200) is satisfied.
-            agg_15m = aggregate_candles(candles, 15, get_session_bounds)
+            agg_15m = aggregate_candles(candle_meta.get('candles') or [], 15, get_session_bounds)
             if len(agg_15m) >= 170:
                 try:
                     frame_rows['15m'] = validated_bars(agg_15m, now, '15m', get_session_bounds)
@@ -416,12 +426,16 @@ class DebateEngine:
         spot_fresh = bool(spot_stamp and 0 <= (observed_at-spot_stamp).total_seconds() <= 30 and selected.get('source')=='live')
         if require_live:
             # A slow request crossing a bar boundary cannot claim current analysis.
-            candles = validated_bars(candles, observed_at, '5m', get_session_bounds)
+            validation_at=observed_at-timedelta(seconds=2) if cache_frames is not None else observed_at
+            if cache_frames is not None:
+                candles=frame_rows['5m']
+            candles = validated_bars(candles, validation_at, '5m', get_session_bounds)
             last_candle_ist = datetime.fromtimestamp(candles[-1]['time'], IST).strftime('%Y-%m-%d %H:%M IST')
             for frame, rows in frame_rows.items():
                 try:
-                    frames[frame] = frame_features(validated_bars(rows, observed_at, frame, get_session_bounds))
+                    frames[frame] = frame_features(validated_bars(rows, validation_at, frame, get_session_bounds))
                 except ValueError as exc:
+                    if cache_frames is not None: raise
                     frames[frame] = {'direction':'UNKNOWN','reason':str(exc)}
             if chain_spot and abs(spot-float(chain_spot)) > step:
                 raise ValueError('Spot moved materially during option-chain collection; retry.')
@@ -432,6 +446,8 @@ class DebateEngine:
             tech.update(prior_session_cpr(candles, observed_at) or dict(cpr_pivot=None,cpr_bc=None,cpr_tc=None,cpr_width_type='UNAVAILABLE'))
         bounds = get_session_bounds(observed_at)
         session_active = bool(bounds and bounds[0] <= observed_at.time() < bounds[1])
+        if cache_frames is not None and (not spot_fresh or not session_active):
+            raise ValueError("Fresh spot and active NSE session required before Gemini analysis.")
         return MarketSnapshot(
             symbol=sym,
             spot_price=round(spot, 2),
@@ -465,6 +481,7 @@ class DebateEngine:
             fii_sentiment=fii,
             global_sentiment=glob,
             data_status=candle_source,
+            candle_provenance=("mixed_observed_websocket" if any("websocket" in row.get("provenance", "") for rows in frame_rows.values() for row in rows) else "broker_history" if require_live else "unknown"),
             last_candle_ist=last_candle_ist,
             candle_count=len(candles),
             timeframes=frames, market_regime=market_regime(frames), spot_fresh=spot_fresh, session_active=session_active,

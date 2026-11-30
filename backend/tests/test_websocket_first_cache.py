@@ -1,0 +1,205 @@
+"""Offline tests of the real shared cache code. No broker, LLM or database connection."""
+from datetime import date, datetime, time, timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+
+from completed_cache import IST, aggregate_candles, completed, merge_series, FRAME_INTERVALS
+from stream_candles import StreamCandles
+from quant_engine import expected_starts, candle_diagnostics, validated_bars
+from session_calendar import nse_holidays, session_bounds
+from angel_service import AngelService
+from config import settings, get_session_bounds
+
+START = datetime(2026, 11, 30, 9, 15, tzinfo=IST)
+KEY = ('NSE', '26000')
+
+def bounds(day):
+    return session_bounds(day, nse_holidays())
+
+def bar(t, p=100, **kwargs):
+    return {'time': int(t.timestamp()) if isinstance(t, datetime) else int(t),
+            'open': p, 'high': p + 1, 'low': p - 1, 'close': p, 'volume': 5, **kwargs}
+
+def quote(ts, p=100, volume=100):
+    return {'_feed_epoch': (START+timedelta(seconds=ts)).timestamp(), 'ltp': p, 'tradeVolume': volume}
+
+def complete_minute(stream, key=KEY):
+    for sec in (0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 59, 60):
+        stream.ingest(key, quote(sec, 100+sec, 100+sec), bounds)
+
+def test_observed_minute_needs_boundary_ticks_and_is_labelled():
+    stream=StreamCandles(); stream.track(KEY)
+    for sec in (0,5,10,15,20,25,30,35,40,45,50,55,59):
+        stream.ingest(KEY,quote(sec,100+sec),bounds)
+    assert not stream.rows(KEY)
+    stream.ingest(KEY,quote(60,99),bounds)
+    row,=stream.rows(KEY)
+    assert row['provenance']=='websocket_observed'
+    assert (row['open'],row['high'],row['low'],row['close'],row['volume'])==(100,159,100,159,0)
+
+@pytest.mark.parametrize('times',[(5,10,20,30,40,50,59,60),(0,10,20,40,50,59,60),(0,10,20,30,40,50,55,60),(0,10,20,30,40,50,59,64)])
+def test_rejects_late_start_gaps_and_unobserved_boundaries(times):
+    s=StreamCandles(); s.track(KEY)
+    for sec in times: s.ingest(KEY,quote(sec),bounds)
+    assert not s.rows(KEY)
+
+def test_disconnect_discards_partial_but_keeps_finished_observations():
+    s=StreamCandles();s.track(KEY);complete_minute(s)
+    s.reset()
+    for sec in (65,70,75,80,85,90,95,100,105,110,115,119,120):s.ingest(KEY,quote(sec),bounds)
+    assert len(s.rows(KEY))==1
+
+def test_duplicate_or_out_of_order_tick_cannot_change_past_bar():
+    s=StreamCandles();s.track(KEY);complete_minute(s)
+    before=s.rows(KEY)
+    s.ingest(KEY,quote(10,9000),bounds)
+    assert s.rows(KEY)==before
+
+def test_mcx_cumulative_volume_baseline_required_and_reset_rejects():
+    key=('MCX','123'); s=StreamCandles();s.track(key)
+    complete_minute(s,key)
+    assert not s.rows(key)  # No volume baseline before first observed minute.
+    for sec in (65,70,75,80,85,90,95,100,105,110,115,119,120):
+        s.ingest(key,quote(sec,100,100+sec),bounds)
+    assert len(s.rows(key))==1 and s.rows(key)[0]['volume']==60
+    for sec in (125,130,135,140,145,150,155,160,165,170,175,179,180):
+        s.ingest(key,quote(sec,100,sec),bounds)  # cumulative reset
+    assert len(s.rows(key))==1
+
+def test_complete_lower_bars_aggregate_without_fabrication():
+    rows=[bar(START+timedelta(minutes=i),100+i) for i in range(15)]
+    five=aggregate_candles(rows,5,bounds,source_minutes=1)
+    assert len(five)==3 and five[0]['volume']==25 and five[0]['close']==104
+    assert len(aggregate_candles(five,15,bounds))==1
+    assert len(aggregate_candles(rows[:3]+rows[4:],5,bounds,source_minutes=1))==2
+    assert not aggregate_candles(five[1:],15,bounds)
+
+def test_aggregate_daily_requires_entire_session_and_provenance():
+    five=[bar(START+timedelta(minutes=5*i)) for i in range(75)]
+    five[-1]['provenance']='websocket_observed'
+    assert not aggregate_candles(five[:-1],1440,bounds)
+    day,=aggregate_candles(five,1440,bounds)
+    assert day['provenance']=='aggregated_websocket'
+    assert not completed([day],START+timedelta(hours=6),'ONE_DAY',bounds)
+    assert completed([day],START.replace(hour=15,minute=30,second=2),'ONE_DAY',bounds)
+
+def test_native_rest_overrides_stream_and_daily_dedup_by_date():
+    stream=bar(START,100,provenance='websocket_observed')
+    native=bar(START,101)
+    assert merge_series([native],[stream],'ONE_MINUTE')==[native]
+    assert merge_series([stream],[native],'ONE_MINUTE')==[native]
+    midnight=bar(START.replace(hour=0,minute=0),102)
+    assert merge_series([bar(START,100,provenance='aggregated_rest')],[midnight],'ONE_DAY')==[midnight]
+
+def test_incremental_merge_preserves_15m_warmup_capacity():
+    rows=[bar(START-timedelta(minutes=5*(700-i))) for i in range(700)]
+    merged=AngelService._merge_candles(rows,[bar(START)],angel_interval='FIVE_MINUTE')
+    assert len(merged)==701
+    assert len(merge_series(rows,[bar(START)],'FIVE_MINUTE'))==701
+
+def test_holiday_and_weekend_daily_continuity():
+    now=START+timedelta(hours=3)
+    days=expected_starts(now,'1d',bounds,80)
+    assert days[-1]==date(2026,11,27) and date(2026,11,24) not in days
+    rows=[bar(datetime.combine(day,time(0),IST)) for day in days]
+    assert len(validated_bars(rows,now,'1d',bounds))==80
+    diagnostics=candle_diagnostics(rows[:-1],now,'1d',bounds)
+    assert diagnostics['status']=='STALE DATA' and diagnostics['coverage']==79
+
+def test_readiness_reports_nonzero_tail_on_failure():
+    now=START+timedelta(hours=3)
+    keys=expected_starts(now,'5m',bounds,25)
+    d=candle_diagnostics([bar(k) for k in keys],now,'5m',bounds)
+    assert d['consecutive']==25 and d['coverage']==25 and d['status']=='INSUFFICIENT HISTORY'
+
+@pytest.mark.asyncio
+async def test_cache_only_cloud_read_and_warmup_no_rest_when_ready(monkeypatch):
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    monkeypatch.setattr(settings,'V6_AUTO_EXECUTION_ENABLED',False)
+    svc=AngelService()
+    svc.api_key=svc.client_code=svc.pin=svc.totp_secret='test-only'
+    svc.stream.enabled=False
+    svc._fetch_candles_singleflight=AsyncMock(side_effect=AssertionError('Unexpected historical REST call'))
+    # Avoid any real DB: mark series restored; fake persistence to memory.
+    import completed_cache
+    monkeypatch.setattr(completed_cache,'save_series',AsyncMock())
+    now=datetime.now(IST)-timedelta(seconds=2)
+    for f,key in svc._market_keys('NIFTY').items():
+        stamps=expected_starts(now,f,get_session_bounds,200)
+        rows=[bar(datetime.combine(t,time(0),IST) if f=='1d' else t) for t in stamps]
+        svc._completed_candles[key]=(now.timestamp(),rows)
+        svc._series_restored.add(key)
+    frames=await svc.ready_market_frames('NIFTY')
+    assert all(len(rows)>=50 for rows in frames.values())
+    chart=await svc.get_candles_with_meta('NIFTY','5m','5d')
+    assert chart['source']=='cached' and chart['candles']
+    assert all(r['status']=='READY' for r in svc.historical_readiness())
+    assert await svc.warmup_historical()=={}
+    svc._fetch_candles_singleflight.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_cold_debate_fails_fast_without_broker_or_database(monkeypatch):
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    svc=AngelService();svc.stream.enabled=False
+    svc._fetch_candles_singleflight=AsyncMock(side_effect=AssertionError('Unexpected broker access'))
+    import completed_cache
+    mock_load=AsyncMock(side_effect=AssertionError('Unexpected database load'))
+    monkeypatch.setattr(completed_cache,'load_series',mock_load)
+    with pytest.raises(ValueError,match='1m: only 0'):
+        await svc.ready_market_frames('NIFTY')
+    svc._fetch_candles_singleflight.assert_not_awaited();mock_load.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_restore_legacy_cache_without_fetch(monkeypatch):
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    svc=AngelService();svc.stream.enabled=False
+    now=datetime.now(IST)-timedelta(seconds=2)
+    from completed_cache import FRAME_SPANS
+    saved={}
+    for f,key in svc._market_keys('NIFTY').items():
+        rows=[bar(datetime.combine(t,time(0),IST) if f=='1d' else t) for t in expected_starts(now,f,get_session_bounds,200)]
+        saved[key]={'rows':rows,'fetched':now.timestamp()+2}
+    import completed_cache
+    monkeypatch.setattr(completed_cache,'load_series',AsyncMock(side_effect=lambda key:saved.get(key)))
+    monkeypatch.setattr(completed_cache,'save_series',AsyncMock())
+    await svc.refresh_market_cache('NIFTY')
+    assert all(len(rows)>=50 for rows in (await svc.ready_market_frames('NIFTY')).values())
+
+@pytest.mark.asyncio
+async def test_stream_observations_are_merged_but_disabled_for_auto_execution(monkeypatch):
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    monkeypatch.setattr(settings,'V6_AUTO_EXECUTION_ENABLED',False)
+    monkeypatch.setattr(settings,'MCX_AUTO_EXECUTION_ENABLED',False)
+    monkeypatch.setattr(settings,'NSE_SHADOW_ENABLED',False)
+    monkeypatch.setattr(settings,'MCX_SHADOW_ENABLED',False)
+    monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
+    svc=AngelService(); svc.stream.enabled=False
+    now=datetime.now(IST)-timedelta(seconds=2)
+    keys=svc._market_keys('NIFTY'); ex,tok,_=svc._market_identity('NIFTY')
+    minute=expected_starts(now,'1m',get_session_bounds,1)[0]
+    observed=bar(minute,provenance='websocket_observed')
+    svc.stream.completed_observations.closed[(ex,tok)]=[observed]
+    await svc.refresh_market_cache('NIFTY',restore=False,persist=False)
+    assert svc._analysis_rows('NIFTY')['1m']==[observed]
+    monkeypatch.setattr(settings,'V6_AUTO_EXECUTION_ENABLED',True)
+    assert svc._analysis_rows('NIFTY')['1m']==[]
+    assert svc._completed_candles[keys['1m']][1]==[observed]  # stored history isn't deleted
+
+def test_mcx_future_series_do_not_mix_contracts_or_nse():
+    from mcx_market import CommodityContract
+    svc=AngelService()
+    one=CommodityContract('CRUDEOIL','2026-12-20',0,'FUT','MCX','567','CRUDEOIL20DEC26FUT',100,.1)
+    two=CommodityContract('CRUDEOIL','2027-01-20',0,'FUT','MCX','568','CRUDEOIL20JAN27FUT',100,.1)
+    a=svc._market_keys('CRUDEOIL',one);b=svc._market_keys('CRUDEOIL',two)
+    assert set(a.values()).isdisjoint(b.values())
+    assert all(svc._canonical_key(k) for k in a.values())
+    assert set(a.values()).isdisjoint(svc._market_keys('NIFTY').values())
+
+def test_series_storage_key_fits_postgres_schema():
+    from completed_cache import series_storage_key
+    a='MCX_123456_ONE_MINUTE_5d_CRUDEOIL20DEC26FUT_2026-12-20'
+    b=a.replace('123456','123457')
+    assert len(series_storage_key(a))<=64
+    assert series_storage_key(a)!=series_storage_key(b)
+    assert series_storage_key(a)==series_storage_key(a)
