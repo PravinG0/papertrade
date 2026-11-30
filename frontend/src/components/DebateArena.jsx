@@ -24,6 +24,7 @@ import {
   ChevronRight,
   ShoppingCart,
   Percent,
+  Loader2,
 } from 'lucide-react';
 import api from '../api';
 import {
@@ -594,6 +595,10 @@ export default function DebateArena({
       }
     }
   };
+
+  useEffect(() => () => {
+    latestRequestRef.current += 1;
+  }, []);
 
   // 1-Click Judge Trade Execution
   const handleExecuteJudge = async () => {
