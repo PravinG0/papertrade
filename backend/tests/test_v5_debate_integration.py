@@ -27,7 +27,7 @@ async def test_quant_rejection_persists_original_ai_proposal(monkeypatch):
     assert result.original_judge_verdict=='BUY CE' and result.judge.verdict=='NO_TRADE'
     assert result.original_judge_proposal['recommended_strike']==25000
     assert not result.quantitative_validation['eligible'] and '15m' in ' '.join(result.quantitative_validation['reasons'])
-    persist.assert_awaited_once_with(result)
+    persist.assert_awaited_once_with(result, strict=True)
     engine.bull_agent.analyze.assert_awaited_once_with(snapshot,memory='test evidence')
     engine.bear_agent.analyze.assert_awaited_once_with(snapshot,memory='test evidence')
     engine.judge_agent.evaluate.assert_awaited_once_with(snapshot,bull,bear,memory='test evidence')

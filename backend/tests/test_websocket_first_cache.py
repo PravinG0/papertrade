@@ -203,3 +203,32 @@ def test_series_storage_key_fits_postgres_schema():
     assert len(series_storage_key(a))<=64
     assert series_storage_key(a)!=series_storage_key(b)
     assert series_storage_key(a)==series_storage_key(a)
+
+@pytest.mark.asyncio
+async def test_stream_cache_does_not_hold_lock_during_persistence(monkeypatch):
+    import asyncio
+    import completed_cache
+    service = AngelService()
+    keys = service._market_keys('NIFTY')
+    service._series_restored.update(keys.values())
+    key=keys['1m']
+    service._completed_candles[key]=(START.timestamp(), [bar(START)])
+    service._series_dirty.add(key)
+    started=asyncio.Event()
+    release=asyncio.Event()
+    async def slow_save(*args,**kwargs):
+        started.set()
+        await release.wait()
+    monkeypatch.setattr(completed_cache,'save_series',slow_save)
+    task=asyncio.create_task(service.refresh_market_cache('NIFTY',restore=True,persist=True))
+    try:
+        await asyncio.wait_for(started.wait(),1)
+        assert not service._series_lock.locked()
+        previous=service._completed_candles[key]
+        # Simulate a newer in-memory merge while persistence is in flight.
+        service._completed_candles[key]=(previous[0]+1, previous[1]+[bar(START+timedelta(minutes=1))])
+        service._series_dirty.add(key)
+    finally:
+        release.set()
+        await task
+    assert key in service._series_dirty and key not in service._series_saving

@@ -80,6 +80,7 @@ class AngelService:
         self._series_lock = asyncio.Lock()
         self._series_dirty = set()
         self._series_persisted = {}
+        self._series_saving = set()
         self._series_backfill_attempts = {}
         self._series_updated = {}
         self._series_broker_fetched = {}
@@ -144,6 +145,7 @@ class AngelService:
             self._quote_lock = asyncio.Lock()
             self._fallback_lock = asyncio.Lock()
             self._series_lock = asyncio.Lock()
+            self._series_saving = set()
             self._candle_inflight = {}
             if self._client is not None and not self._client.is_closed:
                 self._client = None
@@ -1767,15 +1769,27 @@ class AngelService:
             update('1h',aggregate_candles(five,60,bounds))
             update('1d',aggregate_candles(five,1440,bounds))
             self._series_updated[(ex,tok)]=now.timestamp()
-            # At most one persist per series per minute; retry dirty writes on failure.
-            if not persist: return
-            for f,key in keys.items():
-                if key in self._series_dirty and now.timestamp()-self._series_persisted.get(key,0)>=60:
-                    try:
-                        entry=self._completed_candles[key]
-                        await asyncio.wait_for(save_series(key,entry[1],entry[0],FRAME_INTERVALS[f]),5)
-                        self._series_persisted[key]=now.timestamp(); self._series_dirty.discard(key)
-                    except Exception: logger.warning('Historical series persistence failed')
+            # Select immutable snapshots while locked; release the cache lock
+            # BEFORE database I/O so live reads and aggregation can continue.
+            pending = []
+            if persist:
+                for f,key in keys.items():
+                    if key in self._series_dirty and key not in self._series_saving and now.timestamp()-self._series_persisted.get(key,0)>=60:
+                        pending.append((f,key,self._completed_candles[key]))
+                        self._series_saving.add(key)
+        try:
+            for f,key,entry in pending:
+                try:
+                    await asyncio.wait_for(save_series(key,entry[1],entry[0],FRAME_INTERVALS[f]),5)
+                    self._series_persisted[key]=now.timestamp()
+                    # Do not clear a dirty flag if a newer candle arrived during the save.
+                    if self._completed_candles.get(key) is entry:
+                        self._series_dirty.discard(key)
+                except Exception:
+                    logger.warning('Historical series persistence failed')
+        finally:
+            for _,key,_ in pending:
+                self._series_saving.discard(key)
 
     def _analysis_rows(self,symbol,contract=None):
         rows=self._market_rows(symbol,contract)

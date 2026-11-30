@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import time
+import uuid
 from datetime import datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -13,6 +15,9 @@ from zoneinfo import ZoneInfo
 from api_quota import QuotaExceeded, RollingQuota
 from config import gemini_models_for_role, settings
 from token_budget import estimated_input, reconcile, reserve, summary
+from debate_runtime import measure
+
+logger = logging.getLogger(__name__)
 
 PT = ZoneInfo("America/Los_Angeles")
 
@@ -124,33 +129,61 @@ async def check_debate_quota(roles: tuple[str, ...] = ("bull", "bear", "judge"),
     now = time.time()
     today = _today_pt()
     data = await _read_models()
-    for role in roles:
-        candidates = gemini_models_for_role(role)
-        eligible = False
-        reasons = []
-        for m in candidates:
-            row = _prune_model_row(dict(data.get(m) or {}), now, today)
-            ok, reason = _check_model_eligible(row, m, now, est_tokens_per_agent)
-            if ok:
-                eligible = True
-                break
-            if reason:
-                reasons.append(reason)
-        if not eligible:
-            raise QuotaExceeded(f"Insufficient Gemini quota for {role} agent: {'; '.join(reasons)}")
+    # Plan all roles together: Bull and Bear share the same primary model.
+    # This is a preflight simulation, not a reservation; every actual request is
+    # checked and charged atomically again immediately before sending.
+    rows = {m: _prune_model_row(dict(data.get(m) or {}), now, today)
+            for role in roles for m in gemini_models_for_role(role)}
+    def plan(index, available):
+        if index == len(roles):
+            return True
+        for model in gemini_models_for_role(roles[index]):
+            row = available[model]
+            ok, _ = _check_model_eligible(row, model, now, est_tokens_per_agent)
+            if not ok:
+                continue
+            next_row = dict(row, rpm_hits=row['rpm_hits'] + [now],
+                            tpm_hits=row['tpm_hits'] + [{'t': now, 'n': est_tokens_per_agent}],
+                            rpd_used=row['rpd_used'] + 1)
+            if plan(index + 1, {**available, model: next_row}):
+                return True
+        return False
+    if not plan(0, rows):
+        raise QuotaExceeded(f"Insufficient Gemini quota for combined debate roles: {', '.join(roles)}")
+    # Also account for the unchanged application-wide safety budget. This avoids
+    # beginning a three-agent debate when the global budget cannot finish it.
+    if quota.storage:
+        from mcx_storage import read
+        global_data = await read(_key, dict)
+    else:
+        global_data = quota.state
+    global_status = quota.summary(global_data)["gemini"]
+    if global_status["cooldown_seconds"] > 0 or any(
+            row["used"] + len(roles) > row["limit"] for row in global_status["windows"].values()):
+        raise QuotaExceeded("Insufficient Gemini quota in the application-wide request budget/cooldown")
+    token_state = summary(global_data, settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
+    if token_state["used_or_reserved"] + len(roles) * est_tokens_per_agent > token_state["limit"]:
+        raise QuotaExceeded("Insufficient Gemini quota in the application-wide input token budget")
 
 
-async def _reserve_tokens(kwargs):
+async def _reserve_request_and_tokens(kwargs):
+    """One global transaction instead of two; failed requests retain charges."""
     amount = estimated_input(kwargs.get("contents"), kwargs.get("config"))
+    def apply(data):
+        delay = quota.reserve(data, "gemini", quota.clock())
+        if delay:
+            return None, f"gemini request budget/cooldown exhausted; retry in {delay:.1f}s"
+        ident = reserve(data, time.time(), amount, settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
+        return ident, None if ident else "Gemini local input-token minute budget exhausted."
     async with quota.lock:
         if quota.storage:
             async with quota.storage() as data:
-                ident = reserve(data, time.time(), amount, settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
+                ident, error = apply(data)
         else:
-            ident = reserve(quota.state, time.time(), amount, settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
-    if ident is None:
-        raise QuotaExceeded("Gemini local input-token minute budget exhausted.")
-    return ident, amount
+            ident, error = apply(quota.state)
+    if error:
+        raise QuotaExceeded(error)
+    return ident
 
 
 async def _reconcile_tokens(ident, response):
@@ -162,13 +195,7 @@ async def _reconcile_tokens(ident, response):
                 reconcile(data, ident, count)
         else:
             reconcile(quota.state, ident, count)
-    total_tok = getattr(usage, "total_token_count", None)
-    if type(total_tok) is int and total_tok > 0:
-        return total_tok
-    out_tok = getattr(usage, "candidates_token_count", None) or 0
-    if type(count) is int and count > 0:
-        return count + (out_tok if type(out_tok) is int and out_tok > 0 else 0)
-    return None
+    return count if type(count) is int and count > 0 else None
 
 
 async def token_status():
@@ -229,11 +256,16 @@ async def models_status() -> list[dict[str, Any]]:
 async def generate(client, *, is_fallback: bool = False, **kwargs):
     model_name = str(kwargs.get("model") or settings.GEMINI_MODEL or "gemini-3.1-flash-lite")
     est_tok = estimated_input(kwargs.get("contents"), kwargs.get("config"))
+    gate_start = time.monotonic()
     async with _gate:
-        await quota.acquire("gemini", max_wait=0)
-        ident, _ = await _reserve_tokens(kwargs)
+        gate_wait = time.monotonic() - gate_start
+        with measure("gemini_global_reservation_sec"):
+            ident = await _reserve_request_and_tokens(kwargs)
+        logger.debug("Gemini gate wait %.3fs; including reservation %.3fs", gate_wait, time.monotonic() - gate_start)
         now = time.time()
         today = _today_pt()
+
+        request_id = uuid.uuid4().hex
 
         def _reserve_model(data):
             row = _prune_model_row(data.setdefault(model_name, {}), now, today)
@@ -242,39 +274,47 @@ async def generate(client, *, is_fallback: bool = False, **kwargs):
                 raise QuotaExceeded(reason or f"{model_name} quota/circuit blocked")
             row["rpm_hits"].append(now)
             row["rpd_used"] = int(row.get("rpd_used", 0)) + 1
-            row["tpm_hits"].append({"t": now, "n": est_tok})
+            row["tpm_hits"].append({"t": now, "n": est_tok, "id": request_id})
             if is_fallback:
                 row["fallback_count"] = int(row.get("fallback_count", 0)) + 1
-            return len(row["tpm_hits"]) - 1
 
-        tpm_idx = await _edit_models(_reserve_model)
+        with measure("gemini_model_reservation_sec"):
+            await _edit_models(_reserve_model)
         t0 = time.monotonic()
         try:
-            if hasattr(client, "aio"):
-                response = await asyncio.wait_for(
-                    client.aio.models.generate_content(**kwargs),
-                    timeout=18.0,
-                )
-            else:
-                # Compatibility with synchronous test doubles.
-                response = await asyncio.wait_for(
-                    asyncio.to_thread(client.models.generate_content, **kwargs),
-                    timeout=18.0,
-                )
+            with measure("gemini_provider_sec"):
+                if hasattr(client, "aio"):
+                    response = await asyncio.wait_for(
+                        client.aio.models.generate_content(**kwargs),
+                        timeout=18.0,
+                    )
+                else:
+                    # Compatibility with synchronous test doubles.
+                    response = await asyncio.wait_for(
+                        asyncio.to_thread(client.models.generate_content, **kwargs),
+                        timeout=18.0,
+                    )
             elapsed_ms = (time.monotonic() - t0) * 1000.0
-            actual_tok = await _reconcile_tokens(ident, response)
+            with measure("gemini_token_reconciliation_sec"):
+                actual_tok = await _reconcile_tokens(ident, response)
 
             def _record_ok(data):
                 row = _prune_model_row(data.setdefault(model_name, {}), time.time(), _today_pt())
                 row["consecutive_failures"] = 0
-                row["cooldown_until"] = 0.0
+                # A concurrent successful request must not clear a still-active circuit.
+                if float(row.get("cooldown_until") or 0) <= time.time():
+                    row["cooldown_until"] = 0.0
                 row["success_count"] = int(row.get("success_count", 0)) + 1
                 row["total_latency_ms"] = float(row.get("total_latency_ms", 0.0)) + elapsed_ms
                 row["last_error"] = None
-                if actual_tok is not None and 0 <= tpm_idx < len(row["tpm_hits"]):
-                    row["tpm_hits"][tpm_idx]["n"] = actual_tok
+                if actual_tok is not None:
+                    for hit in row["tpm_hits"]:
+                        if hit.get("id") == request_id:
+                            hit["n"] = actual_tok
+                            break
 
-            await _edit_models(_record_ok)
+            with measure("gemini_model_reconciliation_sec"):
+                await _edit_models(_record_ok)
             return response
         except Exception as exc:
             msg = str(exc)
@@ -290,7 +330,9 @@ async def generate(client, *, is_fallback: bool = False, **kwargs):
                 row = _prune_model_row(data.setdefault(model_name, {}), now_err, _today_pt())
                 row["failure_count"] = int(row.get("failure_count", 0)) + 1
                 row["consecutive_failures"] = int(row.get("consecutive_failures", 0)) + 1
-                row["last_error"] = f"{type(exc).__name__}: {msg[:160]}"
+                row["last_error"] = (f"{type(exc).__name__}: HTTP 429" if is_429 else
+                                     f"{type(exc).__name__}: HTTP 503" if is_503 else
+                                     "Gemini request timed out" if is_timeout else type(exc).__name__)
                 if is_429:
                     row["cooldown_until"] = max(float(row.get("cooldown_until") or 0.0), now_err + 60.0)
                 elif is_503 or is_timeout or row["consecutive_failures"] >= 2:

@@ -41,6 +41,7 @@ from quant_engine import validated_bars, frame_features, market_regime, validate
 from config import get_session_bounds
 from paper_engine import calculate_trade_charges
 from adaptive_store import retrieve_memory
+from debate_runtime import DEBATE_TIMEOUT_SECONDS, ROLE_TIMEOUT_SECONDS, bounded, debate_context, measure, parallel_agents
 
 logger = logging.getLogger("debate_engine")
 IST = ZoneInfo("Asia/Kolkata")
@@ -211,7 +212,7 @@ class DebateEngine:
         except Exception as exc:
             logger.warning("Could not load debate history from DB: %s", exc)
 
-    async def _persist(self, sess: DebateSession) -> None:
+    async def _persist(self, sess: DebateSession, *, strict: bool = False) -> None:
         """Upsert one session into the database."""
         try:
             payload = json.dumps(sess.model_dump(mode="json"))
@@ -227,7 +228,9 @@ class DebateEngine:
                 row.position_id = sess.position_id
                 await session.commit()
         except Exception as exc:
-            logger.warning("Could not persist debate %s: %s", sess.id, exc)
+            logger.warning("Could not persist debate %s: %s", sess.id, type(exc).__name__)
+            if strict:
+                raise RuntimeError("Debate result could not be persisted") from exc
 
     async def get_history_with_outcomes(self, limit: int = 30, user_id: Optional[int] = None) -> list[dict[str, Any]]:
         """Debate history; executed trades carry their live/closed outcome (SL/target/exit P&L)."""
@@ -285,9 +288,12 @@ class DebateEngine:
         step = spec.get("strike_step", 50)
 
         # 1. Spot price
-        spots = await angel_service.get_spot_indices()
-        selected = next((s for s in spots if s.get("symbol") == sym), {})
         require_live = angel_service.is_configured() or not settings.ALLOW_SIMULATED_TRADING
+        cache_frames = None
+        if require_live and settings.CLOUD_PRODUCTION:
+            cache_frames = await bounded(lambda: angel_service.ready_market_frames(sym), 8, name="historical_readiness_sec")
+        spots = await bounded(angel_service.get_spot_indices, 6, name="spot_quote_sec")
+        selected = next((s for s in spots if s.get("symbol") == sym), {})
         if require_live and selected.get("source") != "live":
             raise ValueError(f"Live spot price unavailable for {sym}; debate skipped.")
         spot = float(selected.get("ltp") or 0)
@@ -298,9 +304,7 @@ class DebateEngine:
         atm_strike = float(round(spot / step) * step)
 
         # 2. Candlestick feed (5-minute interval, 15d allows aggregating 15m and 1h without extra broker calls)
-        cache_frames = None
-        if require_live and settings.CLOUD_PRODUCTION:
-            cache_frames = await angel_service.ready_market_frames(sym)
+        if cache_frames is not None:
             candle_meta = angel_service._cache_meta(cache_frames['5m'])
         else:
             candle_meta = await angel_service.get_candles_with_meta(sym, interval="5m", range_period="15d")
@@ -387,7 +391,7 @@ class DebateEngine:
         chain_spot = None
 
         try:
-            chain_data = await angel_service.get_option_chain(sym, strikes_count=12)
+            chain_data = await bounded(lambda: angel_service.get_option_chain(sym, strikes_count=12), 12, name="option_chain_sec")
             if require_live and (not chain_data or chain_data.get("data_source") != "live"):
                 raise ValueError("Live option chain unavailable; debate skipped.")
             if chain_data:
@@ -416,7 +420,7 @@ class DebateEngine:
 
         # Refresh spot after potentially slow historical retrieval. Require an exchange timestamp.
         if require_live:
-            refreshed = await angel_service.get_spot_indices()
+            refreshed = await bounded(angel_service.get_spot_indices, 5, name="spot_refresh_sec")
             selected = next((s for s in refreshed if s.get('symbol') == sym), {})
             spot = float(selected.get('ltp') or 0)
             if selected.get('source') != 'live' or not 0 < spot < float('inf'):
@@ -504,36 +508,39 @@ class DebateEngine:
 
         # 1. Ingest and validate market snapshot BEFORE consuming Gemini quota
         _stage("FETCHING_MARKET_DATA")
-        snapshot = await self.build_snapshot(sym)
+        snapshot = await bounded(lambda: self.build_snapshot(sym), 25, name="snapshot_sec")
         snap_sec = _t.monotonic() - t0
         _stage("VALIDATING_MARKET_DATA", {"snapshot_sec": round(snap_sec, 2)})
 
         _stage("RESERVING_QUOTA")
         t_q = _t.monotonic()
         from gemini_gateway import check_debate_quota
-        await check_debate_quota(("bull", "bear", "judge"))
+        await bounded(lambda: check_debate_quota(("bull", "bear", "judge")), 6, name="quota_preflight_sec")
         quota_sec = _t.monotonic() - t_q
 
         # Account-scoped memory per request; never mutate shared agent prompts.
+        _stage("LOADING_MEMORY", {"quota_sec": round(quota_sec, 2)})
         try:
-            memory = await retrieve_memory(user_id, snapshot.model_dump())
+            memory = await bounded(lambda: retrieve_memory(user_id, snapshot.model_dump()), 6, name="memory_sec")
         except Exception as exc:
             logger.warning("Memory lookup unavailable: %s", type(exc).__name__)
             memory = "### EPISODIC TRADING MEMORY (LESSONS FROM RECENT LOSSES & WINS)\nHistorical memory unavailable; do not invent prior results."
         # 2. Run Bull Agent & Bear Agent in parallel for low latency
         _stage("BULL_ANALYZING")
         t_bb = _t.monotonic()
-        bull_task = asyncio.create_task(self.bull_agent.analyze(snapshot, memory=memory))
-        bear_task = asyncio.create_task(self.bear_agent.analyze(snapshot, memory=memory))
-        bull_output, bear_output = await asyncio.gather(bull_task, bear_task)
+        bull_output, bear_output = await parallel_agents(
+            lambda: self.bull_agent.analyze(snapshot, memory=memory),
+            lambda: self.bear_agent.analyze(snapshot, memory=memory),
+        )
         bb_sec = _t.monotonic() - t_bb
 
         # 3. Run Judge Agent evaluation with cross-examination
         _stage("JUDGE_EVALUATING", {"bull_bear_sec": round(bb_sec, 2)})
         t_j = _t.monotonic()
-        judge_output = await self.judge_agent.evaluate(snapshot, bull_output, bear_output, memory=memory)
+        judge_output = await bounded(lambda: self.judge_agent.evaluate(snapshot, bull_output, bear_output, memory=memory), ROLE_TIMEOUT_SECONDS, name="judge_sec")
         j_sec = _t.monotonic() - t_j
-        _stage("SAVING_RESULT", {"judge_sec": round(j_sec, 2)})
+        _stage("VALIDATING_VERDICT", {"judge_sec": round(j_sec, 2)})
+        validation_started = _t.monotonic()
         logger.info(
             "Debate stage timings for %s: snapshot=%.2fs, quota=%.2fs, bull_bear=%.2fs, judge=%.2fs, total=%.2fs",
             sym, snap_sec, quota_sec, bb_sec, j_sec, _t.monotonic() - t0,
@@ -557,7 +564,7 @@ class DebateEngine:
                 step = get_index_spec(sym)['strike_step']
                 if strike <= 0 or strike % step != 0:
                     raise ValueError('Judge strike is not a valid strike increment.')
-                preview_quote = await angel_service.get_option_quote(sym, strike, opt_type, expiry=snapshot.option_expiry)
+                preview_quote = await bounded(lambda: angel_service.get_option_quote(sym, strike, opt_type, expiry=snapshot.option_expiry), 6, name="option_validation_quote_sec")
                 if not preview_quote:
                     raise ValueError('Exact option quote unavailable.')
                 if preview_quote.get('expiry') != snapshot.option_expiry:
@@ -582,7 +589,7 @@ class DebateEngine:
                 if not opt_check['eligible']:
                     quantitative['eligible'] = False
                     quantitative['reasons'].extend(opt_check['reasons'])
-            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            except (ValueError, TypeError, KeyError, OverflowError, asyncio.TimeoutError) as exc:
                 quantitative['eligible'] = False
                 quantitative['reasons'].append('Option validation: ' + str(exc))
         if original_verdict in ('BUY CE','BUY PE') and not quantitative['eligible']:
@@ -624,17 +631,18 @@ class DebateEngine:
             user_id=user_id,
         )
 
+        _stage("SAVING_RESULT", {"verdict_validation_sec": round(_t.monotonic() - validation_started, 2)})
+        await bounded(lambda: self._persist(session, strict=True), 10, name="persistence_sec")
         async with self._lock:
             self._history.insert(0, session)
             del self._history[200:]
-        await self._persist(session)
         try:
             from shadow_engine import record_debate_opportunity
-            await record_debate_opportunity(user_id, session)
+            await bounded(lambda: record_debate_opportunity(user_id, session), 3, name="shadow_capture_sec")
         except Exception as exc:
-            logger.debug("Shadow opportunity capture skipped: %s", exc)
+            logger.debug("Shadow opportunity capture skipped: %s", type(exc).__name__)
 
-        logger.info("Debate session #%s generated successfully with verdict: %s", debate_id, judge_output.verdict)
+        logger.info("Debate session #%s saved with verdict %s; sources=%s/%s/%s", debate_id, judge_output.verdict, bull_output.analysis_source, bear_output.analysis_source, judge_output.analysis_source)
         return session
 
     def get_latest_debate(
@@ -841,7 +849,7 @@ class DebateEngine:
         session.skip_reason = reason
         await self._persist(session)
 
-    async def start_debate_job(self, symbol: str = "NIFTY", user_id: Optional[int] = None) -> dict[str, Any]:
+    async def start_debate_job(self, symbol: str = "NIFTY", user_id: Optional[int] = None, *, source: str = "manual") -> dict[str, Any]:
         """Start an asynchronous debate job with duplicate-request protection and stage tracking."""
         import time as _t
         import uuid as _u
@@ -858,6 +866,7 @@ class DebateEngine:
             "job_id": job_id,
             "user_id": user_id,
             "symbol": sym,
+            "source": source,
             "status": "QUEUED",
             "stage": "QUEUED",
             "started_at": _t.monotonic(),
@@ -867,9 +876,11 @@ class DebateEngine:
             "session": None,
         }
         self._jobs[job_id] = job
-        while len(self._jobs) > 50:
-            oldest = next(iter(self._jobs))
-            if oldest != job_id:
+        # Never evict an active job: eviction would defeat duplicate protection.
+        for oldest in list(self._jobs):
+            if len(self._jobs) <= 50:
+                break
+            if self._jobs[oldest]["status"] in ("COMPLETED", "FAILED"):
                 self._jobs.pop(oldest, None)
 
         def on_progress(stage: str, extra: dict[str, Any]) -> None:
@@ -881,31 +892,51 @@ class DebateEngine:
         async def _runner() -> None:
             try:
                 job["status"] = "RUNNING"
-                session = await asyncio.wait_for(
-                    self.run_debate(sym, user_id=user_id, progress_cb=on_progress),
-                    timeout=120.0,
-                )
+                with debate_context(job["timings"]):
+                    session = await asyncio.wait_for(
+                        self.run_debate(sym, user_id=user_id, progress_cb=on_progress),
+                        timeout=DEBATE_TIMEOUT_SECONDS,
+                    )
                 job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
                 job["stage"] = "COMPLETED"
                 job["status"] = "COMPLETED"
                 job["session"] = session
-            except asyncio.TimeoutError:
+                job["timings"]["total_sec"] = job["elapsed_sec"]
+            except asyncio.TimeoutError as exc:
                 job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
+                job["failed_stage"] = job["stage"]
                 job["stage"] = "FAILED"
                 job["status"] = "FAILED"
-                job["error"] = f"AI Debate timed out after {job['elapsed_sec']}s (last stage: {job.get('stage')})."
+                job["error"] = f"AI Debate timed out after {job['elapsed_sec']}s (last stage: {job['failed_stage']})." + (f" {exc}" if str(exc) else "")
                 self._last_trace = {k: v for k, v in job.items() if k not in ("task", "session", "user_id")}
+            except asyncio.CancelledError:
+                job.update(failed_stage=job["stage"], stage="FAILED", status="FAILED", error="Debate cancelled")
+                raise
             except Exception as exc:
+                job["failed_stage"] = job["stage"]
                 job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
                 job["stage"] = "FAILED"
                 job["status"] = "FAILED"
-                job["error"] = str(exc) or type(exc).__name__
+                # Expected validation errors contain useful candle/quota diagnostics.
+                # Unexpected exceptions can contain DSNs/provider credentials; never expose them.
+                from api_quota import QuotaExceeded
+                job["error"] = (str(exc)[:500] or type(exc).__name__) if isinstance(exc, (ValueError, QuotaExceeded)) else f"{type(exc).__name__}: debate failed; inspect server logs"
                 self._last_trace = {k: v for k, v in job.items() if k not in ("task", "session", "user_id")}
             else:
                 self._last_trace = {k: v for k, v in job.items() if k not in ("task", "session", "user_id")}
 
         job["task"] = asyncio.create_task(_runner())
         return {k: v for k, v in job.items() if k != "task"}
+
+    async def wait_debate_job(self, job_id: str, user_id: Optional[int] = None) -> DebateSession:
+        """Attach to the shared job; cancellation of a waiter must not cancel another caller."""
+        job = getattr(self, "_jobs", {}).get(job_id)
+        if not job or job.get("user_id") != user_id:
+            raise ValueError("Debate job not found")
+        await asyncio.shield(job["task"])
+        if job["status"] != "COMPLETED" or job["session"] is None:
+            raise ValueError(job.get("error") or "AI Debate failed")
+        return job["session"]
 
     def last_trace(self) -> Optional[dict[str, Any]]:
         return getattr(self, "_last_trace", None)

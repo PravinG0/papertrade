@@ -209,3 +209,32 @@ table[data-advanced="true"] { min-width: 850px; }
   .trade-table tbody tr.trade-empty { display: block; }
   .trade-table tbody tr.trade-empty td { text-align: center; }
 }
+
+/* Readable text on the terminal's light surfaces. Tailwind's legacy dark-theme
+   colour remap also inverted foreground classes such as text-amber-900 and
+   text-slate-600; override only foregrounds, not background/border tokens. */
+@layer utilities {
+  .text-slate-500, .text-slate-600, .text-slate-700 { color: #475569; }
+  .text-slate-800, .text-slate-900, .text-slate-950 { color: #1e293b; }
+  .text-amber-400, .text-amber-500, .text-amber-600, .text-amber-800, .text-amber-900, .text-amber-950 { color: #92400e; }
+  .text-yellow-400, .text-yellow-500, .text-yellow-600, .text-yellow-800, .text-yellow-900, .text-yellow-950 { color: #854d0e; }
+  .text-cyan-400, .text-cyan-500, .text-cyan-600, .text-cyan-800, .text-cyan-900, .text-cyan-950 { color: #155e75; }
+  .text-sky-400, .text-sky-500, .text-sky-600, .text-sky-800, .text-sky-900, .text-sky-950 { color: #075985; }
+  .text-emerald-400, .text-emerald-500, .text-emerald-600, .text-emerald-800, .text-emerald-900, .text-emerald-950 { color: #065f46; }
+  .text-green-400, .text-green-500, .text-green-600, .text-green-800, .text-green-900, .text-green-950 { color: #166534; }
+  .text-rose-400, .text-rose-500, .text-rose-600, .text-rose-800, .text-rose-900, .text-rose-950 { color: #9f1239; }
+  .text-red-400, .text-red-500, .text-red-600, .text-red-800, .text-red-900, .text-red-950 { color: #991b1b; }
+  .text-orange-400, .text-orange-500, .text-orange-600, .text-orange-800, .text-orange-900, .text-orange-950 { color: #9a3412; }
+  .text-blue-400, .text-blue-500, .text-blue-600, .text-blue-800, .text-blue-900, .text-blue-950 { color: #1e40af; }
+  .text-teal-400, .text-teal-500, .text-teal-600, .text-teal-800, .text-teal-900, .text-teal-950 { color: #115e59; }
+  .text-indigo-400, .text-indigo-500, .text-indigo-600, .text-indigo-800, .text-indigo-900, .text-indigo-950 { color: #3730a3; }
+  .text-violet-400, .text-violet-500, .text-violet-600, .text-violet-800, .text-violet-900, .text-violet-950 { color: #5b21b6; }
+  .text-purple-400, .text-purple-500, .text-purple-600, .text-purple-800, .text-purple-900, .text-purple-950 { color: #6b21a8; }
+}
+/* Explicit semantic roles avoid the inverted palette entirely. */
+.status-warning-readable { color: #78350f; background-color: #fffbeb; border-color: #d97706; }
+.status-progress-readable { color: #164e63; background-color: #ecfeff; border-color: #0891b2; }
+.status-progress-readable svg { color: #155e75; }
+.readiness-readable { color: #334155; }
+.readiness-readable th { color: #334155; font-weight: 600; }
+.debate-run-button.debate-run-button:disabled { background: #e2e8f0; color: #334155; opacity: 1; box-shadow: none; cursor: not-allowed; }

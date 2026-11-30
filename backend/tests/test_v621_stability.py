@@ -133,12 +133,12 @@ async def test_scheduler_releases_slot_when_debate_fails(monkeypatch):
     sched.interval_minutes = 5
 
     calls = 0
-    async def fake_run_debate(symbol="NIFTY", user_id=None):
+    async def fake_run_debate(symbol="NIFTY", user_id=None, progress_cb=None):
         nonlocal calls
         calls += 1
         if calls == 1:
             raise RuntimeError("Invalid Token")
-        return SimpleNamespace(id="deb-ok", judge=SimpleNamespace(verdict="NO_TRADE"))
+        return SimpleNamespace(id="deb-ok", bull=SimpleNamespace(analysis_source="gemini"), bear=SimpleNamespace(analysis_source="gemini"), judge=SimpleNamespace(verdict="NO_TRADE", analysis_source="gemini"))
 
     monkeypatch.setattr(de_mod.debate_engine, "run_debate", fake_run_debate)
 
@@ -290,3 +290,42 @@ def test_historical_readiness_states():
     assert [r["timeframe"] for r in rows] == ["1m", "5m", "15m", "1h", "1d"]
     assert all(r["status"] == "BROKER COOLDOWN" for r in rows)
     assert all(r["required"] == 50 for r in rows)
+
+@pytest.mark.asyncio
+async def test_scheduler_and_manual_share_one_job(monkeypatch):
+    from debate_engine import DebateEngine
+    engine=DebateEngine()
+    engine._jobs={}
+    release=asyncio.Event()
+    calls=[]
+    async def fake_run(symbol='NIFTY', user_id=None, progress_cb=None):
+        calls.append(symbol)
+        await release.wait()
+        return SimpleNamespace(id='shared')
+    monkeypatch.setattr(engine,'run_debate',fake_run)
+    manual=await engine.start_debate_job('NIFTY',user_id=42)
+    auto=await engine.start_debate_job('NIFTY',user_id=42,source='scheduled')
+    assert manual['job_id']==auto['job_id'] and auto['source']=='manual'
+    waiter=asyncio.create_task(engine.wait_debate_job(manual['job_id'],42))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError): await waiter
+    release.set()
+    assert (await engine.wait_debate_job(auto['job_id'],42)).id=='shared'
+    assert calls==['NIFTY']
+    with pytest.raises(ValueError): await engine.wait_debate_job(auto['job_id'],99)
+
+@pytest.mark.asyncio
+async def test_job_timeout_retains_stage(monkeypatch):
+    import debate_engine as module
+    engine=module.DebateEngine()
+    engine._jobs={}
+    monkeypatch.setattr(module,'DEBATE_TIMEOUT_SECONDS',.01)
+    async def fake_run(symbol='NIFTY',user_id=None,progress_cb=None):
+        progress_cb('JUDGE_EVALUATING',{})
+        await asyncio.sleep(10)
+    monkeypatch.setattr(engine,'run_debate',fake_run)
+    job=await engine.start_debate_job('NIFTY',user_id=42)
+    with pytest.raises(ValueError,match='JUDGE_EVALUATING'):
+        await engine.wait_debate_job(job['job_id'],42)
+    assert engine.get_debate_job(job['job_id'],42)['failed_stage']=='JUDGE_EVALUATING'

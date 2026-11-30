@@ -70,3 +70,10 @@
 - Audit fix: rebound `self._series_lock = asyncio.Lock()` inside `AngelService._ensure_loop()`.
 - **Verified full offline tests:** `476 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`, including 20 new tests in `test_websocket_first_cache.py`), `33 passed, 0 failed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules, `dist/assets/index-CvuK8P71.js`) passed.
 - **Safety gates:** `V62_AUTO_EXECUTION_VERIFIED=false`, `V6_AUTO_EXECUTION_ENABLED=false`, `MCX_AUTO_EXECUTION_ENABLED=false`, `NSE_SHADOW_ENABLED=false`, `MCX_SHADOW_ENABLED=false`.
+
+## Unified debate execution, quota preflight, cache-lock & UI contrast (`6449a82` → current)
+
+- Backup branch `backup-pre-perf-ui` and rollback tag `rollback-6449a82` created at `6449a82`.
+- Integrated `TradeLab_Debate_Performance_UI_Updated` (`debate_runtime.py`, shared NIFTY manual/scheduled job manager, bounded per-stage/per-agent deadlines, combined-role quota preflight & stable-ID token reconciliation in `gemini_gateway.py`, compact agent prompts/caps, snapshot-then-persist outside `_series_lock` in `angel_service.py`, MCX shared `run` preflight & 120s deadline, and semantic/contrast fixes in `index.css`, `DebateArena.jsx`, `McxDebatePanel.jsx`, `BrokerQuotaPanel.jsx`, `App.jsx`).
+- **Verified full offline tests:** `487 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`, including all shared-job and scheduler integration tests in `test_debate_runtime.py`, `test_v621_stability.py`, `test_websocket_first_cache.py`), `33 passed, 0 failed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules, `dist/assets/index-AFNtCMSE.js`) passed.
+- **Safety gates:** `V62_AUTO_EXECUTION_VERIFIED=false`, `V6_AUTO_EXECUTION_ENABLED=false`, `MCX_AUTO_EXECUTION_ENABLED=false`, `NSE_SHADOW_ENABLED=false`, `MCX_SHADOW_ENABLED=false`.

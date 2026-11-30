@@ -293,6 +293,7 @@ export default function DebateArena({
   const debate = archivedDebate || latestDebate;
   const [loading, setLoading] = useState(false);
   const [jobStage, setJobStage] = useState('');
+  const [jobDetails, setJobDetails] = useState(null);
   const [history, setHistory] = useState([]);
   const [historyError, setHistoryError] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -419,6 +420,7 @@ export default function DebateArena({
           last_error: s.last_error,
           is_debating: s.is_debating,
           market_open: s.market_open,
+          debate_job: s.debate_job,
         });
 
         // Refresh the debate view + history whenever the scheduler produced a NEW session
@@ -586,11 +588,13 @@ export default function DebateArena({
     const symbol = currentSymbol;
     setLoading(true);
     setJobStage('QUEUED');
+    setJobDetails(null);
     setErrorMsg(null);
     try {
       const res = await runDebate(symbol, (job) => {
         if (request === latestRequestRef.current && job?.stage) {
-          setJobStage(`${job.stage}${job.elapsed_sec ? ` (${Math.round(job.elapsed_sec)}s)` : ''}`);
+          setJobStage(`${job.stage.replaceAll('_', ' ')}${job.elapsed_sec ? ` (${Math.round(job.elapsed_sec)}s total)` : ''}`);
+          setJobDetails({ ...job, session: undefined });
         }
       });
       if (res.data) {
@@ -880,7 +884,7 @@ export default function DebateArena({
           <button
             onClick={handleTriggerDebate}
             disabled={loading || retryCooldownSec > 0}
-            className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl font-bold text-xs bg-gradient-to-r from-purple-600 hover:from-purple-500 to-indigo-600 hover:to-indigo-500 text-white shadow-lg shadow-purple-900/30 transition-all disabled:opacity-50"
+            className="debate-run-button flex-1 sm:flex-none flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl font-bold text-xs bg-gradient-to-r from-purple-600 hover:from-purple-500 to-indigo-600 hover:to-indigo-500 text-white shadow-lg shadow-purple-900/30 transition-all"
           >
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
             <span>
@@ -895,10 +899,26 @@ export default function DebateArena({
       </div>
 
       {loading && jobStage && (
-        <div role="status" className="bg-cyan-50 border border-cyan-200 rounded-xl p-3 text-xs text-cyan-900 font-mono flex items-center gap-2">
+        <div role="status" className="status-progress-readable border rounded-xl p-3 text-xs font-mono flex items-center gap-2">
           <Loader2 size={14} className="animate-spin text-cyan-700 shrink-0" />
           <span>Running AI Debate: <strong>{jobStage}</strong></span>
         </div>
+      )}
+
+      {(jobDetails || schedulerInfo.debate_job) && (
+        <details className="rounded-xl border border-slate-800 bg-white p-3 text-xs text-ink">
+          <summary className="cursor-pointer font-semibold">Debate execution timings</summary>
+          {[['Manual attempt', jobDetails], ['Scheduled attempt', schedulerInfo.debate_job]].filter(([,j]) => j).map(([label,j]) => (
+            <div key={label} className="mt-2 border-t border-slate-800 pt-2">
+              <p className="font-semibold">{label} · {j.status} · {Number(j.elapsed_sec || 0).toFixed(1)}s elapsed</p>
+              <p className="text-slate-400">{j.job_id} · {j.failed_stage || j.stage}</p>
+              <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {Object.entries(j.timings || {}).filter(([,v]) => Number.isFinite(v)).map(([key,v]) => <div key={key} className="rounded border border-slate-800 p-2"><span className="block text-slate-400">{key.replace(/_sec$/, '').replaceAll('_', ' ')}</span><strong>{v.toFixed(2)}s</strong></div>)}
+              </div>
+              <p className="mt-2 text-slate-400">Parallel agent and nested operation durations overlap; do not add all timings together.</p>
+            </div>
+          ))}
+        </details>
       )}
 
       {/* Error Message with Controlled Retry */}
@@ -1035,7 +1055,7 @@ export default function DebateArena({
                   </div>;
                 })}
               </div>
-              {!!debate.quantitative_validation.reasons?.length && <ul className="mt-3 space-y-1 text-xs text-amber-800">{debate.quantitative_validation.reasons.map((r,i) => <li key={i}>• {r}</li>)}</ul>}
+              {!!debate.quantitative_validation.reasons?.length && <ul className="mt-3 space-y-1 text-xs font-medium text-amber-800">{debate.quantitative_validation.reasons.map((r,i) => <li key={i}>• {r}</li>)}</ul>}
               {debate.quantitative_validation.option && <div className="mt-3 text-xs text-slate-300">One-lot preview · Spread {debate.quantitative_validation.option.metrics?.spread_pct ?? 'N/A'}% · Net reward/risk {debate.quantitative_validation.option.metrics?.net_rr ?? 'N/A'} · Model delta {debate.quantitative_validation.option.greeks_estimate?.delta ?? 'N/A'}</div>}
               {debate.execution_validation && <div className="mt-2 text-xs text-slate-300">Execution recheck · {debate.execution_validation.eligible ? 'Passed' : 'Blocked'} · Net reward/risk {debate.execution_validation.metrics?.net_rr ?? 'N/A'}</div>}
               <p className="mt-3 text-xs text-slate-400">Rule-based validation is not a probability or guarantee of profit. Old debates remain unchanged.</p>

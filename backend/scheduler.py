@@ -28,13 +28,13 @@ from sqlalchemy import select, update
 from config import require_active_index, get_session_bounds, normalize_index_symbol, settings, is_trading_day
 from database import AppKVModel, async_session_factory
 from debate_engine import debate_engine
+from debate_runtime import DEBATE_TIMEOUT_SECONDS
 from paper_engine import paper_engine
 
 logger = logging.getLogger("debate_scheduler")
 IST = ZoneInfo("Asia/Kolkata")
 
 SLOT_DELAY_SECONDS = 8          # run shortly after the candle closes
-DEBATE_TIMEOUT_SECONDS = 120.0
 EXEC_TIMEOUT_SECONDS = 30.0
 MIN_CONFIDENCE_PCT = 70
 NO_NEW_ENTRY_AFTER = (15, 0)
@@ -86,6 +86,7 @@ class DebateScheduler:
         self.last_error: Optional[str] = None
         self.status_text: str = "Standby"
         self._is_debating: bool = False
+        self.last_job_id: Optional[str] = None
 
         self._task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
@@ -94,6 +95,7 @@ class DebateScheduler:
     def get_status(self, viewer_id: Optional[int] = None) -> dict:
         now = datetime.now(IST)
         mine = (not self.is_running) or self.user_id == viewer_id
+        job = debate_engine.get_debate_job(self.last_job_id, user_id=self.user_id) if self.user_id == viewer_id and self.last_job_id else None
         return {
             "is_running": self.is_running and mine,
             "owned_by_other": self.is_running and not mine,
@@ -112,6 +114,7 @@ class DebateScheduler:
             "is_debating": self._is_debating,
             "market_open": is_market_open(now),
             "server_time": now.isoformat(),
+            "debate_job": {k: job.get(k) for k in ("job_id", "status", "stage", "elapsed_sec", "timings", "failed_stage")} if job else None,
         }
 
     # ── Persistence ──────────────────────────────────────────────────────
@@ -230,6 +233,7 @@ class DebateScheduler:
                 pass
         self._task = None
         self._is_debating = False
+        self.last_job_id = None
 
     # ── Scheduling helpers ───────────────────────────────────────────────
     def _market_ok(self, now: datetime) -> bool:
@@ -334,25 +338,25 @@ class DebateScheduler:
         now = datetime.now(IST)
         claimed = False
         try:
-            if settings.CLOUD_PRODUCTION:
-                from angel_service import angel_service
-                try: await angel_service.ready_market_frames(self.symbol)
-                except ValueError as exc:
-                    self.last_error=str(exc)
-                    self.status_text="Skipped: historical market data not ready"
-                    self._transient_retries=0
-                    return
             if not await self._claim_slot(now):
                 self.status_text = "Slot already claimed (restart/duplicate guard)"
                 logger.info("Skipped duplicate scheduler slot for user=%s symbol=%s", self.user_id, self.symbol)
                 return
             claimed = True
             logger.info("Scheduled debate for %s ...", self.symbol)
-            session = await asyncio.wait_for(
-                debate_engine.run_debate(symbol=self.symbol, user_id=self.user_id), timeout=DEBATE_TIMEOUT_SECONDS
-            )
+            job = await debate_engine.start_debate_job(symbol=self.symbol, user_id=self.user_id, source="scheduled")
+            self.last_job_id = job["job_id"]
+            session = await debate_engine.wait_debate_job(job["job_id"], user_id=self.user_id)
+            # Attaching to a manual analysis must not authorize automatic execution.
+            scheduled_job = job.get("source") == "scheduled"
             self.last_run = datetime.now(IST).isoformat()
             self.last_session_id = session.id
+            sources = [getattr(getattr(session, role, None), "analysis_source", "unknown") for role in ("bull", "bear", "judge")]
+            if any(source != "gemini" for source in sources):
+                self.last_error = "Saved analysis contains non-Gemini fallback; automatic trade blocked."
+                self.status_text = "Degraded analysis saved (not a successful AI debate)"
+                self._transient_retries = 0
+                return
             self.run_count += 1
             self.last_error = None
             self._transient_retries = 0
@@ -360,7 +364,7 @@ class DebateScheduler:
             verdict = (session.judge.verdict or "").upper()
             if verdict == "NO_TRADE":
                 self.status_text = "Last verdict: NO TRADE"
-            elif self.auto_execute:
+            elif self.auto_execute and scheduled_job:
                 await self._maybe_execute(session)
             else:
                 self.status_text = f"Last verdict: {verdict} (auto-execute off)"
@@ -378,7 +382,9 @@ class DebateScheduler:
             if claimed:
                 await self._release_slot(now)
             self.last_error = f"{type(exc).__name__}: {exc}"
-            if getattr(self, "_transient_retries", 0) < 1 and self.is_running and self._market_ok(now):
+            # Market readiness and quota errors should wait for the next scheduled slot, not hammer providers.
+            retryable = not isinstance(exc, ValueError) or not any(word in str(exc).lower() for word in ("candle", "history", "historical", "quota", "cooldown", "timed out", "market", "spot", "option chain"))
+            if retryable and getattr(self, "_transient_retries", 0) < 1 and self.is_running and self._market_ok(now):
                 self._transient_retries = getattr(self, "_transient_retries", 0) + 1
                 self.next_run = (datetime.now(IST) + timedelta(seconds=20)).isoformat()
                 self.status_text = "Transient failure - retrying in 20s"

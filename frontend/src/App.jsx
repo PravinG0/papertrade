@@ -729,7 +729,7 @@ export default function App() {
         </section>
 
         <section id="terminal-panel-chat" role="tabpanel" aria-labelledby="terminal-tab-chat" hidden={activeTab !== 'terminal' || terminalTab !== 'chat'} className="max-w-7xl mx-auto">
-          {feedInfo.autoEnabled === false && <div role="status" className="mb-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">V6 automatic execution paused pending broker and database verification. AI debates remain available.</div>}
+          {feedInfo.autoEnabled === false && <div role="status" className="mb-3 rounded-xl border p-3 text-sm status-warning-readable">V6 automatic execution paused pending broker and database verification. AI debates remain available.</div>}
           <DebateArena key={user?.id || 'guest'} selectedIndex={selectedIndex} onSelectIndex={(idx) => { setSelectedIndex(idx); setSelectedContract(null); }}
             autoExecutionAllowed={Boolean(feedInfo.autoEnabled)}
             onExecuteTrade={handleExecuteDebateTrade} onOpenHistory={openDebateHistory} onOpenChat={() => openTerminal('chat')}

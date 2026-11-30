@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 from config import automatic_execution_verified
-from gemini_gateway import can_use_model, generate as generate_gemini
+from gemini_gateway import can_use_model, generate as generate_gemini, check_debate_quota
+from debate_runtime import bounded, parallel_agents, debate_context, ROLE_TIMEOUT_SECONDS, ATTEMPT_TIMEOUT_SECONDS, DEBATE_TIMEOUT_SECONDS
 import asyncio
 import json
 import logging
 import math
 import uuid
+import time
 from datetime import datetime, timedelta
 from collections import Counter
 from adaptive_memory import number, parse_time, prompt_with_memory
@@ -126,13 +128,16 @@ async def gemini_json(role, context, memory):
             'Return integer confidence 1..10, thesis, arguments (nonempty array of strings). Acknowledge conflicting evidence.')
     client=genai.Client(api_key=settings.GEMINI_API_KEY)
     try:
+        role_deadline=time.monotonic()+31
         for idx, model in enumerate(gemini_models_for_role(role)):
-            if not await can_use_model(model):
-                continue
             try:
-                response=await asyncio.wait_for(generate_gemini(client,is_fallback=(idx > 0),model=model,
-                    contents=json.dumps(context,allow_nan=False),config=types.GenerateContentConfig(
-                        system_instruction=prompt_with_memory(base,memory),response_mime_type='application/json',temperature=.2)),20)
+                if role_deadline-time.monotonic()<3: break
+                if not await bounded(lambda: can_use_model(model),3,name=f"{role.lower()}_eligibility_sec"): continue
+                remaining=role_deadline-time.monotonic()
+                if remaining<3: break
+                response=await bounded(lambda: generate_gemini(client,is_fallback=(idx > 0),model=model,
+                    contents=json.dumps(context,allow_nan=False,separators=(",",":")),config=types.GenerateContentConfig(
+                        system_instruction=prompt_with_memory(base,memory),response_mime_type='application/json',temperature=.2,max_output_tokens=3072 if role=="Judge" else 2048)),min(ATTEMPT_TIMEOUT_SECONDS,remaining),name=f"{role.lower()}_{'fallback' if idx else 'primary'}_sec")
                 result=json.loads(response.text)
                 if not isinstance(result,dict):
                     raise ValueError('Invalid JSON object')
@@ -198,8 +203,10 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
         research=await read(ledger_key(user_id,ledger),_empty_mcx_ledger)
         memory[ledger+'_hypothetical']=memory_summary(research.get('trades',[]),now)
     mem='### MCX EPISODIC MEMORY — measured paper and separately labelled research outcomes\n'+json.dumps(memory)
-    bull,bear=await asyncio.gather(agent('Bull',snap,mem),agent('Bear',snap,mem))
-    judge=await agent('Judge',{'market':snap,'bull':bull,'bear':bear},mem)
+    if agent is gemini_json:
+        await bounded(check_debate_quota,6,name="quota_preflight_sec")
+    bull,bear=await parallel_agents(lambda: agent('Bull',snap,mem),lambda: agent('Bear',snap,mem))
+    judge=await bounded(lambda: agent('Judge',{'market':snap,'bull':bull,'bear':bear},mem),ROLE_TIMEOUT_SECONDS,name="judge_sec")
     verdict,confidence,strike,entry,sl,target=validated_verdict(judge)
     quant=validate_direction(snap,verdict,confidence)
     if not mapped:
@@ -306,7 +313,11 @@ async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
     if not cfg: raise ValueError('MCX debate already in progress or not due')
     result=None;error=None
     try:
-        result=await asyncio.wait_for(build_debate(uid,future or cfg['future'],expiry or cfg['expiry']),150)
+        timings={}
+        started=time.monotonic()
+        with debate_context(timings):
+            result=await asyncio.wait_for(build_debate(uid,future or cfg['future'],expiry or cfg['expiry']),DEBATE_TIMEOUT_SECONDS)
+        result['timings']={**timings,'analysis_total_sec':round(time.monotonic()-started,3)}
         result['execution']={'status':'NOT_EXECUTED'}
         if settings.MCX_SHADOW_ENABLED or (scheduled and cfg['auto_execute'] and (settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())):
             try:

@@ -61,3 +61,9 @@
 - Audit fix: rebound `self._series_lock` inside `AngelService._ensure_loop()`.
 - **Full verification (`2026-11-30`):** `476 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed, 0 failed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules, `dist/assets/index-CvuK8P71.js`), `python3 -m compileall -q backend`, `git diff --check`.
 - Live production historical readiness and authenticated NIFTY/MCX debates to be verified post-deploy on Render & Vercel.
+
+## Unified debate performance, quota preflight & UI contrast (`6449a82` → current)
+
+- Integrated `TradeLab_Debate_Performance_UI_Updated` (backup `backup-pre-perf-ui`, tag `rollback-6449a82`): unified manual/scheduled NIFTY job manager (`debate_runtime.py`), bounded stage/agent deadlines, combined-role quota preflight & stable-ID token reconciliation (`gemini_gateway.py`), candle cache persistence outside `_series_lock` (`angel_service.py`), MCX 120s deadline & preflight (`mcx_ai.py`), and semantic UI contrast fixes (`index.css`, `DebateArena.jsx`, `McxDebatePanel.jsx`).
+- **Full verification (`2026-11-30`):** `487 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed, 0 failed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules, `dist/assets/index-AFNtCMSE.js`), `python3 -m compileall -q backend`, `git diff --check`.
+- Authenticated live production timings, genuine Gemini agent `analysis_source` verification, and scheduled cycles to be verified post-deploy on Render & Vercel.

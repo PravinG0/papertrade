@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Optional
 
 from google import genai
@@ -30,6 +31,7 @@ from debate_schemas import (
 )
 
 from gemini_gateway import can_use_model, generate as generate_gemini
+from debate_runtime import bounded, ATTEMPT_TIMEOUT_SECONDS
 
 logger = logging.getLogger("judge_agent")
 
@@ -49,7 +51,7 @@ You are evaluating an adversarial debate between a BULL strategist (advocating C
    - "NO_TRADE" when market is choppy, within CPR range, conflicting indicators, or balanced conviction.
 
 ## Output Requirements
-Return ONLY a valid JSON object matching this schema (no markdown fences, no text outside JSON):
+Use only supplied evidence; acknowledge missing or contradictory metrics. Keep each argument to one short sentence and avoid repetition. Return ONLY a valid JSON object matching this schema (no markdown fences, no text outside JSON):
 {
   "verdict": "BUY CE" | "BUY PE" | "NO_TRADE",
   "confidence": <integer between 1 and 10 reflecting judge conviction>,
@@ -88,18 +90,24 @@ class JudgeAgent:
     ) -> JudgeAgentOutput:
         """Arbitrate between Bull and Bear, applying institutional risk guardrails."""
         user_prompt = self._build_prompt(snapshot, bull, bear)
-        user_prompt += "\nIndependent completed-bar multi-timeframe data (UNKNOWN means unavailable; do not invent). Regime: " + snapshot.market_regime + "; frames: " + json.dumps(snapshot.timeframes)
+        user_prompt += "\nIndependent completed-bar multi-timeframe data (UNKNOWN means unavailable; do not invent). Regime: " + snapshot.market_regime + "; frames: " + json.dumps(snapshot.timeframes, separators=(",", ":"))
         user_prompt += f"\nSession open: {snapshot.day_open}; session price reference: {snapshot.session_reference}. If not VWAP, do not call it true VWAP."
 
         models_to_try = gemini_models_for_role("judge")
 
         if self._client:
+            role_deadline = time.monotonic() + 31.0
             for idx, model_name in enumerate(models_to_try):
-                if not await can_use_model(model_name):
-                    continue
                 try:
-                    response = await asyncio.wait_for(
-                        generate_gemini(self._client,
+                    if role_deadline - time.monotonic() < 3:
+                        break
+                    if not await bounded(lambda: can_use_model(model_name), 3, name="judge_eligibility_sec"):
+                        continue
+                    remaining = role_deadline - time.monotonic()
+                    if remaining < 3:
+                        break
+                    response = await bounded(
+                        lambda: generate_gemini(self._client,
                             is_fallback=(idx > 0),
                             model=model_name,
                             contents=user_prompt,
@@ -107,9 +115,11 @@ class JudgeAgent:
                                 system_instruction=prompt_with_memory(_JUDGE_SYSTEM_PROMPT, memory),
                                 response_mime_type="application/json",
                                 temperature=0.2,
+                                max_output_tokens=3072,
                             ),
                         ),
-                        timeout=20.0,
+                        min(ATTEMPT_TIMEOUT_SECONDS, remaining),
+                        name=f"judge_{'fallback' if idx else 'primary'}_sec",
                     )
                     raw_text = response.text.strip()
                     if raw_text.startswith("```"):
@@ -119,11 +129,13 @@ class JudgeAgent:
                         raw_text = raw_text.strip()
 
                     data = json.loads(raw_text)
+                    if not isinstance(data, dict) or data.get("verdict") not in ("BUY CE", "BUY PE", "NO_TRADE") or type(data.get("confidence")) is not int or not 1 <= data["confidence"] <= 10 or not isinstance(data.get("reasoning"), str) or not data["reasoning"].strip():
+                        raise ValueError("Incomplete structured Gemini Judge response")
                     output = self._parse_and_guardrail(data, snapshot)
                     logger.info("JudgeAgent rendered verdict: %s (model=%s)", output.verdict, model_name)
                     return output.model_copy(update={"analysis_source": "gemini"})
                 except Exception as exc:
-                    logger.warning("JudgeAgent attempt with %s failed: %s", model_name, exc)
+                    logger.warning("JudgeAgent attempt with %s failed: %s", model_name, type(exc).__name__)
                     continue
 
         # Fallback when LLM is unavailable

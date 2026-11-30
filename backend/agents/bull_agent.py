@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Optional
 
 from google import genai
@@ -21,12 +22,13 @@ from adaptive_memory import prompt_with_memory
 from debate_schemas import BullAgentOutput, MarketSnapshot
 
 from gemini_gateway import can_use_model, generate as generate_gemini
+from debate_runtime import bounded, ATTEMPT_TIMEOUT_SECONDS
 
 logger = logging.getLogger("bull_agent")
 
 _BULL_SYSTEM_PROMPT = """\
 You are an elite institutional BULLISH options strategist and derivatives quantitative analyst specialising in NIFTY 50 and BANK NIFTY index options.
-Your mandate is to build the MOST EXHAUSTIVE, multi-dimensional BULLISH case for buying an At-The-Money (ATM) or near-ATM Call (CE) option.
+Your mandate is to build the concise, evidence-based multi-dimensional BULLISH case for buying an At-The-Money (ATM) or near-ATM Call (CE) option.
 
 ## Comprehensive Multi-Dimensional Analysis Framework
 You must debate and analyse across technical, structural, and derivatives angles:
@@ -48,7 +50,7 @@ You must debate and analyse across technical, structural, and derivatives angles
    - Low/moderate India VIX providing reasonable entry premiums and asymmetric upside.
 
 ## Output Requirements
-Return ONLY a valid JSON object matching this schema (no markdown fences, no text outside JSON):
+Use only supplied evidence; acknowledge missing or contradictory metrics. Keep each argument to one short sentence and avoid repetition. Return ONLY a valid JSON object matching this schema (no markdown fences, no text outside JSON):
 {
   "confidence": <integer between 1 and 10 reflecting conviction>,
   "strike": <float - exact strike price recommendation, e.g. 24500.0>,
@@ -84,18 +86,24 @@ class BullAgent:
     async def analyze(self, snapshot: MarketSnapshot, memory: str = "") -> BullAgentOutput:
         """Run bull analysis and return structured BullAgentOutput."""
         user_prompt = self._build_prompt(snapshot)
-        user_prompt += "\nIndependent completed-bar multi-timeframe data (UNKNOWN means unavailable; do not invent). Regime: " + snapshot.market_regime + "; frames: " + json.dumps(snapshot.timeframes)
+        user_prompt += "\nIndependent completed-bar multi-timeframe data (UNKNOWN means unavailable; do not invent). Regime: " + snapshot.market_regime + "; frames: " + json.dumps(snapshot.timeframes, separators=(",", ":"))
         user_prompt += f"\nSession open: {snapshot.day_open}; session price reference: {snapshot.session_reference}. If not VWAP, do not call it true VWAP."
 
         models_to_try = gemini_models_for_role("bull")
 
         if self._client:
+            role_deadline = time.monotonic() + 31.0
             for idx, model_name in enumerate(models_to_try):
-                if not await can_use_model(model_name):
-                    continue
                 try:
-                    response = await asyncio.wait_for(
-                        generate_gemini(self._client,
+                    if role_deadline - time.monotonic() < 3:
+                        break
+                    if not await bounded(lambda: can_use_model(model_name), 3, name="bull_eligibility_sec"):
+                        continue
+                    remaining = role_deadline - time.monotonic()
+                    if remaining < 3:
+                        break
+                    response = await bounded(
+                        lambda: generate_gemini(self._client,
                             is_fallback=(idx > 0),
                             model=model_name,
                             contents=user_prompt,
@@ -103,9 +111,11 @@ class BullAgent:
                                 system_instruction=prompt_with_memory(_BULL_SYSTEM_PROMPT, memory),
                                 response_mime_type="application/json",
                                 temperature=0.2,
+                                max_output_tokens=2048,
                             ),
                         ),
-                        timeout=20.0,
+                        min(ATTEMPT_TIMEOUT_SECONDS, remaining),
+                        name=f"bull_{'fallback' if idx else 'primary'}_sec",
                     )
                     raw_text = response.text.strip()
                     if raw_text.startswith("```"):
@@ -115,12 +125,16 @@ class BullAgent:
                         raw_text = raw_text.strip()
 
                     data = json.loads(raw_text)
-                    strike_val = float(data.get("strike") or snapshot.atm_strike)
+                    if not isinstance(data, dict) or type(data.get("confidence")) is not int or not isinstance(data.get("thesis"), str) or not data["thesis"].strip() or not isinstance(data.get("arguments"), list) or not data["arguments"] or not all(isinstance(arg, str) and arg.strip() for arg in data["arguments"]):
+                        raise ValueError("Incomplete structured Gemini agent response")
+                    strike_val = float(data["strike"])
+                    if not 0 < strike_val < float("inf"):
+                        raise ValueError("Invalid Gemini strike")
                     output = BullAgentOutput(
                         bias="BULLISH",
-                        confidence=int(data.get("confidence", 7)),
+                        confidence=data["confidence"],
                         strike=strike_val,
-                        thesis=str(data.get("thesis") or "Bullish trend continuation favored."),
+                        thesis=data["thesis"],
                         arguments=list(data.get("arguments") or []),
                         recommended_strike=f"{int(strike_val)}CE",
                         key_levels=dict(data.get("key_levels") or {}),
@@ -128,7 +142,7 @@ class BullAgent:
                     logger.info("BullAgent generated output with %s: confidence=%d, strike=%.1f", model_name, output.confidence, output.strike)
                     return output.model_copy(update={"analysis_source": "gemini"})
                 except Exception as exc:
-                    logger.warning("BullAgent attempt with %s failed: %s", model_name, exc)
+                    logger.warning("BullAgent attempt with %s failed: %s", model_name, type(exc).__name__)
                     continue
 
         # Fallback when LLM is unavailable

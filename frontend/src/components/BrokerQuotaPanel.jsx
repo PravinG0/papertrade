@@ -27,7 +27,7 @@ export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
         }
         if (geminiRes.status === 'fulfilled') {
           setGemini(geminiRes.value.data);
-        }
+        } else { setGemini(null); }
         if (readyRes.status === 'fulfilled') {
           setReadiness(readyRes.value.data);
         } else { setReadiness(null); }
@@ -45,7 +45,7 @@ export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
     <details className="mb-3 rounded-xl bg-white border border-slate-200 p-3" onToggle={e => setOpen(e.currentTarget.open)}>
       <summary className="cursor-pointer text-sm font-semibold text-ink">Angel One &amp; Gemini API usage &amp; cooldowns</summary>
       {open && (
-        <div className="pt-3 space-y-4 text-xs text-slate-600">
+        <div className="pt-3 space-y-4 text-xs readiness-readable">
           <div>
             <p className="mb-1.5">Rolling TradeLab broker request attempts / configured safety ceilings. Other applications using the broker account are not counted.</p>
             {error ? (

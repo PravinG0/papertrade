@@ -1448,9 +1448,9 @@ async def run_debate_endpoint(
     """Trigger live multi-agent AI debate (Bull vs Bear vs Judge) for NIFTY or BANKNIFTY."""
     target_symbol = active_index_or_400(symbol or (req.symbol if req else "NIFTY"))
     try:
-        session = await debate_engine.run_debate(
-            target_symbol, user_id=current_user.id if current_user else None
-        )
+        uid = current_user.id if current_user else None
+        job = await debate_engine.start_debate_job(target_symbol, user_id=uid)
+        session = await debate_engine.wait_debate_job(job["job_id"], user_id=uid)
         return session
     except ValueError as exc:
         logger.warning("Debate skipped/unavailable for %s: %s", target_symbol, exc)
