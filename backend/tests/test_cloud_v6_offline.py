@@ -146,6 +146,7 @@ async def test_closed_market_indices_display_real_close_while_spot_price_rejects
     svc = AngelService()
     monkeypatch.setattr(svc, "is_configured", lambda: True)
     monkeypatch.setattr(svc, "_nse_is_open", lambda now_dt=None: False)
+    monkeypatch.setattr(svc, "_exchange_is_open", lambda ex, now_dt=None: False)
     svc.stream.enabled = False
 
     closed_ts = (datetime.now(tz=IST) - timedelta(hours=6)).strftime("%d-%b-%Y %H:%M:%S")
@@ -191,6 +192,7 @@ async def test_closed_market_caches_quotes_to_avoid_quota_burn(monkeypatch):
     svc = AngelService()
     monkeypatch.setattr(svc, "is_configured", lambda: True)
     monkeypatch.setattr(svc, "_nse_is_open", lambda now_dt=None: False)
+    monkeypatch.setattr(svc, "_exchange_is_open", lambda ex, now_dt=None: False)
     svc.stream.enabled = False
 
     closed_ts = (datetime.now(tz=IST) - timedelta(hours=6)).strftime("%d-%b-%Y %H:%M:%S")

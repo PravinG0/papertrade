@@ -121,8 +121,13 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
   if (!snapshot) return null;
 
   const dataStatus = String(snapshot.data_status || 'unknown').toLowerCase();
+  const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const tsStr = String(debateTimestamp || snapshot.timestamp || '');
+  const isHistoricalSession = Boolean(isArchived || (tsStr && !tsStr.startsWith(todayIst)));
+  const effectiveStatus = dataStatus === 'live' && isHistoricalSession ? 'historical_live' : dataStatus;
   const statusStyles = {
     live: 'bg-emerald-950 text-emerald-300 border-emerald-700/60',
+    historical_live: 'bg-slate-900 text-slate-300 border-slate-700/60',
     cached: 'bg-cyan-950 text-cyan-300 border-cyan-700/60',
     stale: 'bg-amber-950 text-amber-300 border-amber-700/60',
     simulated: 'bg-purple-950 text-purple-300 border-purple-700/60',
@@ -131,18 +136,19 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
   };
   const statusLabel = {
     live: 'LIVE DATA',
+    historical_live: 'RECORDED LIVE',
     cached: 'CACHED DATA',
     stale: 'STALE DATA',
     simulated: 'SIMULATED',
     unavailable: 'UNAVAILABLE',
     unknown: 'SNAPSHOT',
-  }[dataStatus] || dataStatus.toUpperCase();
+  }[effectiveStatus] || dataStatus.toUpperCase();
 
   return (
     <div className="bg-[#f4f6fa]/90 border border-slate-800/90 rounded-xl p-3 text-xs space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-800/70">
         <div className="flex flex-wrap items-center gap-2">
-          <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${statusStyles[dataStatus] || statusStyles.unknown}`}>
+          <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${statusStyles[effectiveStatus] || statusStyles.unknown}`}>
             {statusLabel}
           </span>
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${
@@ -260,6 +266,7 @@ function OutcomeBadge({ sess }) {
 export default function DebateArena({
   selectedIndex = 'NIFTY',
   onSelectIndex = () => {},
+  autoExecutionAllowed = false,
   onExecuteTrade = null,
   onTradeChanged = () => {},
   onOpenHistory = () => {},
@@ -721,19 +728,22 @@ export default function DebateArena({
             )}
 
             {/* Auto-Execute Toggle */}
-            <label className="flex items-center gap-2 cursor-pointer select-none bg-slate-950 border border-slate-800 hover:border-slate-700 rounded-xl px-3 py-1.5 transition-colors">
+            <label
+              className={`flex items-center gap-2 select-none bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 transition-colors ${autoExecutionAllowed ? 'cursor-pointer hover:border-slate-700' : 'opacity-70 cursor-not-allowed'}`}
+              title={autoExecutionAllowed ? 'Automatically execute Judge trades when confidence >= 70%' : 'Disabled in production pending live verification'}
+            >
               <input
                 type="checkbox"
-                checked={autoExecute}
+                checked={autoExecutionAllowed && autoExecute}
                 onChange={handleAutoExecuteToggle}
-                disabled={schedulerLoading}
-                className="w-3.5 h-3.5 rounded text-amber-500 focus:ring-0 focus:ring-offset-0 bg-slate-900 border-slate-700 cursor-pointer accent-amber-500"
+                disabled={schedulerLoading || !autoExecutionAllowed}
+                className="w-3.5 h-3.5 rounded text-amber-500 focus:ring-0 focus:ring-offset-0 bg-slate-900 border-slate-700 cursor-pointer accent-amber-500 disabled:cursor-not-allowed"
               />
               <span className="text-xs text-slate-300 font-medium whitespace-nowrap">
                 Auto-Execute Judge Trades
               </span>
               <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-bold font-mono">
-                Confidence ≥ 70%
+                {autoExecutionAllowed ? 'Confidence ≥ 70%' : 'Disabled'}
               </span>
             </label>
 

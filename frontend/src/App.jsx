@@ -61,14 +61,15 @@ export default function App() {
   // Market indices
   const [indices, setIndices] = useState({});
 
-  // Portfolio & Trading State
+  // Portfolio & Trading State (null until fetched so UI never flashes fake ₹10,00,000)
   const [portfolio, setPortfolio] = useState({
-    capital: 1000000,
-    initial_capital: 1000000,
-    realized_pnl: 0,
-    unrealized_pnl: 0,
-    margin_used: 0,
-    available_margin: 1000000,
+    loaded: false,
+    capital: null,
+    initial_capital: null,
+    realized_pnl: null,
+    unrealized_pnl: null,
+    margin_used: null,
+    available_margin: null,
   });
   const [positions, setPositions] = useState([]);
   const [closedPositions, setClosedPositions] = useState([]);
@@ -196,7 +197,7 @@ export default function App() {
       if (tradingToken.current !== token) return;
       const data = res.data || {};
       if (data.portfolio) {
-        setPortfolio(data.portfolio);
+        setPortfolio({ ...data.portfolio, loaded: true });
       }
       if (Array.isArray(data.positions)) {
         setPositions(data.positions);
@@ -221,7 +222,7 @@ export default function App() {
 
   // Re-sync portfolio & trade history when user logs in or out
   useEffect(() => {
-    setPortfolio({ capital: 1000000, initial_capital: 1000000, realized_pnl: 0, unrealized_pnl: 0, margin_used: 0, available_margin: 1000000 });
+    setPortfolio({ loaded: false, capital: null, initial_capital: null, realized_pnl: null, unrealized_pnl: null, margin_used: null, available_margin: null });
     setPositions([]);
     setClosedPositions([]);
     setAllTrades([]);
@@ -634,27 +635,6 @@ export default function App() {
                 userId={user?.id ?? null}
                 onOpenOrder={handleOpenOrder}
                 onSelectContract={(contract) => setSelectedContract(contract)}
-                onExecuteBasket={async (legs) => {
-                  try {
-                    for (const leg of legs) {
-                      await handlePlaceOrder({
-                        symbol: `${selectedIndex}${leg.strike}${leg.option_type}`,
-                        underlying: selectedIndex,
-                        expiry: leg.expiry || null,
-                        strike: Number(leg.strike),
-                        option_type: leg.option_type,
-                        side: leg.side,
-                        order_type: 'MARKET',
-                        lots: Number(leg.lots || 1),
-                        current_ltp: Number(leg.price || 100),
-                        price: Number(leg.price || 100),
-                      });
-                    }
-                    showToast(`Basket executed successfully (${legs.length} legs)!`, 'success');
-                  } catch (e) {
-                    showToast(`Basket execution failed: ${e.message}`, 'error');
-                  }
-                }}
               />
             </div>
 
@@ -665,6 +645,8 @@ export default function App() {
                 <TradingChart
                   selectedIndex={selectedIndex}
                   contract={selectedContract}
+                  spotPrice={spotPrice}
+                  marketOpen={feedInfo.marketOpen}
                   onClearContract={() => setSelectedContract(null)}
                   onSelectIndex={(idx) => {
                     setSelectedIndex(idx);
@@ -749,6 +731,7 @@ export default function App() {
         <section id="terminal-panel-chat" role="tabpanel" aria-labelledby="terminal-tab-chat" hidden={activeTab !== 'terminal' || terminalTab !== 'chat'} className="max-w-7xl mx-auto">
           {feedInfo.autoEnabled === false && <div role="status" className="mb-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">V6 automatic execution paused pending broker and database verification. AI debates remain available.</div>}
           <DebateArena key={user?.id || 'guest'} selectedIndex={selectedIndex} onSelectIndex={(idx) => { setSelectedIndex(idx); setSelectedContract(null); }}
+            autoExecutionAllowed={Boolean(feedInfo.autoEnabled)}
             onExecuteTrade={handleExecuteDebateTrade} onOpenHistory={openDebateHistory} onOpenChat={() => openTerminal('chat')}
             historyVisible={activeTab === 'terminal' && terminalTab === 'history' && historyView === 'debates'}
             onTradeChanged={(msg) => { if (msg) showToast(msg, 'success'); syncTradingState(); }} />

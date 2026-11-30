@@ -196,7 +196,8 @@ class AngelService:
             if not force_refresh and self._jwt_token and now < self._token_expiry_epoch:
                 return True
 
-            if now - self._last_auth_attempt < self._auth_cooldown:
+            cooldown = 10.0 if force_refresh else self._auth_cooldown
+            if now - self._last_auth_attempt < cooldown:
                 logger.debug("Authentication cooldown active, skipping attempt.")
                 return bool(self._jwt_token and now < self._token_expiry_epoch)
 
@@ -295,8 +296,9 @@ class AngelService:
                 if data.get("status") is not True:
                     code = str(data.get("errorcode") or "")
                     logger.warning("Quote API error %s: %s", code, data.get("message"))
-                    if code in ("AG8001", "AG8002", "AG8003"):  # token invalid / expired
+                    if code in ("AG8001", "AG8002", "AG8003") or "invalid token" in str(data.get("message") or "").lower():  # token invalid / expired
                         self._token_expiry_epoch = 0.0
+                        self._jwt_token = None
                     return {}
                 out: dict[str, dict[str, Any]] = {}
                 now = time.time()
@@ -952,7 +954,12 @@ class AngelService:
                     last_reason = f"Angel One historical error ({last_code}): {err_msg}"
                     logger.warning("SmartAPI historical rejected for %s: code=%s msg=%s", sym_norm, last_code, err_msg)
 
-                    if err_code in ("AG8001", "AG8002", "AG8003"):
+                    msg_lower = err_msg.lower()
+                    if (
+                        err_code in ("AG8001", "AG8002", "AG8003")
+                        or "invalid token" in msg_lower
+                        or ("token" in msg_lower and "expired" in msg_lower)
+                    ):
                         self._token_expiry_epoch = 0.0
                         self._jwt_token = None
                         if await self.authenticate(force_refresh=True) and attempt < max_attempts - 1:

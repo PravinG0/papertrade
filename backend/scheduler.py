@@ -278,14 +278,21 @@ class DebateScheduler:
         finally:
             self._is_debating = False
 
+    def _slot_key(self) -> str:
+        return f"scheduler-slot:{self.user_id}:{self.symbol}"
+
+    @staticmethod
+    def _slot_value(now: datetime, interval_minutes: int) -> str:
+        iv = max(1, int(interval_minutes))
+        slot_minute = now.minute - (now.minute % iv)
+        return f"{now.strftime('%Y-%m-%d %H')}:{slot_minute:02d}:{iv}"
+
     async def _claim_slot(self, now: datetime) -> bool:
         """Atomically claim this user's interval slot in app_kv to prevent duplicate runs on restart."""
         if self.user_id is None:
             return True
-        iv = max(1, int(self.interval_minutes))
-        slot_minute = now.minute - (now.minute % iv)
-        slot_val = f"{now.strftime('%Y-%m-%d %H')}:{slot_minute:02d}:{iv}"
-        slot_key = f"scheduler-slot:{self.user_id}:{self.symbol}"
+        slot_val = self._slot_value(now, self.interval_minutes)
+        slot_key = self._slot_key()
         try:
             async with async_session_factory() as session:
                 await session.execute(
@@ -304,15 +311,32 @@ class DebateScheduler:
             logger.warning("Could not verify scheduler slot lease (%s); skipping duplicate guard failure cleanly.", exc)
             return False
 
+    async def _release_slot(self, now: datetime) -> None:
+        """Release the slot if the debate failed or timed out so retries are not blocked."""
+        if self.user_id is None:
+            return
+        slot_val = self._slot_value(now, self.interval_minutes)
+        slot_key = self._slot_key()
+        try:
+            async with async_session_factory() as session:
+                row = await session.get(AppKVModel, slot_key)
+                if row is not None and row.value == slot_val:
+                    row.value = ""
+                    await session.commit()
+        except Exception as exc:
+            logger.warning("Could not release failed scheduler slot (%s).", exc)
+
     async def _run_cycle(self) -> None:
         self._is_debating = True
         self.status_text = "Agents deliberating..."
+        now = datetime.now(IST)
+        claimed = False
         try:
-            now = datetime.now(IST)
             if not await self._claim_slot(now):
                 self.status_text = "Slot already claimed (restart/duplicate guard)"
                 logger.info("Skipped duplicate scheduler slot for user=%s symbol=%s", self.user_id, self.symbol)
                 return
+            claimed = True
             logger.info("Scheduled debate for %s ...", self.symbol)
             session = await asyncio.wait_for(
                 debate_engine.run_debate(symbol=self.symbol, user_id=self.user_id), timeout=DEBATE_TIMEOUT_SECONDS
@@ -330,12 +354,18 @@ class DebateScheduler:
             else:
                 self.status_text = f"Last verdict: {verdict} (auto-execute off)"
         except asyncio.CancelledError:
+            if claimed:
+                await self._release_slot(now)
             raise
         except asyncio.TimeoutError:
+            if claimed:
+                await self._release_slot(now)
             self.last_error = f"Debate timed out after {int(DEBATE_TIMEOUT_SECONDS)}s"
             self.status_text = "Last run timed out - retrying next slot"
             logger.warning(self.last_error)
         except Exception as exc:
+            if claimed:
+                await self._release_slot(now)
             self.last_error = f"{type(exc).__name__}: {exc}"
             self.status_text = "Last run failed - retrying next slot"
             logger.error("Scheduled debate cycle failed: %s", exc, exc_info=True)

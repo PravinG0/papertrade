@@ -248,9 +248,14 @@ async def test_cache_expiration_and_incremental_merge():
     assert svc._candle_ttl("ONE_DAY") == 1800.0
 
     rows = _make_smartapi_rows(25, 25000.0)
+    # Keep last bar >=10m in the past when market is open so next_dt (+5m) is completed and not in the future
+    if rows:
+        last_dt = datetime.fromisoformat(rows[-1][0])
+        if (datetime.now(tz=IST) - last_dt).total_seconds() < 600:
+            rows = [[(datetime.fromisoformat(r[0]) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S+05:30"), *r[1:]] for r in rows]
     fake_client = SimpleNamespace(post=AsyncMock(return_value=_mock_response(200, {"status": True, "data": rows})))
 
-    with patch.object(svc, "get_http_client", AsyncMock(return_value=fake_client)):
+    with patch.object(svc, "get_http_client", AsyncMock(return_value=fake_client)), patch("completed_cache.current", return_value=True):
         first = await svc.get_candles_with_meta("NIFTY", "5m", "5d")
         second = await svc.get_candles_with_meta("NIFTY", "5m", "5d")
 
@@ -265,7 +270,10 @@ async def test_cache_expiration_and_incremental_merge():
     new_tail = [rows[-1], [next_dt.strftime("%Y-%m-%dT%H:%M:%S+05:30"), 25100, 25120, 25090, 25115, 1500]]
     fake_client.post.return_value = _mock_response(200, {"status": True, "data": new_tail})
 
-    with patch.object(svc, "get_http_client", AsyncMock(return_value=fake_client)):
+    with (
+        patch.object(svc, "get_http_client", AsyncMock(return_value=fake_client)),
+        patch("completed_cache.current", return_value=True),
+    ):
         third = await svc.get_candles_with_meta("NIFTY", "5m", "5d")
 
     assert third["source"] == "live"
@@ -305,3 +313,38 @@ async def test_debate_engine_blocks_stale_and_insufficient_candles():
     ):
         with pytest.raises(ValueError, match="minimum 50 required"):
             await engine.build_snapshot("NIFTY")
+
+
+@pytest.mark.asyncio
+async def test_historical_invalid_token_message_forces_auth_refresh():
+    svc = _configured_service()
+    svc._last_auth_attempt = time.time() - 15.0  # within normal _auth_cooldown, > 10s force_refresh guard
+    svc._auth_cooldown = 300.0
+
+    # First historical response returns Invalid Token with empty errorcode; second returns valid candles
+    now_dt = datetime.now(tz=IST).replace(second=0, microsecond=0)
+    ts1 = (now_dt - timedelta(minutes=10)).isoformat()
+    ts2 = (now_dt - timedelta(minutes=5)).isoformat()
+    responses = [
+        _mock_response(200, {"status": False, "errorcode": "", "message": "Invalid Token"}),
+        _mock_response(200, {"status": True, "data": [[ts1, 25000, 25020, 24990, 25010, 100], [ts2, 25010, 25030, 25000, 25025, 120]]}),
+    ]
+    fake_client = SimpleNamespace(post=AsyncMock(side_effect=responses))
+    auth_calls = []
+
+    async def fake_auth(force_refresh=False):
+        auth_calls.append(force_refresh)
+        svc._jwt_token = "fresh-jwt"
+        svc._token_expiry_epoch = time.time() + 3600
+        return True
+
+    with (
+        patch.object(svc, "get_http_client", AsyncMock(return_value=fake_client)),
+        patch.object(svc, "authenticate", side_effect=fake_auth),
+        patch("completed_cache.current", return_value=True),
+    ):
+        meta = await svc.get_candles_with_meta("NIFTY", "5m", "1d")
+
+    assert auth_calls == [False, True]
+    assert meta["source"] == "live"
+    assert len(meta["candles"]) == 2

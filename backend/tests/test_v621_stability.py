@@ -119,3 +119,40 @@ def test_observed_candle_reconciliation_never_promotes():
     stream.observed_completed[k]=[bar(START,100)]
     stream.reconcile_completed('NSE','123','ONE_MINUTE',[bar(START,101)])
     assert stream.reconciled_bars==1 and stream.observed_mismatches==1 and k not in stream.observed_completed
+
+
+@pytest.mark.asyncio
+async def test_scheduler_releases_slot_when_debate_fails(monkeypatch):
+    from database import init_db
+    from scheduler import DebateScheduler
+    import debate_engine as de_mod
+
+    await init_db()
+    sched = DebateScheduler(user_id=9876)
+    sched.symbol = "NIFTY"
+    sched.interval_minutes = 5
+
+    calls = 0
+    async def fake_run_debate(symbol="NIFTY", user_id=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("Invalid Token")
+        return SimpleNamespace(id="deb-ok", judge=SimpleNamespace(verdict="NO_TRADE"))
+
+    monkeypatch.setattr(de_mod.debate_engine, "run_debate", fake_run_debate)
+
+    # First run fails -> slot must be released
+    await sched._run_cycle()
+    assert sched.run_count == 0
+    assert "failed" in sched.status_text.lower()
+
+    # Second run in the same interval bucket must NOT say "Slot already claimed"
+    await sched._run_cycle()
+    assert sched.run_count == 1
+    assert "Slot already claimed" not in sched.status_text
+
+    # Third run in the same interval bucket after SUCCESS must be guarded
+    await sched._run_cycle()
+    assert sched.run_count == 1
+    assert "Slot already claimed" in sched.status_text

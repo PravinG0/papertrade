@@ -40,15 +40,16 @@ export default function Header({
   const [isMuted, setIsMuted] = useState(sound.isMuted());
   const toggleSound = () => setIsMuted(sound.toggleMute());
   const isReplay = replayState?.is_active || false;
+  const walletReady = Boolean(portfolio?.loaded || portfolio?.capital != null || portfolio?.cash_balance != null);
   const initialCapital = Number(portfolio?.initial_capital ?? 1000000);
-  const cash = Number(portfolio?.cash_balance ?? portfolio?.available_margin ?? portfolio?.capital ?? initialCapital);
-  const margin = Number(portfolio?.used_margin ?? portfolio?.margin_used ?? 0);
-  const unrealizedPnl = Number(portfolio?.unrealized_pnl ?? 0);
-  const capital = Number(portfolio?.net_liquidation_value ?? (cash + margin + unrealizedPnl));
-  const netPnl = Number(portfolio?.account_net_pnl ?? (capital - initialCapital));
-  const tradePnl = Number(portfolio?.current_cycle_trade_pnl ?? (Number(portfolio?.realized_pnl ?? 0) + unrealizedPnl));
-  const marginDiscrepancy = Number(portfolio?.margin_discrepancy ?? 0);
-  const balanceDifference = Number(portfolio?.historical_balance_difference ?? (netPnl - tradePnl));
+  const cash = walletReady ? Number(portfolio?.cash_balance ?? portfolio?.available_margin ?? portfolio?.capital ?? initialCapital) : null;
+  const margin = walletReady ? Number(portfolio?.used_margin ?? portfolio?.margin_used ?? 0) : null;
+  const unrealizedPnl = walletReady ? Number(portfolio?.unrealized_pnl ?? 0) : null;
+  const capital = walletReady ? Number(portfolio?.net_liquidation_value ?? (cash + margin + unrealizedPnl)) : null;
+  const netPnl = walletReady ? Number(portfolio?.account_net_pnl ?? (capital - initialCapital)) : null;
+  const tradePnl = walletReady ? Number(portfolio?.current_cycle_trade_pnl ?? (Number(portfolio?.realized_pnl ?? 0) + unrealizedPnl)) : null;
+  const marginDiscrepancy = walletReady ? Number(portfolio?.margin_discrepancy ?? 0) : 0;
+  const balanceDifference = walletReady ? Number(portfolio?.historical_balance_difference ?? (netPnl - tradePnl)) : 0;
   const money = (value) => `₹${Math.abs(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   const signedMoney = (value) => `${value < 0 ? '−' : '+'}${money(value)}`;
 
@@ -177,7 +178,7 @@ export default function Header({
               <div className="flex flex-col">
                 <span className="text-[8px] sm:text-[9px] uppercase tracking-wider text-slate-400 font-semibold" title="Cash + used margin + unrealized P&L">Capital / Equity</span>
                 <span className="font-mono font-bold text-ink text-[11px] sm:text-xs num-tabular">
-                  {capital < 0 ? '−' : ''}{money(capital)}
+                  {capital == null ? '—' : `${capital < 0 ? '−' : ''}${money(capital)}`}
                 </span>
               </div>
             </div>
@@ -188,18 +189,18 @@ export default function Header({
               <span className="text-[8px] sm:text-[9px] uppercase tracking-wider text-slate-400 font-semibold" title="Account equity minus starting capital">Account P&L</span>
               <span
                 className={`font-mono font-bold text-[11px] sm:text-xs num-tabular ${
-                  netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  netPnl == null ? 'text-slate-400' : netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
                 }`}
               >
-                {signedMoney(netPnl)}
+                {netPnl == null ? '—' : signedMoney(netPnl)}
               </span>
             </div>
           </div>
 
           <div className="header-wallet-details flex flex-col text-[10px] leading-tight text-slate-400" title="Available cash is separate from equity; margin is reserved for open trades.">
-            <span>Available cash <b className="text-ink">{cash < 0 ? '−' : ''}{money(cash)}</b></span>
-            <span>Margin used <b className="text-ink">{money(margin)}</b></span>
-            <span>Trade P&amp;L <b className={tradePnl >= 0 ? 'text-emerald-600' : 'text-rose-600'}>{signedMoney(tradePnl)}</b></span>
+            <span>Available cash <b className="text-ink">{cash == null ? '—' : `${cash < 0 ? '−' : ''}${money(cash)}`}</b></span>
+            <span>Margin used <b className="text-ink">{margin == null ? '—' : money(margin)}</b></span>
+            <span>Trade P&amp;L <b className={tradePnl == null ? 'text-slate-400' : tradePnl >= 0 ? 'text-emerald-600' : 'text-rose-600'}>{tradePnl == null ? '—' : signedMoney(tradePnl)}</b></span>
             {Math.abs(marginDiscrepancy) >= 0.01 && <span className="text-amber-700 font-semibold" title="Stored reserve differs from active trade premiums. The displayed margin is derived from active positions; historical cash is not automatically repaired.">Stored margin mismatch: {signedMoney(marginDiscrepancy)}</span>}
             {Math.abs(balanceDifference) >= 0.01 && <span className="text-amber-700 font-semibold" title="Stored wallet and trade ledger differ. This may be due to older resets or accounting discrepancies. No balance has been changed.">Unreconciled balance: {signedMoney(balanceDifference)}</span>}
           </div>

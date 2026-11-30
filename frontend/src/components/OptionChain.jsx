@@ -356,20 +356,6 @@ export default function OptionChain({
             >
               θ Theta
             </button>
-            <button
-              disabled
-              aria-disabled="true"
-              onClick={() => setBasketMode(!basketMode)}
-              className={`px-2 py-1 rounded font-semibold transition-all border-l border-slate-800 flex items-center gap-1 ${
-                basketMode || basketLegs.length > 0
-                  ? 'bg-purple-600 text-white shadow-md'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="Basket execution disabled until per-leg protective risk controls are verified"
-            >
-              <ShoppingBag size={11} />
-              <span>Basket{basketLegs.length > 0 ? ` (${basketLegs.length})` : ''}</span>
-            </button>
           </div>
 
           {/* Spot price badge */}
@@ -801,56 +787,6 @@ export default function OptionChain({
           </tbody>
         </table>
       </div>
-
-      {/* Floating Strategy Basket Dock */}
-      {basketLegs.length > 0 && (
-        <div className="p-2.5 bg-[#ffffff] border-t border-purple-800/60 flex flex-wrap items-center justify-between gap-2 shadow-2xl animate-fadeIn">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded bg-purple-600 text-white text-[11px] font-bold font-mono flex items-center gap-1">
-              <ShoppingBag size={11} />
-              Basket ({basketLegs.length})
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              {basketLegs.map((leg, i) => (
-                <span
-                  key={i}
-                  className={`px-2 py-0.5 rounded font-mono font-bold flex items-center gap-1 border ${
-                    leg.side === 'BUY'
-                      ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300'
-                      : 'bg-rose-950/80 border-rose-700 text-rose-300'
-                  }`}
-                >
-                  {leg.side} {leg.strike} {leg.option_type} @ ₹{leg.price}
-                  <button
-                    onClick={() => removeBasketLeg(i)}
-                    className="text-slate-400 hover:text-ink ml-0.5 text-xs"
-                    title="Remove leg"
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              onClick={clearBasket}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold"
-            >
-              Clear
-            </button>
-            <button
-              onClick={handleExecuteBasket}
-              disabled={executingBasket}
-              className="px-3 py-1 rounded bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-bold shadow-lg shadow-emerald-950/50 flex items-center gap-1.5 active:scale-95 transition-all"
-            >
-              <Zap size={13} />
-              <span>{executingBasket ? 'Placing Orders...' : `Execute All (${basketLegs.length} Legs)`}</span>
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Footer Info Ribbon */}
       <div className="px-3 py-1.5 bg-[#f4f6fa] border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">

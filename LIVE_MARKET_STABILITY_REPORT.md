@@ -6,10 +6,19 @@
 
 ---
 
-## 1. Automated Baseline (Pre-Live)
-- **Backend pytest (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`):** `449 passed, 1 skipped` (`test_offline_ml_walkforward_calibration` skipped when optional `scikit-learn` is not installed).
+## 1. Automated Baseline (Pre-Live & Post-P0/P1 Fixes)
+- **Backend pytest (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`):** `451 passed, 1 skipped` (`test_offline_ml_walkforward_calibration` skipped when optional `scikit-learn` is not installed).
 - **Frontend Node tests (`node --test frontend/tests/*.test.js`):** `33 passed, 0 failed`.
 - **Frontend production build (`npm run build`):** Passed (`1,598` modules).
+
+---
+
+## 1b. P0/P1 Production Bugs Identified & Fixed (`2026-11-30 09:30–09:50 IST`)
+1. **P0 — Historical REST `Invalid Token` (`angel_service.py`):** SmartAPI returned `{"status": false, "errorcode": "", "message": "Invalid Token"}` without `AG8001`, and `authenticate(force_refresh=True)` was blocked by `_auth_cooldown`. Added `"invalid token"` / `"token"+"expired"` detection in `get_candles_with_meta()` and `fetch_quotes()` and reduced `force_refresh=True` guard to `10s` (still gated by `api_quota` `'auth'` bucket). Regression test: `test_historical_invalid_token_message_forces_auth_refresh`.
+2. **P0 — Candlestick Chart Running Bar & Polling (`TradingChart.jsx`, `App.jsx`):** Added WebSocket `spotPrice`-driven running-bar updates (`candleSeriesRef.current.update`) with live `EMA20`/`EMA50`/`VWAP` recalculation and increased REST candle poll interval to `30s` live / `300s` closed.
+3. **P0 — AI Debate `Slot already claimed` (`scheduler.py`):** Failed or timed-out debates previously left the interval slot claimed in `app_kv`, blocking retries until the next interval. Added `_release_slot()` on `TimeoutError`/`Exception`/`CancelledError`. Regression test: `test_scheduler_releases_slot_when_debate_fails`.
+4. **P0 — Wallet Display Flash (`App.jsx`, `Header.jsx`):** Removed fake `₹10,00,000` / `₹0.00` initial state; Header now displays `—` until `/api/trading/state` loads.
+5. **P1 — UI States (`DebateArena.jsx`, `OptionChain.jsx`, `App.jsx`):** Historical debates from prior dates now display `RECORDED LIVE` instead of `LIVE DATA`; `Auto-Execute Judge Trades` is forced unchecked & disabled when `v6_auto_execution_enabled === false`; removed Basket UI from `OptionChain.jsx`.
 
 ---
 

@@ -67,6 +67,8 @@ function ChartPane({
   onPriceUpdate = null,
   badgeColor = 'cyan',
   enabled = true,
+  spotPrice = 0,
+  marketOpen = true,
 }) {
   const [selectedTf, setSelectedTf] = useState(TIMEFRAMES[initialTfIndex]);
   const [loading, setLoading] = useState(true);
@@ -83,6 +85,7 @@ function ChartPane({
   const ema20SeriesRef = useRef(null);
   const ema50SeriesRef = useRef(null);
   const vwapSeriesRef = useRef(null);
+  const candlesRef = useRef([]);
 
   const refreshRef = useRef(null);
   const priceCallbackRef = useRef(onPriceUpdate);
@@ -293,6 +296,7 @@ function ChartPane({
         ema50SeriesRef.current?.setData(calculateEMA(candles, 50));
         vwapSeriesRef.current?.setData(calculateVWAP(candles));
         if (!previous) chartRef.current.timeScale().fitContent();
+        candlesRef.current = candles;
         previous = snapshot;
 
         const latest = candles.at(-1);
@@ -308,7 +312,7 @@ function ChartPane({
         busy = false;
         if (!controller.signal.aborted) {
           setLoading(false);
-          timer = setTimeout(load, 6000);
+          timer = setTimeout(load, marketOpen ? 30000 : 300000);
         }
       }
     }
@@ -320,7 +324,36 @@ function ChartPane({
       clearTimeout(timer);
       refreshRef.current = null;
     };
-  }, [symbol, selectedTf, strike, optionType, expiry, enabled]);
+  }, [symbol, selectedTf, strike, optionType, expiry, enabled, marketOpen]);
+
+  // Live WebSocket running-candle update for spot index without REST polling
+  useEffect(() => {
+    const px = Number(spotPrice);
+    if (!enabled || !marketOpen || strike || optionType || !Number.isFinite(px) || px <= 0) return;
+    const list = candlesRef.current;
+    if (!list.length || !candleSeriesRef.current) return;
+    const tfSecs = { '1m': 60, '5m': 300, '15m': 900, '1d': 86400 }[selectedTf.interval] || 900;
+    const nowIstSec = Math.floor(Date.now() / 1000) + 19800;
+    const bucket = selectedTf.interval === '1d' ? list[list.length - 1].time : Math.floor(nowIstSec / tfSecs) * tfSecs;
+    const prevLast = list[list.length - 1];
+    if (bucket < prevLast.time) return;
+    const nextBar = bucket === prevLast.time
+      ? { ...prevLast, high: Math.max(prevLast.high, px), low: Math.min(prevLast.low, px), close: px }
+      : { time: bucket, open: px, high: px, low: px, close: px, volume: 0 };
+    const updated = bucket === prevLast.time ? [...list.slice(0, -1), nextBar] : [...list, nextBar];
+    candlesRef.current = updated;
+    try {
+      candleSeriesRef.current.update(nextBar);
+      ema20SeriesRef.current?.setData(calculateEMA(updated, 20));
+      ema50SeriesRef.current?.setData(calculateEMA(updated, 50));
+      vwapSeriesRef.current?.setData(calculateVWAP(updated));
+    } catch {
+      // Ignore transient chart update errors during unmount/switch
+    }
+    const prior = updated.at(-2) || nextBar;
+    const change = nextBar.close - prior.close;
+    setLegendData({ ...nextBar, change, changePct: prior.close > 0 ? (change / prior.close) * 100 : 0 });
+  }, [spotPrice, enabled, marketOpen, selectedTf, strike, optionType]);
 
   return (
     <div className="flex flex-col h-full bg-[#f4f6fa] border border-slate-800 rounded-lg overflow-hidden">
@@ -450,6 +483,8 @@ function ChartPane({
 export default function TradingChart({
   selectedIndex = 'NIFTY',
   contract = null,
+  spotPrice = 0,
+  marketOpen = true,
   onClearContract = () => {},
   onSelectIndex = () => {},
 }) {
@@ -542,6 +577,8 @@ export default function TradingChart({
             contract={contract}
             initialTfIndex={2} // 15m default
             enabled={!dualSplit}
+            spotPrice={spotPrice}
+            marketOpen={marketOpen}
             onPriceUpdate={contract ? null : captureSpot}
             badgeColor={contract ? 'amber' : 'cyan'}
           />
@@ -591,6 +628,8 @@ export default function TradingChart({
                   symbol={selectedIndex}
                   contract={null}
                   initialTfIndex={1}
+                  spotPrice={spotPrice}
+                  marketOpen={marketOpen}
                   onPriceUpdate={captureSpot}
                   badgeColor="cyan"
                 />
