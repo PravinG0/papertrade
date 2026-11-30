@@ -136,7 +136,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
     ? (isHistoricalSession ? 'historical_live' : isOutdatedSnapshot ? 'outdated_snapshot' : dataStatus)
     : dataStatus;
   const statusStyles = {
-    recorded_test: 'bg-amber-100 text-amber-900 border-amber-700',
+    recorded_test: 'bg-[#fffbeb] text-[#92400e] border-[#f59e0b]',
     live: 'bg-emerald-950 text-emerald-300 border-emerald-700/60',
     historical_live: 'bg-slate-900 text-slate-300 border-slate-700/60',
     outdated_snapshot: 'bg-amber-950 text-amber-300 border-amber-700/60',
@@ -165,7 +165,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${statusStyles[effectiveStatus] || statusStyles.unknown}`}>
             {statusLabel}
           </span>
-          {snapshot.data_quality?.analysis_only && <span className="rounded border border-amber-700 bg-amber-100 px-2 py-1 font-bold text-amber-900">{snapshot.data_quality?.mode === "RECORDED_TEST" ? "OFF-MARKET TEST · ANALYSIS ONLY" : "PARTIAL DATA · ANALYSIS ONLY"}</span>}
+          {snapshot.data_quality?.analysis_only && <span className="rounded border border-[#f59e0b] bg-[#fffbeb] px-2 py-0.5 font-mono text-[10px] font-bold text-[#92400e]">{snapshot.data_quality?.mode === "RECORDED_TEST" ? "OFF-MARKET TEST · ANALYSIS ONLY" : "PARTIAL DATA · ANALYSIS ONLY"}</span>}
           {snapshot.candle_provenance === "mixed_observed_websocket" && <span className="text-amber-700 font-semibold">Contains observed WebSocket candles (paper analysis)</span>}
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${
             isArchived
