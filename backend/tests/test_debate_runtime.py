@@ -110,3 +110,111 @@ async def test_preflight_global_request_budget(fresh_gateway, monkeypatch):
     with pytest.raises(QuotaExceeded,match='application-wide'):
         await gw.check_debate_quota(('bull','bear','judge'))
     assert gw.quota.state=={}
+
+
+@pytest.mark.asyncio
+async def test_scheduler_slot_outcomes_and_stale_recovery(monkeypatch):
+    import json, time
+    import scheduler as sched_mod
+    from database import AppKVModel, async_session_factory
+
+    s = sched_mod.DebateScheduler(user_id=901)
+    now = sched_mod.datetime(2026, 11, 30, 14, 40, 0, tzinfo=sched_mod.IST)
+    slot_key = s._slot_key()
+    slot_val = s._slot_value(now, s.interval_minutes)
+
+    # Clear any prior slot
+    async with async_session_factory() as db:
+        row = await db.get(AppKVModel, slot_key)
+        if row:
+            await db.delete(row)
+            await db.commit()
+
+    # 1. Fresh claim -> CLAIMED
+    assert await s._claim_slot_status(now) == sched_mod.SLOT_CLAIMED
+
+    # 2. Same active process -> ALREADY_CLAIMED
+    assert await s._claim_slot_status(now) == sched_mod.SLOT_ALREADY_CLAIMED
+
+    # 3. Completed slot -> ALREADY_CLAIMED
+    await s._mark_slot_completed(now)
+    assert await s._claim_slot_status(now) == sched_mod.SLOT_ALREADY_CLAIMED
+
+    # 4. Stale RUNNING slot from crashed previous process -> reclaimed (CLAIMED)
+    async with async_session_factory() as db:
+        row = await db.get(AppKVModel, slot_key)
+        row.value = json.dumps({
+            "slot": slot_val,
+            "owner": "dead-worker-01",
+            "claimed_at": sched_mod._PROCESS_START_TS - 120.0,
+            "expires_at": time.time() + 60.0,
+            "status": "RUNNING",
+        })
+        await db.commit()
+    assert await s._claim_slot_status(now) == sched_mod.SLOT_CLAIMED
+
+    # 5. DB error -> DATABASE_UNAVAILABLE (not ALREADY_CLAIMED)
+    def broken_factory():
+        raise RuntimeError("pool exhausted")
+    monkeypatch.setattr(sched_mod, "async_session_factory", broken_factory)
+    assert await s._claim_slot_status(now) == sched_mod.SLOT_DATABASE_UNAVAILABLE
+    await s._run_cycle()
+    assert "Database unavailable" in s.status_text
+    assert "DATABASE_UNAVAILABLE" in (s.last_error or "")
+
+    # 6. Timeout -> CLAIM_TIMEOUT
+    async def slow_wait(coro, timeout=None):
+        coro.close()
+        raise asyncio.TimeoutError("db timed out")
+    monkeypatch.setattr(sched_mod.asyncio, "wait_for", slow_wait)
+    assert await s._claim_slot_status(now) == sched_mod.SLOT_CLAIM_TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_debate_job_idempotency_and_restart_recovery(monkeypatch):
+    from debate_engine import DebateEngine
+    from types import SimpleNamespace
+
+    eng = DebateEngine()
+    gate = asyncio.Event()
+
+    async def slow_debate(symbol, user_id=None, progress_cb=None):
+        await gate.wait()
+        return SimpleNamespace(
+            id="deb-rec-1",
+            symbol=symbol,
+            bull=SimpleNamespace(analysis_source="gemini"),
+            bear=SimpleNamespace(analysis_source="gemini"),
+            judge=SimpleNamespace(analysis_source="gemini", verdict="NO_TRADE"),
+        )
+
+    monkeypatch.setattr(eng, "run_debate", slow_debate)
+    monkeypatch.setattr(eng, "_persist_job_meta", lambda job: asyncio.sleep(0))
+
+    j1 = await eng.start_debate_job("NIFTY", user_id=77, source="manual", request_id="req-abc")
+    j2 = await eng.start_debate_job("NIFTY", user_id=77, source="scheduled", request_id="req-abc")
+    assert j1["job_id"] == j2["job_id"]
+    assert eng.get_active_or_recent_job("NIFTY", user_id=77, request_id="req-abc")["job_id"] == j1["job_id"]
+
+    gate.set()
+    sess = await eng.wait_debate_job(j1["job_id"], user_id=77)
+    assert sess.judge.verdict == "NO_TRADE"
+
+    # Simulate restart: job not in _jobs, persisted in debate-jobs-v1 as RUNNING from old owner
+    eng._jobs.clear()
+    import mcx_storage
+    async def fake_read(key, default_cls):
+        return {
+            "job-old": {
+                "job_id": "job-old",
+                "user_id": 77,
+                "symbol": "NIFTY",
+                "status": "RUNNING",
+                "stage": "BULL_ANALYZING",
+                "owner": "old-render-pod",
+            }
+        }
+    monkeypatch.setattr(mcx_storage, "read", fake_read)
+    rec = await eng.get_debate_job_with_recovery("job-old", user_id=77)
+    assert rec["status"] == "FAILED"
+    assert "restart" in rec["error"].lower()

@@ -155,25 +155,115 @@ export const getPnlCalendar = () =>
 export const getStrategyPayoff = (payload) =>
   api.post('/analytics/payoff', payload);
 
-// AI Debate Studio Endpoints (Job-based async execution to prevent HTTP 90s timeouts)
-export const runDebate = async (symbol = 'NIFTY', onProgress = null) => {
-  const startRes = await api.post('/debate/start', { symbol }, { timeout: 15000 });
-  const job = startRes.data;
-  if (!job?.job_id) {
-    return startRes;
+// AI Debate Studio Endpoints (Job-based async execution with resilient polling & recovery)
+const _isTransientNetworkError = (err) => {
+  if (!err || err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') return false;
+  const status = err?.response?.status;
+  if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) return false;
+  return true; // Timeout, network drop, 502/503/504, 408/429
+};
+
+const _sleepAbortable = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) {
+    const e = new Error('Aborted');
+    e.name = 'AbortError';
+    reject(e);
+    return;
   }
-  onProgress?.(job);
-  const deadline = Date.now() + 135000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const pollRes = await api.get(`/debate/job/${job.job_id}`, { timeout: 15000 });
-    const state = pollRes.data || {};
-    onProgress?.(state);
-    if (state.status === 'COMPLETED' && state.session) {
-      return { data: state.session };
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, ms);
+  function onAbort() {
+    clearTimeout(timer);
+    const e = new Error('Aborted');
+    e.name = 'AbortError';
+    reject(e);
+  }
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+});
+
+export const runDebate = async (symbol = 'NIFTY', onProgress = null, options = {}) => {
+  const { signal = null, maxPollRetries = 8, deadlineMs = 135000 } = options || {};
+  const requestId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `req-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  const deadline = Date.now() + deadlineMs;
+
+  onProgress?.({ stage: 'CONNECTING', status: 'QUEUED', status_message: 'Connecting to debate server...' });
+
+  let job = null;
+  try {
+    const startRes = await api.post('/debate/start', { symbol, request_id: requestId }, { timeout: 15000, signal });
+    job = startRes.data;
+    if (!job?.job_id) return startRes;
+  } catch (startErr) {
+    if (!_isTransientNetworkError(startErr) || Date.now() >= deadline) throw startErr;
+    onProgress?.({ stage: 'RECOVERING', status: 'RUNNING', status_message: 'Recovering existing debate...' });
+    for (let attempt = 0; attempt < 2 && !job?.job_id && Date.now() < deadline; attempt += 1) {
+      await _sleepAbortable(1200 + attempt * 1000 + Math.floor(Math.random() * 400), signal);
+      try {
+        const activeRes = await api.get('/debate/active', { params: { symbol, request_id: requestId }, timeout: 15000, signal });
+        if (activeRes.data?.job_id) {
+          job = activeRes.data;
+          break;
+        }
+      } catch (recErr) {
+        if (recErr?.response?.status === 404 && attempt === 0) {
+          try {
+            const retryStart = await api.post('/debate/start', { symbol, request_id: requestId }, { timeout: 15000, signal });
+            if (retryStart.data?.job_id) {
+              job = retryStart.data;
+              break;
+            }
+          } catch (e2) {
+            if (!_isTransientNetworkError(e2)) throw e2;
+          }
+        } else if (!_isTransientNetworkError(recErr) && recErr?.response?.status !== 404) {
+          throw recErr;
+        }
+      }
     }
-    if (state.status === 'FAILED') {
-      throw new Error(state.error || 'AI Debate failed');
+    if (!job?.job_id) throw startErr;
+  }
+
+  let lastState = job;
+  onProgress?.({ ...job, status_message: 'Agents deliberating...' });
+  let consecutiveFailures = 0;
+
+  while (Date.now() < deadline) {
+    const waitMs = consecutiveFailures === 0
+      ? 1500
+      : Math.min(8000, 1500 * (2 ** (consecutiveFailures - 1))) + Math.floor(Math.random() * 500);
+    await _sleepAbortable(waitMs, signal);
+
+    try {
+      const pollRes = await api.get(`/debate/job/${job.job_id}`, { timeout: 15000, signal });
+      consecutiveFailures = 0;
+      const state = pollRes.data || {};
+      lastState = state;
+      if (state.status === 'COMPLETED' && state.session) {
+        onProgress?.({ ...state, status_message: 'Debate completed' });
+        return { data: state.session };
+      }
+      if (state.status === 'FAILED') {
+        onProgress?.({ ...state, status_message: 'Debate failed' });
+        throw new Error(state.error || 'AI Debate failed');
+      }
+      onProgress?.({ ...state, status_message: 'Agents deliberating...' });
+    } catch (pollErr) {
+      if (pollErr?.name === 'AbortError' || pollErr?.code === 'ERR_CANCELED') throw pollErr;
+      if (!_isTransientNetworkError(pollErr)) throw pollErr;
+      consecutiveFailures += 1;
+      if (consecutiveFailures > maxPollRetries) {
+        throw new Error(`Debate polling lost connection after ${maxPollRetries} retries (${pollErr.message || 'network timeout'})`);
+      }
+      onProgress?.({
+        ...lastState,
+        job_id: job.job_id,
+        stage: 'RECONNECTING',
+        status_message: `Temporarily reconnecting... (${consecutiveFailures}/${maxPollRetries})`,
+      });
     }
   }
   throw new Error('AI Debate timed out waiting for completion');

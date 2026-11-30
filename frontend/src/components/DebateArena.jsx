@@ -571,6 +571,8 @@ export default function DebateArena({
     }
   };
 
+  const abortControllerRef = useRef(null);
+
   // Trigger Live AI Debate (with rapid-click cooldown guard)
   const handleTriggerDebate = async () => {
     if (loading) return;
@@ -585,23 +587,28 @@ export default function DebateArena({
     setRetryCooldownSec(4);
     setArchivedDebate(null);
     const request = ++latestRequestRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     const symbol = currentSymbol;
     setLoading(true);
-    setJobStage('QUEUED');
+    setJobStage('Connecting to debate server...');
     setJobDetails(null);
     setErrorMsg(null);
     try {
       const res = await runDebate(symbol, (job) => {
-        if (request === latestRequestRef.current && job?.stage) {
-          setJobStage(`${job.stage.replaceAll('_', ' ')}${job.elapsed_sec ? ` (${Math.round(job.elapsed_sec)}s total)` : ''}`);
+        if (request === latestRequestRef.current && job) {
+          const label = job.status_message || (job.stage ? job.stage.replaceAll('_', ' ') : 'Agents deliberating...');
+          setJobStage(`${label}${job.elapsed_sec ? ` (${Math.round(job.elapsed_sec)}s total)` : ''}`);
           setJobDetails({ ...job, session: undefined });
         }
-      });
+      }, { signal: controller.signal });
       if (res.data) {
         if (request === latestRequestRef.current && symbol === symbolRef.current) setDebate(res.data);
         await fetchHistoryList();
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') return;
       const msg = err?.response?.data?.detail || err.message || 'Failed to trigger debate';
       if (request === latestRequestRef.current) setErrorMsg(msg);
     } finally {
@@ -614,6 +621,7 @@ export default function DebateArena({
 
   useEffect(() => () => {
     latestRequestRef.current += 1;
+    abortControllerRef.current?.abort();
   }, []);
 
   // 1-Click Judge Trade Execution

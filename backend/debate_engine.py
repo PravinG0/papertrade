@@ -849,17 +849,50 @@ class DebateEngine:
         session.skip_reason = reason
         await self._persist(session)
 
-    async def start_debate_job(self, symbol: str = "NIFTY", user_id: Optional[int] = None, *, source: str = "manual") -> dict[str, Any]:
+    async def _persist_job_meta(self, job: dict[str, Any]) -> None:
+        """Best-effort, bounded persistence of lightweight job metadata in app_kv for restart recovery."""
+        try:
+            from mcx_storage import edit
+            meta = {
+                "job_id": job["job_id"],
+                "user_id": job.get("user_id"),
+                "symbol": job.get("symbol"),
+                "source": job.get("source"),
+                "request_id": job.get("request_id"),
+                "status": job.get("status"),
+                "stage": job.get("stage"),
+                "elapsed_sec": job.get("elapsed_sec", 0.0),
+                "timings": dict(job.get("timings") or {}),
+                "error": job.get("error"),
+                "session_id": getattr(job.get("session"), "id", None),
+                "owner": job.get("owner"),
+                "updated_at": time.time(),
+            }
+            async def _save():
+                async with edit("debate-jobs-v1", dict) as store:
+                    store[job["job_id"]] = meta
+                    if len(store) > 30:
+                        oldest = sorted(store.keys(), key=lambda k: float((store[k] or {}).get("updated_at") or 0.0))
+                        for k in oldest[: len(store) - 30]:
+                            store.pop(k, None)
+            await asyncio.wait_for(_save(), timeout=2.0)
+        except Exception:
+            pass
+
+    async def start_debate_job(self, symbol: str = "NIFTY", user_id: Optional[int] = None, *, source: str = "manual", request_id: Optional[str] = None) -> dict[str, Any]:
         """Start an asynchronous debate job with duplicate-request protection and stage tracking."""
         import time as _t
         import uuid as _u
         sym = require_active_index(symbol)
         if not hasattr(self, "_jobs"):
             self._jobs: dict[str, dict[str, Any]] = {}
-        # Deduplicate active in-flight job for same user + symbol
+        if not hasattr(self, "_owner_id"):
+            self._owner_id = _u.uuid4().hex[:12]
+        # Deduplicate active in-flight job or idempotent request_id for same user + symbol
         for existing in self._jobs.values():
-            if existing.get("user_id") == user_id and existing.get("symbol") == sym and existing.get("status") in ("QUEUED", "RUNNING"):
-                return {k: v for k, v in existing.items() if k != "task"}
+            if existing.get("user_id") == user_id and existing.get("symbol") == sym:
+                if existing.get("status") in ("QUEUED", "RUNNING") or (request_id and existing.get("request_id") == request_id):
+                    return {k: v for k, v in existing.items() if k != "task"}
 
         job_id = f"job-{_u.uuid4().hex[:12]}"
         job: dict[str, Any] = {
@@ -867,6 +900,8 @@ class DebateEngine:
             "user_id": user_id,
             "symbol": sym,
             "source": source,
+            "request_id": request_id,
+            "owner": self._owner_id,
             "status": "QUEUED",
             "stage": "QUEUED",
             "started_at": _t.monotonic(),
@@ -890,6 +925,7 @@ class DebateEngine:
             job["timings"].update(extra)
 
         async def _runner() -> None:
+            asyncio.create_task(self._persist_job_meta(job))
             try:
                 job["status"] = "RUNNING"
                 with debate_context(job["timings"]):
@@ -924,6 +960,8 @@ class DebateEngine:
                 self._last_trace = {k: v for k, v in job.items() if k not in ("task", "session", "user_id")}
             else:
                 self._last_trace = {k: v for k, v in job.items() if k not in ("task", "session", "user_id")}
+            finally:
+                await self._persist_job_meta(job)
 
         job["task"] = asyncio.create_task(_runner())
         return {k: v for k, v in job.items() if k != "task"}
@@ -940,6 +978,43 @@ class DebateEngine:
 
     def last_trace(self) -> Optional[dict[str, Any]]:
         return getattr(self, "_last_trace", None)
+
+    def get_active_or_recent_job(self, symbol: str = "NIFTY", user_id: Optional[int] = None, request_id: Optional[str] = None) -> Optional[dict[str, Any]]:
+        sym = require_active_index(symbol)
+        for job in reversed(list(getattr(self, "_jobs", {}).values())):
+            if job.get("user_id") != user_id or job.get("symbol") != sym:
+                continue
+            if job.get("status") in ("QUEUED", "RUNNING") or (request_id and job.get("request_id") == request_id):
+                out = {k: v for k, v in job.items() if k != "task"}
+                if out.get("status") in ("QUEUED", "RUNNING"):
+                    out["elapsed_sec"] = round(time.monotonic() - job["started_at"], 2)
+                return out
+        return None
+
+    async def get_debate_job_with_recovery(self, job_id: str, user_id: Optional[int] = None) -> Optional[dict[str, Any]]:
+        live = self.get_debate_job(job_id, user_id=user_id)
+        if live is not None:
+            return live
+        try:
+            from mcx_storage import read
+            store = await asyncio.wait_for(read("debate-jobs-v1", dict), timeout=2.0)
+            meta = store.get(job_id)
+            if not isinstance(meta, dict) or meta.get("user_id") != user_id:
+                return None
+            out = dict(meta)
+            owner_id = getattr(self, "_owner_id", None)
+            if out.get("status") == "COMPLETED" and out.get("session_id"):
+                sid = out["session_id"]
+                sess = next((s for s in self._sessions if s.id == sid), None)
+                out["session"] = sess
+                return out
+            if out.get("status") in ("QUEUED", "RUNNING") and out.get("owner") != owner_id:
+                out["status"] = "FAILED"
+                out["stage"] = "FAILED"
+                out["error"] = "Debate interrupted by server restart; please retry."
+            return out
+        except Exception:
+            return None
 
     def get_debate_job(self, job_id: str, user_id: Optional[int] = None) -> Optional[dict[str, Any]]:
         if not hasattr(self, "_jobs"):

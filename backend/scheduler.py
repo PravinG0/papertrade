@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -33,6 +35,13 @@ from paper_engine import paper_engine
 
 logger = logging.getLogger("debate_scheduler")
 IST = ZoneInfo("Asia/Kolkata")
+
+_INSTANCE_ID = uuid.uuid4().hex[:12]
+_PROCESS_START_TS = time.time()
+SLOT_CLAIMED = "CLAIMED"
+SLOT_ALREADY_CLAIMED = "ALREADY_CLAIMED"
+SLOT_DATABASE_UNAVAILABLE = "DATABASE_UNAVAILABLE"
+SLOT_CLAIM_TIMEOUT = "CLAIM_TIMEOUT"
 
 SLOT_DELAY_SECONDS = 8          # run shortly after the candle closes
 EXEC_TIMEOUT_SECONDS = 30.0
@@ -294,28 +303,94 @@ class DebateScheduler:
         return f"{now.strftime('%Y-%m-%d %H')}:{slot_minute:02d}:{iv}"
 
     async def _claim_slot(self, now: datetime) -> bool:
+        """Boolean wrapper around _claim_slot_status for backwards-compatible callers."""
+        return await self._claim_slot_status(now) == SLOT_CLAIMED
+
+    async def _claim_slot_status(self, now: datetime) -> str:
         """Atomically claim this user's interval slot in app_kv to prevent duplicate runs on restart."""
         if self.user_id is None:
-            return True
+            return SLOT_CLAIMED
         slot_val = self._slot_value(now, self.interval_minutes)
         slot_key = self._slot_key()
-        try:
+        now_ts = time.time()
+        lease_payload = json.dumps({
+            "slot": slot_val,
+            "owner": _INSTANCE_ID,
+            "claimed_at": now_ts,
+            "expires_at": now_ts + DEBATE_TIMEOUT_SECONDS + 30.0,
+            "status": "RUNNING",
+        })
+
+        async def _do_claim() -> str:
             async with async_session_factory() as session:
                 await session.execute(
                     update(AppKVModel).where(AppKVModel.key == slot_key).values(value=AppKVModel.value)
                 )
                 row = await session.get(AppKVModel, slot_key)
-                if row is not None and row.value == slot_val:
-                    return False
+                if row is not None and row.value:
+                    existing_slot = row.value
+                    existing_owner = None
+                    existing_status = None
+                    existing_claimed_at = 0.0
+                    existing_expires_at = 0.0
+                    try:
+                        parsed = json.loads(row.value)
+                        if isinstance(parsed, dict):
+                            existing_slot = parsed.get("slot")
+                            existing_owner = parsed.get("owner")
+                            existing_status = parsed.get("status")
+                            existing_claimed_at = float(parsed.get("claimed_at") or 0.0)
+                            existing_expires_at = float(parsed.get("expires_at") or 0.0)
+                    except (ValueError, TypeError):
+                        pass
+
+                    if existing_slot == slot_val:
+                        if existing_status == "COMPLETED" or existing_owner is None:
+                            return SLOT_ALREADY_CLAIMED
+                        # Same instance or active unexpired lease from current process -> genuine duplicate
+                        if existing_owner == _INSTANCE_ID or (now_ts < existing_expires_at and existing_claimed_at >= _PROCESS_START_TS):
+                            return SLOT_ALREADY_CLAIMED
+                        logger.warning("Reclaiming stale scheduler slot %s from restarted owner=%s", slot_val, existing_owner)
+
                 if row is None:
-                    session.add(AppKVModel(key=slot_key, value=slot_val))
+                    session.add(AppKVModel(key=slot_key, value=lease_payload))
                 else:
-                    row.value = slot_val
+                    row.value = lease_payload
                 await session.commit()
-            return True
+            return SLOT_CLAIMED
+
+        try:
+            return await asyncio.wait_for(_do_claim(), timeout=8.0)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            logger.warning("Scheduler slot claim timed out (%s).", exc)
+            return SLOT_CLAIM_TIMEOUT
         except Exception as exc:
-            logger.warning("Could not verify scheduler slot lease (%s); skipping duplicate guard failure cleanly.", exc)
-            return False
+            logger.warning("Scheduler slot claim failed (database unavailable: %s).", exc)
+            return SLOT_DATABASE_UNAVAILABLE
+
+    async def _mark_slot_completed(self, now: datetime) -> None:
+        """Mark the current slot as COMPLETED so restarts in the same window never re-run it."""
+        if self.user_id is None:
+            return
+        slot_val = self._slot_value(now, self.interval_minutes)
+        slot_key = self._slot_key()
+        try:
+            async def _do_mark():
+                async with async_session_factory() as session:
+                    row = await session.get(AppKVModel, slot_key)
+                    if row is not None and row.value:
+                        try:
+                            parsed = json.loads(row.value)
+                            if isinstance(parsed, dict) and parsed.get("slot") == slot_val:
+                                parsed["status"] = "COMPLETED"
+                                parsed["completed_at"] = time.time()
+                                row.value = json.dumps(parsed)
+                                await session.commit()
+                        except (ValueError, TypeError):
+                            pass
+            await asyncio.wait_for(_do_mark(), timeout=5.0)
+        except Exception as exc:
+            logger.warning("Could not mark scheduler slot completed (%s).", exc)
 
     async def _release_slot(self, now: datetime) -> None:
         """Release the slot if the debate failed or timed out so retries are not blocked."""
@@ -324,11 +399,21 @@ class DebateScheduler:
         slot_val = self._slot_value(now, self.interval_minutes)
         slot_key = self._slot_key()
         try:
-            async with async_session_factory() as session:
-                row = await session.get(AppKVModel, slot_key)
-                if row is not None and row.value == slot_val:
-                    row.value = ""
-                    await session.commit()
+            async def _do_release():
+                async with async_session_factory() as session:
+                    row = await session.get(AppKVModel, slot_key)
+                    if row is not None and row.value:
+                        matches = row.value == slot_val
+                        if not matches:
+                            try:
+                                parsed = json.loads(row.value)
+                                matches = isinstance(parsed, dict) and parsed.get("slot") == slot_val
+                            except (ValueError, TypeError):
+                                matches = False
+                        if matches:
+                            row.value = ""
+                            await session.commit()
+            await asyncio.wait_for(_do_release(), timeout=5.0)
         except Exception as exc:
             logger.warning("Could not release failed scheduler slot (%s).", exc)
 
@@ -338,15 +423,25 @@ class DebateScheduler:
         now = datetime.now(IST)
         claimed = False
         try:
-            if not await self._claim_slot(now):
+            claim_outcome = await self._claim_slot_status(now)
+            if claim_outcome == SLOT_ALREADY_CLAIMED:
                 self.status_text = "Slot already claimed (restart/duplicate guard)"
                 logger.info("Skipped duplicate scheduler slot for user=%s symbol=%s", self.user_id, self.symbol)
+                return
+            if claim_outcome == SLOT_CLAIM_TIMEOUT:
+                self.last_error = "Scheduler slot claim timed out (CLAIM_TIMEOUT)"
+                self.status_text = "Slot check timed out - retrying next slot"
+                return
+            if claim_outcome == SLOT_DATABASE_UNAVAILABLE:
+                self.last_error = "Scheduler slot check failed (DATABASE_UNAVAILABLE)"
+                self.status_text = "Database unavailable during slot check - retrying next slot"
                 return
             claimed = True
             logger.info("Scheduled debate for %s ...", self.symbol)
             job = await debate_engine.start_debate_job(symbol=self.symbol, user_id=self.user_id, source="scheduled")
             self.last_job_id = job["job_id"]
             session = await debate_engine.wait_debate_job(job["job_id"], user_id=self.user_id)
+            await self._mark_slot_completed(now)
             # Attaching to a manual analysis must not authorize automatic execution.
             scheduled_job = job.get("source") == "scheduled"
             self.last_run = datetime.now(IST).isoformat()

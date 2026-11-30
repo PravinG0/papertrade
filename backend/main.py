@@ -366,6 +366,7 @@ class PayoffRequest(BaseModel):
 
 class DebateRunRequest(BaseModel):
     symbol: str = Field(default="NIFTY", description="Index symbol: NIFTY or BANKNIFTY")
+    request_id: Optional[str] = Field(default=None, description="Optional client idempotency key for job recovery")
 
 
 class DebateExecuteRequest(BaseModel):
@@ -1468,7 +1469,22 @@ async def start_debate_job_endpoint(
 ):
     """Start an asynchronous NIFTY AI debate job and return immediately with job_id."""
     target_symbol = active_index_or_400(symbol or (req.symbol if req else "NIFTY"))
-    return await debate_engine.start_debate_job(target_symbol, user_id=current_user.id)
+    req_id = req.request_id if req else None
+    return await debate_engine.start_debate_job(target_symbol, user_id=current_user.id, request_id=req_id)
+
+
+@app.get("/api/debate/active")
+async def get_active_debate_job_endpoint(
+    symbol: str = Query(default="NIFTY"),
+    request_id: Optional[str] = Query(default=None),
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Recover an active or idempotently-matched debate job if the submission response was lost."""
+    target_symbol = active_index_or_400(symbol)
+    job = debate_engine.get_active_or_recent_job(target_symbol, user_id=current_user.id, request_id=request_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="No active debate job found.")
+    return job
 
 
 @app.get("/api/debate/job/{job_id}")
@@ -1477,7 +1493,7 @@ async def get_debate_job_endpoint(
     current_user: UserModel = Depends(get_current_user),
 ):
     """Poll status, stage progress, and completed session for an asynchronous debate job."""
-    job = debate_engine.get_debate_job(job_id, user_id=current_user.id)
+    job = await debate_engine.get_debate_job_with_recovery(job_id, user_id=current_user.id)
     if not job:
         raise HTTPException(status_code=404, detail="Debate job not found.")
     return job
