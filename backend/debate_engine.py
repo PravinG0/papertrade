@@ -325,23 +325,23 @@ class DebateEngine:
             frames['5m'] = frame_features(candles)
             frame_rows['5m'] = candles
 
-            # Aggregate 15m and 1h from genuine completed 5m bars first to cut historical API load
-            for frame, mins, span in (('15m', 15, '15d'), ('1h', 60, '30d')):
-                agg = aggregate_candles(candles, mins, get_session_bounds)
-                if len(agg) >= 50:
-                    try:
-                        frame_rows[frame] = validated_bars(agg, now, frame, get_session_bounds)
-                        frames[frame] = frame_features(frame_rows[frame])
-                        continue
-                    except ValueError:
-                        pass
-                meta = await angel_service.get_candles_with_meta(sym, interval=frame, range_period=span)
-                if meta.get('source') not in ('live', 'cached'):
-                    raise ValueError(f"Required {frame} historical candles unavailable for {sym}: {meta.get('reason') or meta.get('error_code') or 'unavailable'}")
-                frame_rows[frame] = meta.get('candles') or []
-                frames[frame] = frame_features(validated_bars(frame_rows[frame], now, frame, get_session_bounds))
+            # Aggregate 15m from genuine completed 5m bars (15d => ~250 bars) to cut historical API load;
+            # fetch 1h natively with 60d (~290 bars) so validated_bars(minimum=50, 85% of 200) is satisfied.
+            agg_15m = aggregate_candles(candles, 15, get_session_bounds)
+            if len(agg_15m) >= 170:
+                try:
+                    frame_rows['15m'] = validated_bars(agg_15m, now, '15m', get_session_bounds)
+                    frames['15m'] = frame_features(frame_rows['15m'])
+                except ValueError:
+                    pass
+            if '15m' not in frames:
+                meta_15m = await angel_service.get_candles_with_meta(sym, interval='15m', range_period='15d')
+                if meta_15m.get('source') not in ('live', 'cached'):
+                    raise ValueError(f"Required 15m historical candles unavailable for {sym}: {meta_15m.get('reason') or meta_15m.get('error_code') or 'unavailable'}")
+                frame_rows['15m'] = meta_15m.get('candles') or []
+                frames['15m'] = frame_features(validated_bars(frame_rows['15m'], now, '15m', get_session_bounds))
 
-            for frame, span in (('1d', '1y'), ('1m', '5d')):
+            for frame, span in (('1h', '60d'), ('1d', '1y'), ('1m', '5d')):
                 meta = await angel_service.get_candles_with_meta(sym, interval=frame, range_period=span)
                 if meta.get('source') not in ('live', 'cached'):
                     raise ValueError(f"Required {frame} historical candles unavailable for {sym}: {meta.get('reason') or meta.get('error_code') or 'unavailable'}")

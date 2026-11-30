@@ -220,6 +220,19 @@ async def _periodic_mtm_loop() -> None:
             await asyncio.sleep(2.0)
 
 
+async def _historical_warmup_loop():
+    await asyncio.sleep(8.0)
+    while True:
+        try:
+            if angel_service.is_configured():
+                await angel_service.warmup_historical("NIFTY")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Historical warmup cycle skipped: %s", exc)
+        await asyncio.sleep(90.0 if _is_market_open() else 300.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _mtm_task
@@ -242,7 +255,7 @@ async def lifespan(app: FastAPI):
     if settings.CLOUD_PRODUCTION:
         from mcx_exit_monitor import McxExitMonitor
         mcx_tick_monitor=McxExitMonitor(angel_service)
-    mcx_tasks = [asyncio.create_task(monitor_loop(mcx_tick_monitor)), asyncio.create_task(scheduler_loop()), asyncio.create_task(monitor_shadow_loop()), asyncio.create_task(_market_push_loop())]
+    mcx_tasks = [asyncio.create_task(monitor_loop(mcx_tick_monitor)), asyncio.create_task(scheduler_loop()), asyncio.create_task(monitor_shadow_loop()), asyncio.create_task(_market_push_loop()), asyncio.create_task(_historical_warmup_loop())]
     if mcx_tick_monitor: mcx_tasks.append(asyncio.create_task(mcx_tick_monitor.run()))
     if settings.CLOUD_PRODUCTION:
         from exit_monitor import ExitMonitor
@@ -514,6 +527,12 @@ async def gemini_quota_status(current_user: UserModel = Depends(get_current_user
     from gemini_gateway import models_status, token_status
     tok = await token_status()
     return {**tok, "models": await models_status()}
+
+
+@app.get('/api/market/historical-readiness')
+async def historical_readiness_endpoint(symbol: str = Query(default="NIFTY"), current_user: UserModel = Depends(get_current_user)):
+    sym = active_index_or_400(symbol)
+    return {"symbol": sym, "timeframes": angel_service.historical_readiness(sym)}
 
 
 @app.get("/api/indices", dependencies=[Depends(require_market_access)])

@@ -278,3 +278,15 @@ def test_aggregate_candles_from_5m():
     incomplete = bars_5m[:-1]
     assert len(aggregate_candles(incomplete, 60, bounds)) == 0
     assert len(aggregate_candles(incomplete, 15, bounds)) == 3
+
+
+def test_historical_readiness_states():
+    import time as _time
+    from angel_service import AngelService
+    svc = AngelService()
+    svc._candle_cooldown_until = _time.time() + 10.0
+    svc._last_candle_error = "HTTP_403"
+    rows = svc.historical_readiness("NIFTY")
+    assert [r["timeframe"] for r in rows] == ["1m", "5m", "15m", "1h", "1d"]
+    assert all(r["status"] == "BROKER COOLDOWN" for r in rows)
+    assert all(r["required"] == 50 for r in rows)

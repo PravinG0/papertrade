@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { getBrokerQuota, getGeminiQuota } from '../api';
+import { getBrokerQuota, getGeminiQuota, getHistoricalReadiness } from '../api';
 
 export default function BrokerQuotaPanel() {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState(null);
   const [gemini, setGemini] = useState(null);
+  const [readiness, setReadiness] = useState(null);
   const [error, setError] = useState(false);
   useEffect(() => {
     if (!open) return;
@@ -12,7 +13,11 @@ export default function BrokerQuotaPanel() {
     let timer;
     async function refresh() {
       try {
-        const [brokerRes, geminiRes] = await Promise.allSettled([getBrokerQuota(), getGeminiQuota()]);
+        const [brokerRes, geminiRes, readyRes] = await Promise.allSettled([
+          getBrokerQuota(),
+          getGeminiQuota(),
+          getHistoricalReadiness('NIFTY'),
+        ]);
         if (!alive) return;
         if (brokerRes.status === 'fulfilled') {
           setData(brokerRes.value.data);
@@ -22,6 +27,9 @@ export default function BrokerQuotaPanel() {
         }
         if (geminiRes.status === 'fulfilled') {
           setGemini(geminiRes.value.data);
+        }
+        if (readyRes.status === 'fulfilled') {
+          setReadiness(readyRes.value.data);
         }
       } catch {
         if (alive) setError(true);
@@ -121,6 +129,50 @@ export default function BrokerQuotaPanel() {
                   </table>
                 </div>
               )}
+            </div>
+          )}
+
+          {Array.isArray(readiness?.timeframes) && readiness.timeframes.length > 0 && (
+            <div className="border-t border-slate-200 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <span className="font-semibold text-ink">Historical Candle Readiness · {readiness.symbol}</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left min-w-[760px]">
+                  <thead>
+                    <tr>
+                      {['Timeframe', 'Status', 'Req / Avail / Valid', 'Oldest', 'Latest Completed', 'Source', 'Last Backfill', 'Cooldown', 'Error'].map(t => (
+                        <th key={t} className="p-1.5 whitespace-nowrap">{t}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {readiness.timeframes.map(tf => (
+                      <tr key={tf.timeframe} className="border-t border-slate-200">
+                        <td className="p-1.5 font-mono font-semibold text-ink">{tf.timeframe}</td>
+                        <td className="p-1.5 whitespace-nowrap">
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            tf.status === 'READY'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : tf.status === 'WARMING UP'
+                                ? 'bg-cyan-50 text-cyan-700'
+                                : 'bg-rose-50 text-rose-700'
+                          }`}>
+                            {tf.status}
+                          </span>
+                        </td>
+                        <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.required} / {tf.available} / {tf.consecutive_valid}</td>
+                        <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.oldest_ts || '—'}</td>
+                        <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.latest_ts || '—'}</td>
+                        <td className="p-1.5 whitespace-nowrap">{tf.source}</td>
+                        <td className="p-1.5 tabular-nums whitespace-nowrap">{tf.last_backfill || '—'}</td>
+                        <td className="p-1.5 tabular-nums whitespace-nowrap">{Math.ceil(tf.cooldown_seconds || 0)}s</td>
+                        <td className="p-1.5 max-w-[200px] truncate text-rose-700" title={tf.error || ''}>{tf.error || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>

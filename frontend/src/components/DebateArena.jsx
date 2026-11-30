@@ -125,10 +125,20 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
   const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const tsStr = String(debateTimestamp || snapshot.timestamp || '');
   const isHistoricalSession = Boolean(isArchived || (tsStr && !tsStr.startsWith(todayIst)));
-  const effectiveStatus = dataStatus === 'live' && isHistoricalSession ? 'historical_live' : dataStatus;
+  let isOutdatedSnapshot = false;
+  if (tsStr && !isHistoricalSession) {
+    const parsedMs = Date.parse(tsStr.replace(' IST', '+05:30').replace(' ', 'T'));
+    if (Number.isFinite(parsedMs) && Date.now() - parsedMs > 10 * 60 * 1000) {
+      isOutdatedSnapshot = true;
+    }
+  }
+  const effectiveStatus = dataStatus === 'live'
+    ? (isHistoricalSession ? 'historical_live' : isOutdatedSnapshot ? 'outdated_snapshot' : 'live')
+    : dataStatus;
   const statusStyles = {
     live: 'bg-emerald-950 text-emerald-300 border-emerald-700/60',
     historical_live: 'bg-slate-900 text-slate-300 border-slate-700/60',
+    outdated_snapshot: 'bg-amber-950 text-amber-300 border-amber-700/60',
     cached: 'bg-cyan-950 text-cyan-300 border-cyan-700/60',
     stale: 'bg-amber-950 text-amber-300 border-amber-700/60',
     simulated: 'bg-purple-950 text-purple-300 border-purple-700/60',
@@ -138,6 +148,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
   const statusLabel = {
     live: 'LIVE DATA',
     historical_live: 'RECORDED LIVE',
+    outdated_snapshot: 'RECORDED SNAPSHOT (OUTDATED)',
     cached: 'CACHED DATA',
     stale: 'STALE DATA',
     simulated: 'SIMULATED',

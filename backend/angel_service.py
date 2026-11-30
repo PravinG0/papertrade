@@ -856,6 +856,8 @@ class AngelService:
             days = 15
         elif range_period.lower() in ("1mo", "30d"):
             days = 30
+        elif range_period.lower() in ("60d", "2mo"):
+            days = 60
         elif range_period.lower() in ("1y", "1year"):
             days = 365
 
@@ -1633,6 +1635,95 @@ class AngelService:
             "chain": chain_rows,
             "timestamp": now_dt.isoformat(),
         }
+
+    def historical_readiness(self, symbol: str = "NIFTY") -> list[dict[str, Any]]:
+        """Return per-timeframe historical cache readiness without hitting the broker."""
+        from config import get_session_bounds
+        from quant_engine import validated_bars
+        from completed_cache import current as cache_current, aggregate_candles
+
+        sym_norm = normalize_index_symbol(symbol)
+        spec = INDEX_CONFIG.get(sym_norm, INDEX_CONFIG["NIFTY"])
+        now_dt = datetime.now(tz=IST)
+        cooldown_rem = max(0.0, self._candle_cooldown_until - time.time())
+        last_err = getattr(self, "_last_candle_error", None)
+
+        frames_cfg = [
+            ("1m", "ONE_MINUTE", "5d"),
+            ("5m", "FIVE_MINUTE", "15d"),
+            ("15m", "FIFTEEN_MINUTE", "15d"),
+            ("1h", "ONE_HOUR", "60d"),
+            ("1d", "ONE_DAY", "1y"),
+        ]
+        rows_5m_entry = self._completed_candles.get(f"{spec['exchange']}_{spec['token']}_FIVE_MINUTE_15d") or self._last_valid_candles.get(f"{spec['exchange']}_{spec['token']}_FIVE_MINUTE_15d")
+        rows_5m = rows_5m_entry[1] if rows_5m_entry else []
+
+        out = []
+        for frame, angel_iv, span in frames_cfg:
+            ckey = f"{spec['exchange']}_{spec['token']}_{angel_iv}_{span}"
+            entry = self._completed_candles.get(ckey) or self._last_valid_candles.get(ckey)
+            rows = entry[1] if entry else []
+            fetched_ts = entry[0] if entry else None
+            src = "completed_cache" if ckey in self._completed_candles else ("memory" if entry else "none")
+            if frame == "15m" and not rows and rows_5m:
+                rows = aggregate_candles(rows_5m, 15, get_session_bounds)
+                fetched_ts = rows_5m_entry[0] if rows_5m_entry else None
+                src = "aggregated_5m"
+
+            consecutive = 0
+            status = "WARMING UP"
+            err_msg = None
+            if rows:
+                try:
+                    v = validated_bars(rows, now_dt, frame, get_session_bounds)
+                    consecutive = len(v)
+                    status = "READY" if cache_current(rows, now_dt, angel_iv, get_session_bounds) else "STALE DATA"
+                except ValueError as exc:
+                    err_msg = str(exc)
+                    status = "INSUFFICIENT HISTORY"
+            elif cooldown_rem > 0:
+                status = "BROKER COOLDOWN"
+                err_msg = last_err
+            elif last_err and "403" in str(last_err):
+                status = "BROKER REJECTED"
+                err_msg = last_err
+
+            oldest_ist = datetime.fromtimestamp(rows[0]["time"], IST).strftime("%Y-%m-%d %H:%M IST") if rows else None
+            latest_ist = datetime.fromtimestamp(rows[-1]["time"], IST).strftime("%Y-%m-%d %H:%M IST") if rows else None
+            out.append({
+                "instrument": sym_norm,
+                "timeframe": frame,
+                "required": 50,
+                "available": len(rows),
+                "consecutive_valid": consecutive,
+                "oldest_ts": oldest_ist,
+                "latest_ts": latest_ist,
+                "missing": max(0, 50 - consecutive),
+                "source": src,
+                "last_backfill": datetime.fromtimestamp(fetched_ts, IST).strftime("%H:%M:%S IST") if fetched_ts else None,
+                "error": err_msg or (last_err if status != "READY" else None),
+                "cooldown_seconds": round(cooldown_rem, 1),
+                "status": status,
+            })
+        return out
+
+    async def warmup_historical(self, symbol: str = "NIFTY") -> dict[str, Any]:
+        """Paced background backfill of NIFTY historical timeframes into completed_cache."""
+        if not self.is_configured():
+            return {"skipped": "not_configured"}
+        sym_norm = normalize_index_symbol(symbol)
+        results = {}
+        # Warm 5m (15d -> also covers 15m), 1h (60d), 1d (1y), and 1m (5d)
+        for frame, span in (("5m", "15d"), ("1h", "60d"), ("1d", "1y"), ("1m", "5d")):
+            if time.time() < self._candle_cooldown_until:
+                results[frame] = "cooldown"
+                break
+            meta = await self.get_candles_with_meta(sym_norm, interval=frame, range_period=span)
+            results[frame] = f"{meta.get('source')}:{len(meta.get('candles') or [])}"
+            if meta.get("error_code") in ("HTTP_403", "HTTP_429", "RATE_LIMIT_COOLDOWN", "QuotaExceeded"):
+                self._last_candle_error = meta.get("reason") or meta.get("error_code")
+                break
+        return results
 
 
 # Singleton accessor

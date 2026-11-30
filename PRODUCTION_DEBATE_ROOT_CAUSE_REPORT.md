@@ -36,3 +36,21 @@
 
 ## 4. Production Live Verification Status
 - Authenticated live NIFTY & MCX end-to-end debate runs in production require a signed-in browser session on `https://papertrade-ebon.vercel.app` (with the updated `GEMINI_API_KEY` active on Render) so production Supabase `pravin_g` data and SmartAPI session remain isolated and undisturbed.
+
+---
+
+## 5. Historical Market-Data Follow-Up (`87be8da` → Current Fix)
+- **Live Render Trace (`12:41:57 IST`, `87be8da`):** `/api/status` `last_debate_trace` recorded `job-969d97342358` failing at `37.03s` with `timings: {}` (before Gemini was invoked) due to `Angel One historical API rate-limited/rejected (HTTP 403); retry in 8s.` alongside `ValueError: 1h: only 24 consecutive completed candles; minimum 50 required (stale, gaps or insufficient warm-up).`
+- **Root Causes:**
+  1. `quant_engine.validated_bars()` requires `len(clean) >= 50` and `len(clean) >= int(0.85 * len(expected))` (`170` of `200` expected bars). Neither `15d` of `5m` (~70 `1h` bars) nor `30d` of `1h` (~147 bars) can reach `170`.
+  2. Sequential uncached multi-timeframe REST calls inside `build_snapshot()` (compounded by chart polling) triggered Angel One historical `HTTP 403` rate limits.
+  3. `MarketMatrixBar` in `DebateArena.jsx` labeled any same-day snapshot as `LIVE DATA` even when stale (`12:27:20 IST` shown at `12:38 IST`).
+- **Fixes Applied:**
+  1. Added `60d`/`2mo` support in `angel_service.get_candles_with_meta()` and updated `debate_engine.build_snapshot()` to fetch native `1h` (`60d`) while keeping `15m` aggregated from `5m` (`15d` when `>= 170`, else REST fallback), failing fast before Gemini quota reservation.
+  2. Added paced background `warmup_historical()` (`_historical_warmup_loop()` in `main.py` lifespan) to populate `completed_cache` outside active debate requests.
+  3. Added `historical_readiness()`, `GET /api/market/historical-readiness`, and the Historical Candle Readiness table in `BrokerQuotaPanel.jsx` (`READY`, `WARMING UP`, `INSUFFICIENT HISTORY`, `STALE DATA`, `BROKER COOLDOWN`, `BROKER REJECTED`).
+  4. Updated `DebateArena.jsx` `MarketMatrixBar` to show `RECORDED SNAPSHOT (OUTDATED)` when a today snapshot is older than `10` minutes.
+- **Verification (`2026-11-30`):**
+  - `PYTHONPATH=backend:. python3 -m pytest -q backend/tests`: **456 passed, 1 skipped** (includes `test_historical_readiness_states`).
+  - `node --test frontend/tests/*.test.js`: **33 passed, 0 failed**.
+  - `cd frontend && npm run build`: Passed (`1,598` modules, `dist/assets/index-CzyLRVxo.js`).

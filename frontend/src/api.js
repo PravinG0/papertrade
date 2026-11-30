@@ -64,6 +64,8 @@ api.auth = auth;
 export const getStatus = () => api.get('/status');
 export const getBrokerQuota = () => api.get('/broker/quota');
 export const getGeminiQuota = () => api.get('/gemini/quota');
+export const getHistoricalReadiness = (symbol = 'NIFTY') =>
+  api.get('/market/historical-readiness', { params: { symbol } });
 
 export const getIndices = () => api.get('/indices');
 
