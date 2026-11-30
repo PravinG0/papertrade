@@ -167,7 +167,7 @@ export default function McxResearch({ signedIn, userId }) {
   return <section className="max-w-7xl mx-auto space-y-4 text-ink">
     <header className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2"><span className="text-xs font-bold text-cyan-800 bg-cyan-50 rounded-full px-3 py-1">CLOUD V6.2.1 · MCX</span><span className="text-xs font-bold text-amber-900 bg-amber-100 rounded-full px-3 py-1">Isolated MCX Paper Wallet</span></div>
+        <div className="flex flex-wrap items-center gap-2"><span className="text-xs font-bold text-[#0e7490] bg-[#ecfeff] border border-[#a5f3fc] rounded-full px-3 py-1">CLOUD V6.2.1 · MCX</span><span className="text-xs font-bold text-[#92400e] bg-[#fef3c7] border border-[#fde68a] rounded-full px-3 py-1">Isolated MCX Paper Wallet</span></div>
       </div>
       <h1 className="text-2xl font-bold mt-3 text-ink">Crude Oil (MCX)</h1>
       <p className="mt-1 text-sm text-slate-600">Live MCX CRUDEOIL futures &amp; options (contract master lot sizes). Isolated from your NSE index wallet.</p>
@@ -201,10 +201,10 @@ export default function McxResearch({ signedIn, userId }) {
 
       <div className="overflow-x-auto">
         <table className="w-full text-xs text-left whitespace-nowrap">
-          <thead className="bg-slate-900 text-slate-200">
+          <thead className="bg-[#f1f5f9] text-[#0f172a] border-b border-slate-200">
             <tr>
               {chainFilter !== 'PE' && <><th className="p-2">CE LTP / Ask</th><th className="p-2">OI</th><th className="p-2">Action</th></>}
-              <th className="p-2 text-center bg-slate-800">STRIKE</th>
+              <th className="p-2 text-center bg-[#e2e8f0] text-[#0f172a]">STRIKE</th>
               {chainFilter !== 'CE' && <><th className="p-2">Action</th><th className="p-2">PE LTP / Ask</th><th className="p-2">OI</th></>}
             </tr>
           </thead>
@@ -223,20 +223,20 @@ export default function McxResearch({ signedIn, userId }) {
                 </button>
               ) : '—';
               return (
-                <tr key={row.strike} className={`border-t border-slate-200 ${atm ? 'bg-cyan-50/60' : ''}`}>
+                <tr key={row.strike} className={`border-t border-slate-200 ${atm ? 'bg-[#ecfeff]' : 'bg-white'}`}>
                   {chainFilter !== 'PE' && (
                     <>
-                      <td className="p-2 font-mono">{row.CE ? `${price(row.CE.ltp)} / ${price(row.CE.ask)}` : '—'}</td>
-                      <td className="p-2 font-mono text-slate-600">{row.CE ? integer(row.CE.oi) : '—'}</td>
+                      <td className="p-2 font-mono text-[#0f172a]">{row.CE ? `${price(row.CE.ltp)} / ${price(row.CE.ask)}` : '—'}</td>
+                      <td className="p-2 font-mono text-[#475569]">{row.CE ? integer(row.CE.oi) : '—'}</td>
                       <td className="p-2">{buyBtn(row.CE)}</td>
                     </>
                   )}
-                  <td className="p-2 text-center font-mono font-bold bg-slate-50 text-ink">{price(row.strike)}</td>
+                  <td className="p-2 text-center font-mono font-bold bg-[#f1f5f9] text-[#0f172a]">{price(row.strike)}</td>
                   {chainFilter !== 'CE' && (
                     <>
                       <td className="p-2">{buyBtn(row.PE)}</td>
-                      <td className="p-2 font-mono">{row.PE ? `${price(row.PE.ltp)} / ${price(row.PE.ask)}` : '—'}</td>
-                      <td className="p-2 font-mono text-slate-600">{row.PE ? integer(row.PE.oi) : '—'}</td>
+                      <td className="p-2 font-mono text-[#0f172a]">{row.PE ? `${price(row.PE.ltp)} / ${price(row.PE.ask)}` : '—'}</td>
+                      <td className="p-2 font-mono text-[#475569]">{row.PE ? integer(row.PE.oi) : '—'}</td>
                     </>
                   )}
                 </tr>
@@ -257,8 +257,8 @@ export default function McxResearch({ signedIn, userId }) {
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="text-slate-600">Candles: {meta?.source || 'unavailable'} · {meta?.last_candle_ist || 'No confirmed latest candle'}</span>
         <div className="flex items-center gap-1.5">
-          <button type="button" onClick={() => setShowEma20(v => !v)} className={`px-2 py-0.5 rounded font-semibold ${showEma20 ? 'bg-amber-100 text-amber-900' : 'bg-slate-100 text-slate-600'}`}>EMA20</button>
-          <button type="button" onClick={() => setShowEma50(v => !v)} className={`px-2 py-0.5 rounded font-semibold ${showEma50 ? 'bg-sky-100 text-sky-900' : 'bg-slate-100 text-slate-600'}`}>EMA50</button>
+          <button type="button" onClick={() => setShowEma20(v => !v)} className={`px-2 py-0.5 rounded font-semibold ${showEma20 ? 'bg-amber-600 text-white' : 'bg-[#eef1f6] text-[#475569]'}`}>EMA20</button>
+          <button type="button" onClick={() => setShowEma50(v => !v)} className={`px-2 py-0.5 rounded font-semibold ${showEma50 ? 'bg-sky-600 text-white' : 'bg-[#eef1f6] text-[#475569]'}`}>EMA50</button>
         </div>
       </div>
       {chartError && <p role="alert" className="text-sm text-amber-800">{chartError}</p>}
@@ -272,7 +272,7 @@ export default function McxResearch({ signedIn, userId }) {
           {!!mcxPaper.positions?.length && <button type="button" onClick={handleMcxSquareoff} className="px-2.5 py-1 rounded bg-rose-600 text-white font-semibold">Square Off MCX</button>}
         </div>
         {mcxPaper.positions?.some(p=>p.exit_due) && <p role="alert" className="bg-amber-50 text-amber-900 rounded p-2">Square-off due. Open positions remain unresolved until a fresh executable bid is available. Check feed and contract expiry.</p>}
-        {pendingRequest && <button type="button" disabled={buying} onClick={()=>handleMcxBuy(pendingRequest.symbol)} className="p-2 rounded bg-amber-100 text-amber-900 font-semibold">Check / retry pending order: {pendingRequest.symbol}</button>}
+        {pendingRequest && <button type="button" disabled={buying} onClick={()=>handleMcxBuy(pendingRequest.symbol)} className="p-2 rounded bg-[#fef3c7] text-[#92400e] font-semibold">Check / retry pending order: {pendingRequest.symbol}</button>}
         {orderMsg && <div className="p-2 rounded bg-cyan-50 text-cyan-900 font-medium">{orderMsg}</div>}
         {!!mcxPaper.positions?.length && (
           <div className="overflow-x-auto"><table className="w-full text-left whitespace-nowrap"><thead><tr className="text-slate-600"><th className="p-1.5">Symbol</th><th className="p-1.5">Qty</th><th className="p-1.5">Entry</th><th className="p-1.5">LTP</th><th className="p-1.5">SL/Tgt</th><th className="p-1.5">P&amp;L</th></tr></thead><tbody>{mcxPaper.positions.map(p => <tr key={p.id} className="border-t"><td className="p-1.5 font-medium">{p.symbol}</td><td className="p-1.5">{p.quantity}</td><td className="p-1.5">₹{price(p.entry_price)}</td><td className="p-1.5">₹{price(p.ltp)} {p.quote_stale && <span className="text-amber-700">Stale</span>}</td><td className="p-1.5">{price(p.stop_loss)} / {price(p.target)}</td><td className={`p-1.5 font-bold ${p.unrealized_pnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>₹{price(p.unrealized_pnl)}</td></tr>)}</tbody></table></div>

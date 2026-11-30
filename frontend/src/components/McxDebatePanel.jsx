@@ -29,10 +29,10 @@ const FRAME_ORDER = ['1d', '1h', '15m', '5m', '1m'];
 
 function dirBadge(dir) {
   const d = String(dir || 'UNKNOWN').toUpperCase();
-  if (d === 'BULLISH') return 'text-emerald-700 bg-emerald-50 border-emerald-200';
-  if (d === 'BEARISH') return 'text-rose-700 bg-rose-50 border-rose-200';
-  if (d === 'NEUTRAL' || d === 'SIDEWAYS') return 'text-amber-800 bg-amber-50 border-amber-200';
-  return 'text-slate-600 bg-slate-100 border-slate-200';
+  if (d === 'BULLISH') return 'text-[#047857] bg-[#ecfdf5] border-[#a7f3d0]';
+  if (d === 'BEARISH') return 'text-[#be123c] bg-[#fff1f2] border-[#fecdd3]';
+  if (d === 'NEUTRAL' || d === 'SIDEWAYS') return 'text-[#92400e] bg-[#fffbeb] border-[#fde68a]';
+  return 'text-[#475569] bg-[#f8fafc] border-[#e2e8f0]';
 }
 
 function MarketMatrixBar({ result }) {
@@ -47,11 +47,11 @@ function MarketMatrixBar({ result }) {
   else if (isPartial) statusKey = 'partial';
 
   const statusStyles = {
-    live: 'bg-emerald-950 text-emerald-300 border-emerald-700/60',
-    cached: 'bg-cyan-950 text-cyan-300 border-cyan-700/60',
-    recorded_test: 'bg-amber-950 text-amber-300 border-amber-700/60',
-    partial: 'bg-amber-950 text-amber-300 border-amber-700/60',
-    unknown: 'bg-slate-800 text-slate-300 border-slate-700',
+    live: 'bg-[#ecfdf5] text-[#047857] border-[#a7f3d0]',
+    cached: 'bg-[#ecfeff] text-[#0e7490] border-[#a5f3fc]',
+    recorded_test: 'bg-[#fffbeb] text-[#92400e] border-[#fde68a]',
+    partial: 'bg-[#fffbeb] text-[#92400e] border-[#fde68a]',
+    unknown: 'bg-[#f1f5f9] text-[#334155] border-[#cbd5e1]',
   };
   const statusLabels = {
     live: 'RECORDED LIVE SNAPSHOT',
@@ -62,32 +62,32 @@ function MarketMatrixBar({ result }) {
   };
 
   return (
-    <div className="rounded-xl bg-slate-900 border border-slate-800 p-3 text-white space-y-2">
+    <div className="rounded-xl bg-[#f8fafc] border border-[#e2e8f0] p-3 text-[#0f172a] space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${statusStyles[statusKey] || statusStyles.unknown}`}>
             {statusLabels[statusKey] || statusLabels.unknown}
           </span>
           {snap.candle_provenance === 'mixed_observed_websocket' && (
-            <span className="text-[11px] text-amber-300 font-semibold">Contains observed WebSocket candles (paper analysis)</span>
+            <span className="text-[11px] text-[#92400e] font-semibold">Contains observed WebSocket candles (paper analysis)</span>
           )}
-          <span className="px-2 py-0.5 rounded-md border bg-slate-800 text-slate-200 border-slate-700 font-mono text-[10px] font-bold">
+          <span className="px-2 py-0.5 rounded-md border bg-[#eef2f6] text-[#334155] border-[#cbd5e1] font-mono text-[10px] font-bold">
             LAST DEBATE INDICATORS
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-300">
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[#475569]">
           {dq.recorded_as_of && <span>Recorded as of: {dateLabel(dq.recorded_as_of)}</span>}
           <span>Snapshot: {dateLabel(result?.timestamp)}</span>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-slate-200 pt-1 border-t border-slate-800">
-        <span>FUTURES <strong className="text-white">₹{num(snap.spot_price)}</strong></span>
-        <span>EMA 20/50 <strong className="text-cyan-300">{num(tf5.ema20)} / {num(tf5.ema50)}</strong></span>
-        <span>{snap.session_reference || 'VWAP'} <strong className="text-indigo-300">₹{num(snap.vwap)}</strong></span>
-        <span>RSI (14) <strong className="text-emerald-300">{num(tf5.rsi14)}</strong></span>
-        <span>SUPERTREND <strong className="text-amber-300">{snap.supertrend_direction || tf5.supertrend || '—'}</strong></span>
-        <span>REGIME <strong className="text-white">{snap.market_regime || 'UNKNOWN'}</strong></span>
+      <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-[#334155] pt-1.5 border-t border-[#e2e8f0]">
+        <span>FUTURES <strong className="text-[#0f172a]">₹{num(snap.spot_price)}</strong></span>
+        <span>EMA 20/50 <strong className="text-[#0e7490]">{num(tf5.ema20)} / {num(tf5.ema50)}</strong></span>
+        <span>{snap.session_reference || 'VWAP'} <strong className="text-[#4338ca]">₹{num(snap.vwap)}</strong></span>
+        <span>RSI (14) <strong className="text-[#047857]">{num(tf5.rsi14)}</strong></span>
+        <span>SUPERTREND <strong className="text-[#b45309]">{snap.supertrend_direction || tf5.supertrend || '—'}</strong></span>
+        <span>REGIME <strong className="text-[#0f172a]">{snap.market_regime || 'UNKNOWN'}</strong></span>
       </div>
     </div>
   );
@@ -96,7 +96,7 @@ function MarketMatrixBar({ result }) {
 function DebateResult({ result }) {
   if (!result) {
     return (
-      <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-sm text-slate-600">
+      <div className="rounded-xl border border-dashed border-[#cbd5e1] bg-[#f8fafc] p-6 text-center text-sm text-[#475569]">
         No completed MCX debate yet. Click <strong>Run AI Debate</strong> or start <strong>Auto-Debate</strong> to evaluate {`CRUDEOIL`}.
       </div>
     );
@@ -149,19 +149,19 @@ function DebateResult({ result }) {
       )}
 
       {result.timings && (
-        <details className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-ink">
+        <details className="rounded-xl border border-[#e2e8f0] bg-[#f8fafc] p-3 text-xs text-ink">
           <summary className="cursor-pointer font-semibold text-ink">Debate execution timings</summary>
           <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">
             {Object.entries(result.timings)
               .filter(([, v]) => Number.isFinite(v))
               .map(([k, v]) => (
-                <div key={k} className="border border-slate-200 bg-white rounded-lg p-2">
-                  <div className="text-slate-600 capitalize">{k.replace(/_sec$/, '').replaceAll('_', ' ')}</div>
+                <div key={k} className="border border-[#e2e8f0] bg-white rounded-lg p-2">
+                  <div className="text-[#475569] capitalize">{k.replace(/_sec$/, '').replaceAll('_', ' ')}</div>
                   <strong className="text-ink font-mono">{v.toFixed(2)}s</strong>
                 </div>
               ))}
           </div>
-          <p className="mt-2 text-slate-600">Parallel and nested stages may overlap; timings exclude ledger persistence.</p>
+          <p className="mt-2 text-[#475569]">Parallel and nested stages may overlap; timings exclude ledger persistence.</p>
         </details>
       )}
 
@@ -433,20 +433,20 @@ export default function McxDebatePanel({ future, expiry }) {
               className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
                 status?.enabled
                   ? 'bg-emerald-700 text-white border-emerald-700'
-                  : 'bg-slate-100 text-ink border-slate-300 hover:bg-slate-200'
+                  : 'bg-[#eef1f6] text-[#0f172a] border-[#cbd5e1] hover:bg-[#e2e8f0]'
               } disabled:opacity-50`}
             >
-              <span className={`w-2 h-2 rounded-full ${status?.enabled ? 'bg-emerald-300 animate-pulse' : 'bg-slate-400'}`} />
+              <span className={`w-2 h-2 rounded-full ${status?.enabled ? 'bg-emerald-300 animate-pulse' : 'bg-[#64748b]'}`} />
               Auto-Debate: {status?.enabled ? 'ON' : 'OFF'}
             </button>
 
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold bg-[#f1f5f9] text-[#334155] border border-[#e2e8f0]">
               <Activity className="w-3.5 h-3.5 text-cyan-700" />
               {status?.enabled ? 'Active Schedule' : 'Standby'} · {status?.session_active ? 'MARKET OPEN' : 'MARKET CLOSED'}
             </span>
 
             {status?.enabled && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-mono font-semibold bg-cyan-50 text-cyan-800 border border-cyan-200">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-mono font-semibold bg-[#ecfeff] text-[#0e7490] border border-[#a5f3fc]">
                 <Clock className="w-3.5 h-3.5" />
                 Next run in: {countdown}
               </span>
@@ -458,16 +458,16 @@ export default function McxDebatePanel({ future, expiry }) {
               <input type="checkbox" checked={auto} disabled={!status?.execution_available} onChange={(e) => setAuto(e.target.checked)} />
               Auto-Execute Judge Trades
               {!status?.execution_available && (
-                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">Disabled</span>
+                <span className="px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] text-[10px] font-bold">Disabled</span>
               )}
             </label>
 
-            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700" title="MCX scheduler runs during verified MCX market hours only">
+            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#334155]" title="MCX scheduler runs during verified MCX market hours only">
               <input type="checkbox" checked readOnly disabled />
               Market hours only
             </label>
 
-            <span className="px-2.5 py-1 rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-bold">
+            <span className="px-2.5 py-1 rounded-xl bg-[#eef2ff] text-[#3730a3] border border-[#c7d2fe] text-xs font-bold">
               Debates Run: {historyTotal}
             </span>
           </div>
@@ -553,7 +553,7 @@ export default function McxDebatePanel({ future, expiry }) {
             <button
               type="button"
               onClick={() => setHistoryOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-ink"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-semibold text-ink"
             >
               <History className="w-3.5 h-3.5" />
               History ({historyTotal})
@@ -588,7 +588,7 @@ export default function McxDebatePanel({ future, expiry }) {
         )}
 
         {historyOpen && (
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+          <div className="rounded-xl border border-[#e2e8f0] bg-[#f8fafc] p-3 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-ink">Recent MCX Debates ({historyTotal})</span>
               <button type="button" onClick={() => setHistoryOpen(false)} className="text-slate-600 hover:text-ink">
