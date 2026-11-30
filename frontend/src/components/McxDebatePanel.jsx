@@ -1,54 +1,791 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Brain,
+  CheckCircle2,
+  Clock,
+  History,
+  Loader2,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  TrendingDown,
+  TrendingUp,
+  X,
+} from 'lucide-react';
 import api from '../api';
-const dateLabel = t => t ? new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST' : '—';
-const errorText = e => (typeof e?.response?.data?.detail==='string' ? e.response.data.detail : e?.message) || 'MCX request failed. Check connection and backend logs.';
-const money = n => Number(n||0).toLocaleString('en-IN',{style:'currency',currency:'INR'});
-const field = 'rounded-lg border border-slate-200 bg-white text-ink px-3 py-2 w-full';
 
-function DebateResult({result}) {
-  if (!result) return <p className="text-sm text-slate-300">No completed MCX debate yet.</p>;
-  return <div className="space-y-3">
-    <div className="bg-[#eef1f6] border border-slate-200 rounded-lg p-3 text-ink"><strong>{result.verdict}</strong> · Judge proposal {result.judge?.verdict} · {result.judge?.confidence ?? '—'}/10 conviction <p className="text-xs text-slate-300">{result.future} · {result.expiry} · {dateLabel(result.timestamp)}</p></div>
-    {result.market_snapshot?.data_quality?.analysis_only && <div role="status" className="rounded-lg border border-amber-600 bg-amber-50 p-3 text-sm text-amber-900"><strong>{result.market_snapshot.data_quality.mode === "RECORDED_TEST" ? "OFF-MARKET TEST · Recorded data — execution blocked" : "PARTIAL DATA · Analysis only — execution blocked"}</strong>{result.market_snapshot.data_quality.recorded_as_of && <p>Recorded as of {dateLabel(result.market_snapshot.data_quality.recorded_as_of)}. Not a live quote.</p>}<ul className="mt-2 list-disc pl-5">{(result.market_snapshot.data_quality.warnings||[]).map((w,i)=><li key={i}>{w}</li>)}</ul></div>}
-    {result.timings && <details className="rounded border border-slate-800 p-3 text-xs"><summary className="cursor-pointer font-semibold">MCX analysis timings</summary><div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">{Object.entries(result.timings).filter(([,v])=>Number.isFinite(v)).map(([k,v])=><div key={k} className="border rounded p-2">{k.replace(/_sec$/,'').replaceAll('_',' ')}<br/><strong>{v.toFixed(2)}s</strong></div>)}</div><p className="mt-2 text-slate-400">Parallel and nested stages may overlap; timings exclude ledger persistence.</p></details>}
-    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">{Object.entries(result.market_snapshot?.timeframes||{}).map(([frame,v])=><div key={frame} className="rounded border border-slate-200 bg-white p-2 text-sm text-ink"><strong>{frame}</strong><div>{v.direction}</div><div className="text-xs text-slate-300">{v.count||0} bars</div></div>)}</div>
-    <div className="grid md:grid-cols-2 gap-3">{['bull','bear'].map(role=><article key={role} className="border border-slate-200 bg-white rounded-xl p-3 text-ink"><h3 className="font-bold capitalize text-ink">{role} Agent · {result[role]?.confidence ?? '—'}/10</h3><p className="text-sm mt-2 text-ink">{result[role]?.thesis || 'No thesis recorded.'}</p><ul className="list-disc pl-5 text-xs space-y-1 mt-2 text-slate-300">{(result[role]?.arguments||[]).map((v,i)=><li key={i}>{v}</li>)}</ul></article>)}</div>
-    <article className="border border-slate-200 bg-white rounded-xl p-3 text-ink"><h3 className="font-bold text-ink">Judge Agent</h3><p className="text-sm mt-2 text-ink">{result.judge?.reasoning || 'No reasoning recorded.'}</p><p className="text-xs mt-2 text-slate-300">Strike {result.recommended_strike||'—'} · Proposed premium {money(result.judge?.entry_price)} · SL {money(result.judge?.stop_loss)} · Target {money(result.judge?.target)}</p></article>
-    <article className="border border-slate-200 bg-white rounded-xl p-3 text-ink"><h3 className="font-bold text-ink">Quantitative Validation · {result.quantitative_validation?.eligible?'Direction passed':'Blocked'}</h3>{[...(result.quantitative_validation?.reasons||[]),...(result.option_validation?.reasons||[]),...(result.rechecked_direction?.reasons||[])].map((v,i)=><p key={i} className="text-xs mt-1 text-amber-300">{v}</p>)}<p className="text-sm mt-2 text-ink">Execution: {result.execution?.status||'NOT_EXECUTED'} {result.execution?.reason||''}</p></article>
-    <details className="border border-slate-200 bg-white rounded-xl p-3 text-ink"><summary className="font-semibold cursor-pointer text-ink">MCX Adaptive Learning Memory</summary><p className="text-xs mt-2 text-slate-300">Measured closed outcomes; research outcomes are hypothetical.</p>{Object.entries(result.memory||{}).map(([name,windows])=><div key={name} className="mt-3"><h4 className="font-semibold text-sm text-ink">{name.replaceAll('_',' ')}</h4><div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-1">{Object.entries(windows).map(([key,m])=><div className="border border-slate-200 rounded p-2 text-xs text-ink" key={key}>{key.replaceAll('_',' ')}<br/>{m.sample_size} trades · {m.wins} wins<br/>{money(m.net_pnl)}</div>)}</div></div>)}</details>
-  </div>;
+const dateLabel = (t) =>
+  t ? new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) + ' IST' : '—';
+const errorText = (e) =>
+  (typeof e?.response?.data?.detail === 'string' ? e.response.data.detail : e?.message) ||
+  'MCX request failed. Check connection and backend logs.';
+const money = (n) => Number(n || 0).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
+const num = (n) => (n != null && Number.isFinite(Number(n)) ? Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '—');
+const field = 'rounded-lg border border-slate-200 bg-white text-ink px-2.5 py-1.5 text-xs font-medium w-full';
+
+const FRAME_ORDER = ['1d', '1h', '15m', '5m', '1m'];
+
+function dirBadge(dir) {
+  const d = String(dir || 'UNKNOWN').toUpperCase();
+  if (d === 'BULLISH') return 'text-emerald-700 bg-emerald-50 border-emerald-200';
+  if (d === 'BEARISH') return 'text-rose-700 bg-rose-50 border-rose-200';
+  if (d === 'NEUTRAL' || d === 'SIDEWAYS') return 'text-amber-800 bg-amber-50 border-amber-200';
+  return 'text-slate-600 bg-slate-100 border-slate-200';
 }
 
-export default function McxDebatePanel({future,expiry}) {
-  const [status,setStatus]=useState(null), [interval,setIntervalValue]=useState(10), [lots,setLots]=useState(1), [cap,setCap]=useState(5), [auto,setAuto]=useState(false), [busy,setBusy]=useState(false), [err,setErr]=useState(''),[manual,setManual]=useState(null);
-  useEffect(()=>{let alive=true,timer; async function poll(){try{const r=await api.get('/mcx/debate/status',{timeout:35000}); if(alive){setStatus(r.data); setErr(prev=>prev&&prev.includes('timeout')?'':prev);}}catch(e){if(alive && !busy)setErr(errorText(e));}finally{if(alive)timer=setTimeout(poll,5000);}}poll();return()=>{alive=false;clearTimeout(timer);};},[]);
-  useEffect(()=>{if(status){setIntervalValue(status.interval);setLots(status.lots);setCap(status.max_trades);setAuto(status.auto_execute);}},[status?.generation]);
-  async function configure(enabled){setBusy(true);setErr('');try{const r=await api.post('/mcx/debate/config',enabled?{enabled,auto_execute:auto,interval,lots,max_trades:cap,future,expiry}:{enabled:false,auto_execute:false});setStatus(r.data);}catch(e){setErr(errorText(e));}finally{setBusy(false);}}
-  async function run(){setBusy(true);setErr('');try{const r=await api.post('/mcx/debate/run',null,{params:{future,expiry},timeout:180000});setManual(r.data);}catch(e){setErr(errorText(e));}finally{setBusy(false);}}
-  const result = manual && (!status?.last_debate || manual.timestamp>=status.last_debate.timestamp)?manual:status?.last_debate;
-  return <section className="bg-white border border-slate-200 rounded-2xl p-4 space-y-4 text-ink">
-    <header className="flex flex-wrap gap-2 justify-between"><h2 className="font-bold text-lg text-ink">MCX Auto-Debate</h2><span className="rounded bg-[#eef1f6] text-ink px-3 py-1 text-xs font-semibold">{status?.enabled?'SCHEDULED':'STOPPED'} · {status?.session_active?'MARKET OPEN':'MARKET CLOSED / UNVERIFIED'}</span></header>
-    <p className="text-sm text-slate-300">Independent commodity Bull, Bear and Judge agents. Scheduled debates continue while the backend is running. Manual debate never places primary orders.</p>
-    <div className="grid sm:grid-cols-3 gap-3"><label className="text-xs font-semibold text-ink">Debate interval (minutes)<select className={field} value={interval} onChange={e=>setIntervalValue(Number(e.target.value))}>{[3,5,10,15,30].map(v=><option key={v}>{v}</option>)}</select></label><label className="text-xs font-semibold text-ink">Lots<input className={field} type="number" min="1" max="20" value={lots} onChange={e=>setLots(Number(e.target.value))}/></label><label className="text-xs font-semibold text-ink">Daily auto-trade cap (0 = risk rules only)<input className={field} type="number" min="0" max="100" value={cap} onChange={e=>setCap(Number(e.target.value))}/></label></div>
-    <label className="flex items-center gap-2 text-sm text-ink"><input type="checkbox" checked={auto} disabled={!status?.execution_available} onChange={e=>setAuto(e.target.checked)}/> Auto-execute paper trades {!status?.execution_available&&'(operator verification required)'}</label>
-    <div className="flex flex-wrap gap-2"><button disabled={busy||!future||!expiry} onClick={()=>configure(true)} className="px-4 py-2 bg-emerald-700 text-white rounded-lg disabled:opacity-50">{status?.enabled?'Update scheduler':'Start Auto-Debate'}</button><button disabled={busy||!status?.enabled} onClick={()=>configure(false)} className="px-4 py-2 bg-rose-700 text-white rounded-lg disabled:opacity-50">Stop</button><button disabled={busy||!future||!expiry} onClick={run} className="px-4 py-2 bg-indigo-700 text-white rounded-lg disabled:opacity-50">{busy?'Working…':'Run debate now'}</button></div>
-    <p className="text-xs text-slate-300">Scheduled contract: {status?.future||'—'} · {status?.expiry||'—'} · Next eligible run: {dateLabel(status?.next_run)} · Shadow {status?.shadow_enabled?'ON':'OFF'}</p>
-    {(err||status?.last_error)&&<p role="alert" className="p-3 rounded bg-amber-950 border border-amber-800 text-amber-200 text-sm font-medium">{err||status?.last_error}</p>}
-    <DebateResult result={result}/>
-  </section>;
+function MarketMatrixBar({ result }) {
+  const snap = result?.market_snapshot || {};
+  const dq = snap.data_quality || {};
+  const tf5 = snap.timeframes?.['5m'] || {};
+  const isOffMarket = dq.mode === 'RECORDED_TEST' || snap.data_status === 'recorded_test';
+  const isPartial = dq.mode === 'PARTIAL' || dq.status === 'PARTIAL';
+
+  let statusKey = snap.data_status || 'unknown';
+  if (isOffMarket) statusKey = 'recorded_test';
+  else if (isPartial) statusKey = 'partial';
+
+  const statusStyles = {
+    live: 'bg-emerald-950 text-emerald-300 border-emerald-700/60',
+    cached: 'bg-cyan-950 text-cyan-300 border-cyan-700/60',
+    recorded_test: 'bg-amber-950 text-amber-300 border-amber-700/60',
+    partial: 'bg-amber-950 text-amber-300 border-amber-700/60',
+    unknown: 'bg-slate-800 text-slate-300 border-slate-700',
+  };
+  const statusLabels = {
+    live: 'RECORDED LIVE SNAPSHOT',
+    cached: 'RECORDED CACHE SNAPSHOT',
+    recorded_test: 'OFF-MARKET RECORDED TEST',
+    partial: 'PARTIAL DATA · ANALYSIS ONLY',
+    unknown: 'SNAPSHOT',
+  };
+
+  return (
+    <div className="rounded-xl bg-slate-900 border border-slate-800 p-3 text-white space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${statusStyles[statusKey] || statusStyles.unknown}`}>
+            {statusLabels[statusKey] || statusLabels.unknown}
+          </span>
+          {snap.candle_provenance === 'mixed_observed_websocket' && (
+            <span className="text-[11px] text-amber-300 font-semibold">Contains observed WebSocket candles (paper analysis)</span>
+          )}
+          <span className="px-2 py-0.5 rounded-md border bg-slate-800 text-slate-200 border-slate-700 font-mono text-[10px] font-bold">
+            LAST DEBATE INDICATORS
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-300">
+          {dq.recorded_as_of && <span>Recorded as of: {dateLabel(dq.recorded_as_of)}</span>}
+          <span>Snapshot: {dateLabel(result?.timestamp)}</span>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-slate-200 pt-1 border-t border-slate-800">
+        <span>FUTURES <strong className="text-white">₹{num(snap.spot_price)}</strong></span>
+        <span>EMA 20/50 <strong className="text-cyan-300">{num(tf5.ema20)} / {num(tf5.ema50)}</strong></span>
+        <span>{snap.session_reference || 'VWAP'} <strong className="text-indigo-300">₹{num(snap.vwap)}</strong></span>
+        <span>RSI (14) <strong className="text-emerald-300">{num(tf5.rsi14)}</strong></span>
+        <span>SUPERTREND <strong className="text-amber-300">{snap.supertrend_direction || tf5.supertrend || '—'}</strong></span>
+        <span>REGIME <strong className="text-white">{snap.market_regime || 'UNKNOWN'}</strong></span>
+      </div>
+    </div>
+  );
 }
 
-export function McxHistory({paper}) {
-  const [debates,setDebates]=useState([]),[offset,setOffset]=useState(0),[total,setTotal]=useState(0),[research,setResearch]=useState(null),[from,setFrom]=useState(''),[to,setTo]=useState(''),[selected,setSelected]=useState(null),[error,setError]=useState('');
-  useEffect(()=>{let active=true;Promise.all([api.get('/mcx/debate/history',{params:{limit:20,offset}}),api.get('/mcx/research/summary')]).then(([h,r])=>{if(active){setDebates(h.data.debates);setTotal(h.data.total);setResearch(r.data);}}).catch(e=>{if(active)setError(errorText(e));});return()=>{active=false;};},[offset]);
-  const day=t=>{if(!t||!Number.isFinite(new Date(t).getTime()))return '';const parts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(t)).map(p=>[p.type,p.value]));return `${parts.year}-${parts.month}-${parts.day}`;};
-  const trades=(paper?.trades||[]).filter(t=>{const d=day(t.closed_at);return (!from||d>=from)&&(!to||d<=to);});
-  return <section className="bg-white border border-slate-200 rounded-2xl p-4 space-y-4 text-ink"><h2 className="font-bold text-ink">MCX Trade & Debate History</h2>{error&&<p role="alert" className="text-rose-700 text-sm">{error}</p>}
-    <div className="grid sm:grid-cols-2 gap-2"><label className="text-xs">Exit date from<input type="date" className={field} value={from} onChange={e=>setFrom(e.target.value)}/></label><label className="text-xs">Exit date to<input type="date" className={field} value={to} onChange={e=>setTo(e.target.value)}/></label></div>
-    <p className="text-sm">{trades.length} closed trades · Net realized {money(trades.reduce((s,t)=>s+Number(t.net_pnl||0),0))}</p>
-    <div className="overflow-x-auto"><table className="text-xs w-full whitespace-nowrap text-left"><thead><tr>{['Contract','Entry (IST)','Exit (IST)','Exit reason','Net P&L'].map(x=><th className="p-2" key={x}>{x}</th>)}</tr></thead><tbody>{trades.map(t=><tr className="border-t" key={t.id}><td className="p-2">{t.symbol}</td><td className="p-2">{dateLabel(t.entered_at)}</td><td className="p-2">{dateLabel(t.closed_at)}</td><td className="p-2">{t.exit_reason}</td><td className="p-2">{money(t.net_pnl)}</td></tr>)}</tbody></table></div>
-    <h3 className="font-bold">Daily realized reports</h3>{(paper?.daily_reports||[]).filter(r=>(!from||r.date>=from)&&(!to||r.date<=to)).map(r=><article className="border rounded p-2 text-sm" key={r.date}><strong>{r.date}</strong> · {r.trades} trades · {r.wins} wins · {r.losses} losses · {money(r.net_pnl)}<p className="text-xs">Estimated charges {money(r.estimated_charges)} · {Object.entries(r.exit_reasons||{}).map(([k,v])=>`${k}: ${v}`).join(' · ')}</p></article>)}
-    <h3 className="font-bold">Debate history</h3>{debates.map(d=><button key={d.id} className="block text-left border rounded p-2 w-full text-sm" onClick={()=>setSelected(d)}>{dateLabel(d.timestamp)} · {d.future} · {d.verdict}</button>)}<div className="flex gap-3 text-sm"><button disabled={!offset} onClick={()=>setOffset(Math.max(0,offset-20))}>Previous</button><span>{total} debates</span><button disabled={offset+20>=total} onClick={()=>setOffset(offset+20)}>Next</button></div>{selected&&<DebateResult result={selected}/>}
-    <h3 className="font-bold">Hypothetical Champion vs Challenger</h3><div className="grid sm:grid-cols-2 gap-3">{Object.entries(research||{}).map(([name,r])=><article key={name} className="border rounded p-3 text-sm"><strong className="capitalize">{name}</strong><p>Cash {money(r.cash_balance)}</p><p>Closed {r.trades?.length||0} · Open {r.positions?.length||0}</p><p>Net realized {money(r.realized_pnl)}</p><p>Wins {(r.trades||[]).filter(t=>t.net_pnl>0).length}</p></article>)}</div>
-  </section>;
+function DebateResult({ result }) {
+  if (!result) {
+    return (
+      <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-sm text-slate-600">
+        No completed MCX debate yet. Click <strong>Run AI Debate</strong> or start <strong>Auto-Debate</strong> to evaluate {`CRUDEOIL`}.
+      </div>
+    );
+  }
+
+  const dq = result.market_snapshot?.data_quality || {};
+  const frames = result.market_snapshot?.timeframes || {};
+  const orderedFrames = [
+    ...FRAME_ORDER.filter((f) => frames[f]),
+    ...Object.keys(frames).filter((f) => !FRAME_ORDER.includes(f)),
+  ];
+  const reasons = [
+    ...(result.quantitative_validation?.reasons || []),
+    ...(result.option_validation?.reasons || []),
+    ...(result.rechecked_direction?.reasons || []),
+  ];
+  const verdict = String(result.verdict || result.judge?.verdict || 'NO_TRADE').toUpperCase();
+  const verdictStyle =
+    verdict === 'BUY CE'
+      ? 'bg-emerald-600 text-white'
+      : verdict === 'BUY PE'
+        ? 'bg-rose-600 text-white'
+        : 'bg-slate-700 text-white';
+
+  return (
+    <div className="space-y-3">
+      {dq.analysis_only && (
+        <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          <div className="flex items-center gap-2 font-bold">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-amber-700" />
+            <span>
+              {dq.mode === 'RECORDED_TEST'
+                ? 'OFF-MARKET TEST / ANALYSIS ONLY — Execution permanently blocked'
+                : 'PARTIAL DATA / ANALYSIS ONLY — Execution permanently blocked'}
+            </span>
+          </div>
+          {dq.recorded_as_of && (
+            <p className="text-xs mt-1 text-amber-800">
+              Recorded as of {dateLabel(dq.recorded_as_of)}. Not a live quote.
+            </p>
+          )}
+          {Array.isArray(dq.warnings) && dq.warnings.length > 0 && (
+            <ul className="mt-1.5 list-disc pl-5 text-xs text-amber-900 space-y-0.5">
+              {dq.warnings.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {result.timings && (
+        <details className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-ink">
+          <summary className="cursor-pointer font-semibold text-ink">Debate execution timings</summary>
+          <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {Object.entries(result.timings)
+              .filter(([, v]) => Number.isFinite(v))
+              .map(([k, v]) => (
+                <div key={k} className="border border-slate-200 bg-white rounded-lg p-2">
+                  <div className="text-slate-600 capitalize">{k.replace(/_sec$/, '').replaceAll('_', ' ')}</div>
+                  <strong className="text-ink font-mono">{v.toFixed(2)}s</strong>
+                </div>
+              ))}
+          </div>
+          <p className="mt-2 text-slate-600">Parallel and nested stages may overlap; timings exclude ledger persistence.</p>
+        </details>
+      )}
+
+      <MarketMatrixBar result={result} />
+
+      {/* Quantitative Validation & 5-Timeframe Cards (matches NIFTY 50) */}
+      <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold text-ink">
+            {result.quantitative_validation?.eligible ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-600" />
+            )}
+            <span>
+              Quantitative validation · {result.quantitative_validation?.eligible ? 'Direction passed' : 'NO TRADE / blocked'}
+            </span>
+          </div>
+          <span className="text-xs text-slate-600 font-mono">
+            {result.future} · {result.expiry} · Regime: <strong>{result.market_snapshot?.market_regime || 'UNKNOWN'}</strong>
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+          {orderedFrames.map((frame) => {
+            const v = frames[frame] || {};
+            return (
+              <div key={frame} className={`rounded-lg border p-2.5 text-xs ${dirBadge(v.direction)}`}>
+                <div className="font-mono font-bold uppercase">{frame}</div>
+                <div className="font-bold mt-0.5">{v.direction || 'UNKNOWN'}</div>
+                <div className="text-[11px] opacity-85 mt-0.5">{v.count || 0} bars</div>
+              </div>
+            );
+          })}
+        </div>
+
+        {reasons.length > 0 && (
+          <ul className="list-disc pl-5 text-xs text-amber-800 space-y-0.5">
+            {reasons.map((r, i) => (
+              <li key={i}>{r}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* Bull vs Bear Agent Cards */}
+      <div className="grid md:grid-cols-2 gap-3">
+        {['bull', 'bear'].map((role) => {
+          const agent = result[role] || {};
+          const isBull = role === 'bull';
+          return (
+            <article
+              key={role}
+              className={`rounded-xl border p-4 bg-white ${
+                isBull ? 'border-emerald-200' : 'border-rose-200'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {isBull ? (
+                    <TrendingUp className="w-4 h-4 text-emerald-600" />
+                  ) : (
+                    <TrendingDown className="w-4 h-4 text-rose-600" />
+                  )}
+                  <h3 className="font-bold text-sm capitalize text-ink">{role} Agent</h3>
+                  {agent.analysis_source && (
+                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px]">
+                      {agent.analysis_source}
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                    isBull ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {agent.confidence ?? '—'}/10
+                </span>
+              </div>
+              <p className="text-sm font-medium mt-2 text-ink">{agent.thesis || 'No thesis recorded.'}</p>
+              <ul className="list-disc pl-5 text-xs space-y-1 mt-2 text-slate-700">
+                {(agent.arguments || []).map((v, i) => (
+                  <li key={i}>{v}</li>
+                ))}
+              </ul>
+            </article>
+          );
+        })}
+      </div>
+
+      {/* Institutional Judge CRO Card */}
+      <article className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Brain className="w-4 h-4 text-indigo-700" />
+            <h3 className="font-bold text-sm text-ink">Judge Agent · Institutional CRO</h3>
+            {result.judge?.analysis_source && (
+              <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700 font-mono text-[10px]">
+                {result.judge.analysis_source}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${verdictStyle}`}>
+              {verdict}
+            </span>
+            <span className="text-xs font-semibold text-slate-700">
+              {result.judge?.confidence ?? '—'}/10 conviction
+            </span>
+          </div>
+        </div>
+        <p className="text-sm text-ink">{result.judge?.reasoning || 'No reasoning recorded.'}</p>
+        <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-slate-700 pt-1">
+          <span>Strike: <strong>{result.recommended_strike || '—'}</strong></span>
+          <span>Proposed entry: <strong>{money(result.judge?.entry_price)}</strong></span>
+          <span>SL: <strong>{money(result.judge?.stop_loss)}</strong></span>
+          <span>Target: <strong>{money(result.judge?.target)}</strong></span>
+          <span>Execution: <strong>{result.execution?.status || 'NOT_EXECUTED'}</strong> {result.execution?.reason || ''}</span>
+        </div>
+      </article>
+
+      {/* MCX Adaptive Learning Memory */}
+      <details className="border border-slate-200 bg-white rounded-xl p-3 text-ink">
+        <summary className="font-semibold text-sm cursor-pointer text-ink">MCX Adaptive Learning Memory</summary>
+        <p className="text-xs mt-1 text-slate-600">Measured closed outcomes; research outcomes are hypothetical.</p>
+        {Object.entries(result.memory || {}).map(([name, windows]) => (
+          <div key={name} className="mt-3">
+            <h4 className="font-semibold text-xs uppercase tracking-wide text-slate-700">{name.replaceAll('_', ' ')}</h4>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-1">
+              {Object.entries(windows).map(([key, m]) => (
+                <div className="border border-slate-200 rounded-lg p-2 text-xs text-ink" key={key}>
+                  <div className="text-slate-600">{key.replaceAll('_', ' ')}</div>
+                  <strong>{m.sample_size} trades · {m.wins} wins</strong>
+                  <div className="font-mono">{money(m.net_pnl)}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </details>
+    </div>
+  );
+}
+
+export default function McxDebatePanel({ future, expiry }) {
+  const [status, setStatus] = useState(null);
+  const [interval, setIntervalValue] = useState(10);
+  const [lots, setLots] = useState(1);
+  const [cap, setCap] = useState(5);
+  const [auto, setAuto] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [manual, setManual] = useState(null);
+  const [countdown, setCountdown] = useState('—');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyList, setHistoryList] = useState([]);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [selectedArchived, setSelectedArchived] = useState(null);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const r = await api.get('/mcx/debate/history', { params: { limit: 25, offset: 0 } });
+      setHistoryList(r.data?.debates || []);
+      setHistoryTotal(r.data?.total || 0);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    loadHistory();
+  }, [loadHistory]);
+
+  useEffect(() => {
+    let alive = true;
+    let timer;
+    async function poll() {
+      try {
+        const r = await api.get('/mcx/debate/status', { timeout: 35000 });
+        if (alive) {
+          setStatus(r.data);
+          setErr((prev) => (prev && prev.includes('timeout') ? '' : prev));
+        }
+      } catch (e) {
+        if (alive && !busy) setErr(errorText(e));
+      } finally {
+        if (alive) timer = setTimeout(poll, 5000);
+      }
+    }
+    poll();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [busy]);
+
+  useEffect(() => {
+    if (status) {
+      setIntervalValue(status.interval);
+      setLots(status.lots);
+      setCap(status.max_trades);
+      setAuto(status.auto_execute);
+    }
+  }, [status?.generation]);
+
+  useEffect(() => {
+    const tick = () => {
+      if (!status?.enabled || !status?.next_run) {
+        setCountdown('—');
+        return;
+      }
+      const diff = Math.max(0, Math.floor((new Date(status.next_run).getTime() - Date.now()) / 1000));
+      const m = String(Math.floor(diff / 60)).padStart(2, '0');
+      const s = String(diff % 60).padStart(2, '0');
+      setCountdown(`${m}:${s}`);
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [status?.enabled, status?.next_run]);
+
+  async function configure(enabled) {
+    setBusy(true);
+    setErr('');
+    try {
+      const r = await api.post(
+        '/mcx/debate/config',
+        enabled ? { enabled, auto_execute: auto, interval, lots, max_trades: cap, future, expiry } : { enabled: false, auto_execute: false },
+      );
+      setStatus(r.data);
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function run() {
+    setBusy(true);
+    setErr('');
+    setSelectedArchived(null);
+    try {
+      const r = await api.post('/mcx/debate/run', null, { params: { future, expiry }, timeout: 180000 });
+      setManual(r.data);
+      await loadHistory();
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const latestResult =
+    manual && (!status?.last_debate || manual.timestamp >= status.last_debate.timestamp)
+      ? manual
+      : status?.last_debate;
+  const displayed = selectedArchived || latestResult;
+
+  return (
+    <div className="space-y-4 text-ink">
+      {/* Auto-Debate Control Strip (matches NIFTY 50) */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-3 sm:p-4 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busy || !future || !expiry}
+              onClick={() => configure(!status?.enabled)}
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                status?.enabled
+                  ? 'bg-emerald-700 text-white border-emerald-700'
+                  : 'bg-slate-100 text-ink border-slate-300 hover:bg-slate-200'
+              } disabled:opacity-50`}
+            >
+              <span className={`w-2 h-2 rounded-full ${status?.enabled ? 'bg-emerald-300 animate-pulse' : 'bg-slate-400'}`} />
+              Auto-Debate: {status?.enabled ? 'ON' : 'OFF'}
+            </button>
+
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+              <Activity className="w-3.5 h-3.5 text-cyan-700" />
+              {status?.enabled ? 'Active Schedule' : 'Standby'} · {status?.session_active ? 'MARKET OPEN' : 'MARKET CLOSED'}
+            </span>
+
+            {status?.enabled && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-mono font-semibold bg-cyan-50 text-cyan-800 border border-cyan-200">
+                <Clock className="w-3.5 h-3.5" />
+                Next run in: {countdown}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-ink">
+              <input type="checkbox" checked={auto} disabled={!status?.execution_available} onChange={(e) => setAuto(e.target.checked)} />
+              Auto-Execute Judge Trades
+              {!status?.execution_available && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">Disabled</span>
+              )}
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700" title="MCX scheduler runs during verified MCX market hours only">
+              <input type="checkbox" checked readOnly disabled />
+              Market hours only
+            </label>
+
+            <span className="px-2.5 py-1 rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-bold">
+              Debates Run: {historyTotal}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100 items-end">
+          <label className="text-[11px] font-semibold text-slate-700">
+            Interval
+            <select className={field} value={interval} onChange={(e) => setIntervalValue(Number(e.target.value))}>
+              {[3, 5, 10, 15, 30].map((v) => (
+                <option key={v} value={v}>{v}m</option>
+              ))}
+            </select>
+          </label>
+          <label className="text-[11px] font-semibold text-slate-700">
+            Lots
+            <input className={field} type="number" min="1" max="20" value={lots} onChange={(e) => setLots(Number(e.target.value))} />
+          </label>
+          <label className="text-[11px] font-semibold text-slate-700">
+            Daily Trade Cap
+            <input className={field} type="number" min="0" max="100" value={cap} onChange={(e) => setCap(Number(e.target.value))} />
+          </label>
+          <div className="flex gap-2">
+            {status?.enabled && (
+              <button
+                type="button"
+                disabled={busy || !future || !expiry}
+                onClick={() => configure(true)}
+                className="px-3 py-1.5 rounded-lg bg-cyan-700 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                Update
+              </button>
+            )}
+            {status?.enabled && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => configure(false)}
+                className="px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                Stop
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <span>
+            Contract: <strong className="text-ink">{status?.future || future || '—'}</strong> · Expiry:{' '}
+            <strong className="text-ink">{status?.expiry || expiry || '—'}</strong> · Shadow:{' '}
+            <strong>{status?.shadow_enabled ? 'ON' : 'OFF'}</strong>
+          </span>
+          {(err || status?.last_error) && (
+            <span className="text-rose-700 font-medium">{err || status?.last_error}</span>
+          )}
+        </div>
+      </section>
+
+      {/* AI DEBATE STUDIO Header Card (matches NIFTY 50) */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-4 space-y-4 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-purple-600 flex items-center justify-center text-white shadow-sm">
+              <Brain className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-bold text-base text-ink">AI DEBATE STUDIO</h2>
+                <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono text-[10px] font-bold">
+                  GEMINI 3-AGENT SYSTEM
+                </span>
+              </div>
+              <p className="text-xs text-slate-600">
+                Adversarial quantitative deliberation: Bull vs Bear judged by Institutional CRO (MCX Crude Oil)
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-3 py-1.5 rounded-xl bg-cyan-700 text-white text-xs font-bold">
+              CRUDEOIL
+            </span>
+            <button
+              type="button"
+              onClick={() => setHistoryOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-ink"
+            >
+              <History className="w-3.5 h-3.5" />
+              History ({historyTotal})
+            </button>
+            <button
+              type="button"
+              disabled={busy || !future || !expiry}
+              onClick={run}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 text-white text-xs font-bold shadow-sm hover:opacity-95 disabled:opacity-50"
+            >
+              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+              {busy ? 'Agents deliberating…' : 'Run AI Debate'}
+            </button>
+          </div>
+        </div>
+
+        {err && (
+          <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 flex items-center justify-between gap-2 text-xs text-rose-800">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+              <span>{err}</span>
+            </div>
+            <button
+              type="button"
+              onClick={run}
+              disabled={busy}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-700 text-white font-semibold"
+            >
+              <RefreshCw className="w-3 h-3" /> Retry
+            </button>
+          </div>
+        )}
+
+        {historyOpen && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-ink">Recent MCX Debates ({historyTotal})</span>
+              <button type="button" onClick={() => setHistoryOpen(false)} className="text-slate-600 hover:text-ink">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="max-h-56 overflow-y-auto space-y-1.5">
+              {historyList.map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedArchived(d);
+                    setHistoryOpen(false);
+                  }}
+                  className="w-full text-left rounded-lg border border-slate-200 bg-white hover:bg-indigo-50/40 px-3 py-2 text-xs flex items-center justify-between gap-2"
+                >
+                  <span className="font-medium text-ink">{dateLabel(d.timestamp)} · {d.future}</span>
+                  <span className="font-mono font-bold text-indigo-700">{d.verdict}</span>
+                </button>
+              ))}
+              {!historyList.length && <p className="text-xs text-slate-600">No archived MCX debates yet.</p>}
+            </div>
+          </div>
+        )}
+
+        {selectedArchived && (
+          <div className="flex items-center justify-between rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+            <span>Viewing archived MCX debate from {dateLabel(selectedArchived.timestamp)}</span>
+            <button
+              type="button"
+              onClick={() => setSelectedArchived(null)}
+              className="font-bold underline"
+            >
+              Back to latest
+            </button>
+          </div>
+        )}
+
+        <DebateResult result={displayed} />
+      </section>
+    </div>
+  );
+}
+
+export function McxHistory({ paper }) {
+  const [debates, setDebates] = useState([]);
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [research, setResearch] = useState(null);
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [selected, setSelected] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      api.get('/mcx/debate/history', { params: { limit: 20, offset } }),
+      api.get('/mcx/research/summary'),
+    ])
+      .then(([h, r]) => {
+        if (active) {
+          setDebates(h.data.debates);
+          setTotal(h.data.total);
+          setResearch(r.data);
+        }
+      })
+      .catch((e) => {
+        if (active) setError(errorText(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [offset]);
+
+  const day = (t) => {
+    if (!t || !Number.isFinite(new Date(t).getTime())) return '';
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      })
+        .formatToParts(new Date(t))
+        .map((p) => [p.type, p.value]),
+    );
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  };
+
+  const trades = (paper?.trades || []).filter((t) => {
+    const d = day(t.closed_at);
+    return (!from || d >= from) && (!to || d <= to);
+  });
+
+  return (
+    <section className="bg-white border border-slate-200 rounded-2xl p-4 space-y-4 text-ink">
+      <h2 className="font-bold text-ink">MCX Trade &amp; Debate History</h2>
+      {error && <p role="alert" className="text-rose-700 text-sm">{error}</p>}
+      <div className="grid sm:grid-cols-2 gap-2">
+        <label className="text-xs font-semibold text-slate-700">
+          Exit date from
+          <input type="date" className={field} value={from} onChange={(e) => setFrom(e.target.value)} />
+        </label>
+        <label className="text-xs font-semibold text-slate-700">
+          Exit date to
+          <input type="date" className={field} value={to} onChange={(e) => setTo(e.target.value)} />
+        </label>
+      </div>
+      <p className="text-sm text-ink">
+        {trades.length} closed trades · Net realized{' '}
+        <strong>{money(trades.reduce((s, t) => s + Number(t.net_pnl || 0), 0))}</strong>
+      </p>
+      <div className="overflow-x-auto">
+        <table className="text-xs w-full whitespace-nowrap text-left">
+          <thead>
+            <tr className="text-slate-600">
+              {['Contract', 'Entry (IST)', 'Exit (IST)', 'Exit reason', 'Net P&L'].map((x) => (
+                <th className="p-2" key={x}>{x}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {trades.map((t) => (
+              <tr className="border-t border-slate-200" key={t.id}>
+                <td className="p-2 font-medium">{t.symbol}</td>
+                <td className="p-2">{dateLabel(t.entered_at)}</td>
+                <td className="p-2">{dateLabel(t.closed_at)}</td>
+                <td className="p-2">{t.exit_reason}</td>
+                <td className={`p-2 font-semibold ${Number(t.net_pnl) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                  {money(t.net_pnl)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <h3 className="font-bold text-ink">Daily realized reports</h3>
+      {(paper?.daily_reports || [])
+        .filter((r) => (!from || r.date >= from) && (!to || r.date <= to))
+        .map((r) => (
+          <article className="border border-slate-200 rounded-lg p-2.5 text-sm" key={r.date}>
+            <strong>{r.date}</strong> · {r.trades} trades · {r.wins} wins · {r.losses} losses · {money(r.net_pnl)}
+            <p className="text-xs text-slate-600">
+              Estimated charges {money(r.estimated_charges)} ·{' '}
+              {Object.entries(r.exit_reasons || {})
+                .map(([k, v]) => `${k}: ${v}`)
+                .join(' · ')}
+            </p>
+          </article>
+        ))}
+
+      <h3 className="font-bold text-ink">Debate history</h3>
+      <div className="space-y-1.5">
+        {debates.map((d) => (
+          <button
+            key={d.id}
+            className="block text-left border border-slate-200 hover:bg-slate-50 rounded-lg p-2.5 w-full text-sm text-ink"
+            onClick={() => setSelected(d)}
+          >
+            {dateLabel(d.timestamp)} · <strong>{d.future}</strong> · <span className="font-mono">{d.verdict}</span>
+          </button>
+        ))}
+      </div>
+      <div className="flex items-center gap-3 text-sm">
+        <button
+          disabled={!offset}
+          onClick={() => setOffset(Math.max(0, offset - 20))}
+          className="px-3 py-1 rounded border border-slate-200 disabled:opacity-40"
+        >
+          Previous
+        </button>
+        <span className="text-slate-600">{total} debates</span>
+        <button
+          disabled={offset + 20 >= total}
+          onClick={() => setOffset(offset + 20)}
+          className="px-3 py-1 rounded border border-slate-200 disabled:opacity-40"
+        >
+          Next
+        </button>
+      </div>
+      {selected && <DebateResult result={selected} />}
+
+      <h3 className="font-bold text-ink">Hypothetical Champion vs Challenger</h3>
+      <div className="grid sm:grid-cols-2 gap-3">
+        {Object.entries(research || {}).map(([name, r]) => (
+          <article key={name} className="border border-slate-200 rounded-xl p-3 text-sm">
+            <strong className="capitalize text-ink">{name}</strong>
+            <p className="text-slate-700">Cash {money(r.cash_balance)}</p>
+            <p className="text-slate-700">Closed {r.trades?.length || 0} · Open {r.positions?.length || 0}</p>
+            <p className="text-slate-700">Net realized {money(r.realized_pnl)}</p>
+            <p className="text-slate-700">Wins {(r.trades || []).filter((t) => t.net_pnl > 0).length}</p>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
 }

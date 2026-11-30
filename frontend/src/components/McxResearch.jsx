@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { createChart, CandlestickSeries } from 'lightweight-charts';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createChart, CandlestickSeries, LineSeries } from 'lightweight-charts';
 import api from '../api';
 import {useMarketQuotes,overlayQuote,hasStreamQuote,stampQuote} from '../utils/marketStream';
 import McxDebatePanel, { McxHistory } from './McxDebatePanel';
@@ -10,19 +10,31 @@ const integer = n => n == null || !Number.isFinite(Number(n)) ? '—' : Number(n
 const stamp = s => { if (!s) return '—'; const dt = new Date(s); return Number.isNaN(dt.valueOf()) ? s : dt.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'medium' }) + ' IST'; };
 const errorText = e => typeof e?.response?.data?.detail === 'string' ? e.response.data.detail : 'Market data request failed. Try again when the feed is available.';
 
-function FutureChart({ rows }) {
-  const element = useRef(null), chart = useRef(null), series = useRef(null), seen = useRef(false);
+function computeEmaSeries(data, period) {
+  if (!data.length) return [];
+  const k = 2 / (period + 1);
+  let prev = data[0].close;
+  return data.map((d, i) => {
+    prev = i === 0 ? d.close : d.close * k + prev * (1 - k);
+    return { time: d.time, value: Number(prev.toFixed(2)) };
+  });
+}
+
+function FutureChart({ rows, showEma20, showEma50 }) {
+  const element = useRef(null), chart = useRef(null), series = useRef(null), ema20Ref = useRef(null), ema50Ref = useRef(null), seen = useRef(false);
   useEffect(() => {
     if (!element.current) return;
     const c = createChart(element.current, {
-      autoSize: true, height: 290,
+      autoSize: true, height: 300,
       layout: { background: { color: '#ffffff' }, textColor: '#334155' },
       grid: { vertLines: { color: '#f1f5f9' }, horzLines: { color: '#f1f5f9' } },
       timeScale: { timeVisible: true, secondsVisible: false },
     });
     chart.current = c;
     series.current = c.addSeries(CandlestickSeries, { upColor: '#059669', downColor: '#e11d48', borderVisible: false, wickUpColor: '#059669', wickDownColor: '#e11d48' });
-    return () => { c.remove(); chart.current = null; series.current = null; seen.current = false; };
+    ema20Ref.current = c.addSeries(LineSeries, { color: '#d97706', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+    ema50Ref.current = c.addSeries(LineSeries, { color: '#0284c7', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+    return () => { c.remove(); chart.current = null; series.current = null; ema20Ref.current = null; ema50Ref.current = null; seen.current = false; };
   }, []);
   useEffect(() => {
     if (!series.current) return;
@@ -34,9 +46,11 @@ function FutureChart({ rows }) {
     }
     const data = [...byTime.values()].sort((a, b) => a.time - b.time);
     series.current.setData(data);
+    ema20Ref.current?.setData(showEma20 ? computeEmaSeries(data, 20) : []);
+    ema50Ref.current?.setData(showEma50 ? computeEmaSeries(data, 50) : []);
     if (data.length && !seen.current) { chart.current?.timeScale().fitContent(); seen.current = true; }
-  }, [rows]);
-  return <div ref={element} className="min-w-0 w-full" style={{ height: 290 }} aria-label="Historical Crude Oil futures candles in IST" />;
+  }, [rows, showEma20, showEma50]);
+  return <div ref={element} className="min-w-0 w-full" style={{ height: 300 }} aria-label="Historical Crude Oil futures candles in IST" />;
 }
 
 export default function McxResearch({ signedIn, userId }) {
@@ -66,6 +80,21 @@ export default function McxResearch({ signedIn, userId }) {
     try {if(storageKey){if(value)sessionStorage.setItem(storageKey,JSON.stringify(value));else sessionStorage.removeItem(storageKey);}}catch{}
   }
   const [buying, setBuying] = useState(false);
+  const [chainFilter, setChainFilter] = useState('ALL');
+  const [showEma20, setShowEma20] = useState(true);
+  const [showEma50, setShowEma50] = useState(true);
+
+  const groupedStrikes = useMemo(() => {
+    const map = new Map();
+    for (const c of market?.options || []) {
+      const k = Number(c.strike);
+      if (!map.has(k)) map.set(k, { strike: k, CE: null, PE: null });
+      const row = map.get(k);
+      if (String(c.option_type).toUpperCase() === 'CE') row.CE = c;
+      else if (String(c.option_type).toUpperCase() === 'PE') row.PE = c;
+    }
+    return [...map.values()].sort((a, b) => a.strike - b.strike);
+  }, [market?.options]);
 
   const loadMcxPaper = async () => {
     if (!signedIn) return;
@@ -141,31 +170,103 @@ export default function McxResearch({ signedIn, userId }) {
         <div className="flex flex-wrap items-center gap-2"><span className="text-xs font-bold text-cyan-800 bg-cyan-50 rounded-full px-3 py-1">CLOUD V6.2.1 · MCX</span><span className="text-xs font-bold text-amber-900 bg-amber-100 rounded-full px-3 py-1">Isolated MCX Paper Wallet</span></div>
       </div>
       <h1 className="text-2xl font-bold mt-3 text-ink">Crude Oil (MCX)</h1>
-      <p className="mt-1 text-sm text-slate-300">Live MCX CRUDEOIL futures & options (contract master lot sizes). Isolated from your NSE index wallet.</p>
+      <p className="mt-1 text-sm text-slate-600">Live MCX CRUDEOIL futures &amp; options (contract master lot sizes). Isolated from your NSE index wallet.</p>
       <div className="grid sm:grid-cols-3 gap-3 mt-4">
-        <div className="border rounded-xl p-3"><div className="text-xs text-slate-400">Futures price</div><div className="text-2xl font-mono font-bold text-ink">{q?.ltp == null ? '—' : '₹' + price(q.ltp)}</div><div className="text-xs mt-1 break-words text-slate-300">{q?.symbol || 'Awaiting contract master'}</div></div>
-        <div className="border rounded-xl p-3"><div className="text-xs text-slate-400">Session (IST)</div><div className="font-bold mt-1 text-ink">{market?.session_status?.replaceAll('_', ' ') || 'UNKNOWN'}</div><div className="text-xs mt-1 text-slate-300">{market?.session_open && `${market.session_open} – ${market.session_close}`}</div><div className="text-xs text-amber-300">{market && !market.calendar_holidays_configured ? 'Holiday overrides not configured' : ''}</div></div>
-        <div className="border rounded-xl p-3"><div className="text-xs text-slate-400">Feed source</div><div className="font-bold mt-1 text-ink">{q?.transport === 'websocket' ? 'WebSocket' : q?.transport === 'rest' ? 'REST recovery' : 'Unavailable'}</div><div className="text-xs mt-1 break-words text-slate-300">{stamp(q?.exchange_timestamp)}</div></div>
+        <div className="border border-slate-200 rounded-xl p-3"><div className="text-xs text-slate-500">Futures price</div><div className="text-2xl font-mono font-bold text-ink">{q?.ltp == null ? '—' : '₹' + price(q.ltp)}</div><div className="text-xs mt-1 break-words text-slate-600">{q?.symbol || 'Awaiting contract master'}</div></div>
+        <div className="border border-slate-200 rounded-xl p-3"><div className="text-xs text-slate-500">Session (IST)</div><div className="font-bold mt-1 text-ink">{market?.session_status?.replaceAll('_', ' ') || 'UNKNOWN'}</div><div className="text-xs mt-1 text-slate-600">{market?.session_open && `${market.session_open} – ${market.session_close}`}</div><div className="text-xs text-amber-700 font-medium">{market && !market.calendar_holidays_configured ? 'Holiday overrides not configured' : ''}</div></div>
+        <div className="border border-slate-200 rounded-xl p-3"><div className="text-xs text-slate-500">Feed source</div><div className="font-bold mt-1 text-ink">{q?.transport === 'websocket' ? 'WebSocket' : q?.transport === 'rest' ? 'REST recovery' : 'Unavailable'}</div><div className="text-xs mt-1 break-words text-slate-600">{stamp(q?.exchange_timestamp)}</div></div>
       </div>
       {marketError && <p role="alert" className="mt-3 bg-amber-50 border border-amber-300 text-amber-900 p-3 rounded-lg text-sm">{marketError}</p>}
       {market && <div className="grid sm:grid-cols-2 gap-3 mt-4">
-        <label className="text-xs font-semibold">Exact futures contract<select value={future || q?.symbol || ''} onChange={e => setFuture(e.target.value)} className="mt-1 block w-full rounded-lg border bg-white p-2 text-sm">{market.futures.map(c => <option key={c.symbol} value={c.symbol}>{c.symbol} · {c.expiry}</option>)}</select></label>
-        <label className="text-xs font-semibold">Independent option expiry<select value={expiry || market.selected_expiry || ''} onChange={e => setExpiry(e.target.value)} className="mt-1 block w-full rounded-lg border bg-white p-2 text-sm">{!market.option_expiries.length && <option value="">Unavailable</option>}{market.option_expiries.map(d => <option key={d}>{d}</option>)}</select></label>
+        <label className="text-xs font-semibold text-slate-700">Exact futures contract<select value={future || q?.symbol || ''} onChange={e => setFuture(e.target.value)} className="mt-1 block w-full rounded-lg border border-slate-200 bg-white p-2 text-sm text-ink">{market.futures.map(c => <option key={c.symbol} value={c.symbol}>{c.symbol} · {c.expiry}</option>)}</select></label>
+        <label className="text-xs font-semibold text-slate-700">Independent option expiry<select value={expiry || market.selected_expiry || ''} onChange={e => setExpiry(e.target.value)} className="mt-1 block w-full rounded-lg border border-slate-200 bg-white p-2 text-sm text-ink">{!market.option_expiries.length && <option value="">Unavailable</option>}{market.option_expiries.map(d => <option key={d}>{d}</option>)}</select></label>
       </div>}
     </header>
-    <nav className="grid grid-cols-3 gap-2 rounded-xl bg-white border p-2" aria-label="MCX terminal tabs">{[['trade','Option Buy/Sell'],['chat','Chat'],['history','History']].map(([key,label])=><button key={key} onClick={()=>setTab(key)} aria-pressed={tab===key} className={`rounded-lg px-2 py-3 text-xs sm:text-sm font-semibold ${tab===key?'bg-cyan-700 text-white':'text-ink bg-[#eef1f6]'}`}>{label}</button>)}</nav>
+    <nav className="grid grid-cols-3 gap-2 rounded-xl bg-white border border-slate-200 p-2" aria-label="MCX terminal tabs">{[['trade','Option Buy/Sell'],['chat','Chat'],['history','History']].map(([key,label])=><button key={key} onClick={()=>setTab(key)} aria-pressed={tab===key} className={`rounded-lg px-2 py-3 text-xs sm:text-sm font-semibold ${tab===key?'bg-cyan-700 text-white':'text-ink bg-[#eef1f6]'}`}>{label}</button>)}</nav>
     {tab==='chat' && <McxDebatePanel future={contract} expiry={market?.selected_expiry}/>}
     {tab==='history' && <McxHistory paper={mcxPaper}/>}
-    <div hidden={tab!=='trade'} className="space-y-4">
-    <div className="bg-white rounded-2xl border p-4 space-y-3 text-ink">
-      <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-bold text-ink">Futures candles · {contract || '—'}</h2><div className="flex flex-wrap gap-1">{FRAMES.map(f => <button key={f} onClick={() => setFrame(f)} aria-pressed={frame === f} className={`px-3 py-1.5 rounded-lg text-sm font-semibold ${frame === f ? 'bg-cyan-700 text-white' : 'bg-[#eef1f6] text-ink'}`}>{f}</button>)}</div></div>
-      <p className="text-xs text-slate-300">Historical REST candles · {meta?.source || 'unavailable'} · {meta?.last_candle_ist || 'No confirmed latest candle'}</p>
+    <div hidden={tab!=='trade'} className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+    <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="font-bold text-ink">MCX Option Chain · {market?.selected_expiry || '—'}</h2>
+          <p className="text-xs text-slate-600 mt-0.5">{market?.warning || 'Centered on the selected futures price.'}</p>
+        </div>
+        <div className="flex items-center gap-1 rounded-lg bg-[#eef1f6] p-1 text-xs font-semibold">
+          {[['ALL','All'],['CE','Calls'],['PE','Puts']].map(([k,lbl]) => (
+            <button key={k} type="button" onClick={() => setChainFilter(k)} className={`px-2.5 py-1 rounded-md ${chainFilter === k ? 'bg-cyan-700 text-white' : 'text-ink'}`}>{lbl}</button>
+          ))}
+        </div>
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs text-left whitespace-nowrap">
+          <thead className="bg-slate-900 text-slate-200">
+            <tr>
+              {chainFilter !== 'PE' && <><th className="p-2">CE LTP / Ask</th><th className="p-2">OI</th><th className="p-2">Action</th></>}
+              <th className="p-2 text-center bg-slate-800">STRIKE</th>
+              {chainFilter !== 'CE' && <><th className="p-2">Action</th><th className="p-2">PE LTP / Ask</th><th className="p-2">OI</th></>}
+            </tr>
+          </thead>
+          <tbody>
+            {groupedStrikes.map(row => {
+              const atm = q?.ltp && Math.abs(row.strike - Number(q.ltp)) <= 50;
+              const buyBtn = (c) => c ? (
+                <button
+                  type="button"
+                  disabled={buying || (!pendingBuy.current && (!c.ask || c.stale || !market?.manual_execution_enabled || market?.session_status!=='OPEN')) || (pendingBuy.current && pendingBuy.current.symbol !== c.symbol)}
+                  onClick={() => handleMcxBuy(c.symbol)}
+                  title={`${c.symbol} · Lot ${integer(c.lot_size)} · ${c.transport || 'unavailable'}`}
+                  className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold disabled:opacity-40"
+                >
+                  Buy 1
+                </button>
+              ) : '—';
+              return (
+                <tr key={row.strike} className={`border-t border-slate-200 ${atm ? 'bg-cyan-50/60' : ''}`}>
+                  {chainFilter !== 'PE' && (
+                    <>
+                      <td className="p-2 font-mono">{row.CE ? `${price(row.CE.ltp)} / ${price(row.CE.ask)}` : '—'}</td>
+                      <td className="p-2 font-mono text-slate-600">{row.CE ? integer(row.CE.oi) : '—'}</td>
+                      <td className="p-2">{buyBtn(row.CE)}</td>
+                    </>
+                  )}
+                  <td className="p-2 text-center font-mono font-bold bg-slate-50 text-ink">{price(row.strike)}</td>
+                  {chainFilter !== 'CE' && (
+                    <>
+                      <td className="p-2">{buyBtn(row.PE)}</td>
+                      <td className="p-2 font-mono">{row.PE ? `${price(row.PE.ltp)} / ${price(row.PE.ask)}` : '—'}</td>
+                      <td className="p-2 font-mono text-slate-600">{row.PE ? integer(row.PE.oi) : '—'}</td>
+                    </>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {!groupedStrikes.length && <p className="text-sm text-slate-600">No current option quotes to display.</p>}
+    </div>
+
+    <div className="lg:col-span-5 space-y-4">
+    <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 text-ink">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-bold text-ink">CRUDEOIL · {contract || '—'}</h2>
+        <div className="flex flex-wrap gap-1">{FRAMES.map(f => <button key={f} onClick={() => setFrame(f)} aria-pressed={frame === f} className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${frame === f ? 'bg-cyan-700 text-white' : 'bg-[#eef1f6] text-ink'}`}>{f}</button>)}</div>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="text-slate-600">Candles: {meta?.source || 'unavailable'} · {meta?.last_candle_ist || 'No confirmed latest candle'}</span>
+        <div className="flex items-center gap-1.5">
+          <button type="button" onClick={() => setShowEma20(v => !v)} className={`px-2 py-0.5 rounded font-semibold ${showEma20 ? 'bg-amber-100 text-amber-900' : 'bg-slate-100 text-slate-600'}`}>EMA20</button>
+          <button type="button" onClick={() => setShowEma50(v => !v)} className={`px-2 py-0.5 rounded font-semibold ${showEma50 ? 'bg-sky-100 text-sky-900' : 'bg-slate-100 text-slate-600'}`}>EMA50</button>
+        </div>
+      </div>
       {chartError && <p role="alert" className="text-sm text-amber-800">{chartError}</p>}
-      <FutureChart key={`${contract}-${frame}`} rows={meta?.candles || []} />
-      <div className="rounded-lg bg-[#f4f6fa] p-3 text-sm text-ink">{meta?.analysis ? <><strong>Research trend: {meta.analysis.direction}</strong><div className="text-xs mt-1 text-slate-300">EMA20 {price(meta.analysis.ema20)} · EMA50 {price(meta.analysis.ema50)} · ATR {price(meta.analysis.atr_pct)}% · {meta.analysis.count} completed candles</div></> : <span className="text-slate-300">No validated trend: {meta?.analysis_reason || 'awaiting sufficient completed candles'}</span>}</div>
+      <FutureChart key={`${contract}-${frame}`} rows={meta?.candles || []} showEma20={showEma20} showEma50={showEma50} />
+      <div className="rounded-lg bg-[#f4f6fa] p-3 text-sm text-ink">{meta?.analysis ? <><strong>Research trend: {meta.analysis.direction}</strong><div className="text-xs mt-1 text-slate-600">EMA20 {price(meta.analysis.ema20)} · EMA50 {price(meta.analysis.ema50)} · ATR {price(meta.analysis.atr_pct)}% · {meta.analysis.count} completed candles</div></> : <span className="text-slate-600">No validated trend: {meta?.analysis_reason || 'awaiting sufficient completed candles'}</span>}</div>
     </div>
     {mcxPaper && (
-      <div className="bg-white rounded-2xl border p-4 space-y-2 text-xs">
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="font-bold text-sm text-ink">MCX Paper Wallet · Cash ₹{price(mcxPaper.cash_balance)} · Realized ₹{price(mcxPaper.realized_pnl)} · Open ({mcxPaper.positions?.length || 0})</div>
           {!!mcxPaper.positions?.length && <button type="button" onClick={handleMcxSquareoff} className="px-2.5 py-1 rounded bg-rose-600 text-white font-semibold">Square Off MCX</button>}
@@ -174,15 +275,10 @@ export default function McxResearch({ signedIn, userId }) {
         {pendingRequest && <button type="button" disabled={buying} onClick={()=>handleMcxBuy(pendingRequest.symbol)} className="p-2 rounded bg-amber-100 text-amber-900 font-semibold">Check / retry pending order: {pendingRequest.symbol}</button>}
         {orderMsg && <div className="p-2 rounded bg-cyan-50 text-cyan-900 font-medium">{orderMsg}</div>}
         {!!mcxPaper.positions?.length && (
-          <div className="overflow-x-auto"><table className="w-full text-left whitespace-nowrap"><thead><tr className="text-slate-400"><th className="p-1.5">Symbol</th><th className="p-1.5">Qty</th><th className="p-1.5">Entry</th><th className="p-1.5">LTP</th><th className="p-1.5">SL/Tgt</th><th className="p-1.5">P&amp;L</th></tr></thead><tbody>{mcxPaper.positions.map(p => <tr key={p.id} className="border-t"><td className="p-1.5 font-medium">{p.symbol}</td><td className="p-1.5">{p.quantity}</td><td className="p-1.5">₹{price(p.entry_price)}</td><td className="p-1.5">₹{price(p.ltp)} {p.quote_stale && <span className="text-amber-700">Stale</span>}</td><td className="p-1.5">{price(p.stop_loss)} / {price(p.target)}</td><td className={`p-1.5 font-bold ${p.unrealized_pnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>₹{price(p.unrealized_pnl)}</td></tr>)}</tbody></table></div>
+          <div className="overflow-x-auto"><table className="w-full text-left whitespace-nowrap"><thead><tr className="text-slate-600"><th className="p-1.5">Symbol</th><th className="p-1.5">Qty</th><th className="p-1.5">Entry</th><th className="p-1.5">LTP</th><th className="p-1.5">SL/Tgt</th><th className="p-1.5">P&amp;L</th></tr></thead><tbody>{mcxPaper.positions.map(p => <tr key={p.id} className="border-t"><td className="p-1.5 font-medium">{p.symbol}</td><td className="p-1.5">{p.quantity}</td><td className="p-1.5">₹{price(p.entry_price)}</td><td className="p-1.5">₹{price(p.ltp)} {p.quote_stale && <span className="text-amber-700">Stale</span>}</td><td className="p-1.5">{price(p.stop_loss)} / {price(p.target)}</td><td className={`p-1.5 font-bold ${p.unrealized_pnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>₹{price(p.unrealized_pnl)}</td></tr>)}</tbody></table></div>
         )}
       </div>
     )}
-    <div className="bg-white rounded-2xl border p-4">
-      <h2 className="font-bold text-ink">MCX options · {market?.selected_expiry || '—'}</h2>
-      <p className="text-xs text-amber-900 mt-2">{market?.warning || 'Contract mapping and settlement model are not yet verified.'} The displayed strike window is centered on the selected futures price.</p>
-      <div className="overflow-x-auto mt-3"><table className="w-full text-xs text-left whitespace-nowrap"><thead className="bg-slate-900 text-slate-300"><tr>{['Contract','Type','Strike','LTP','Bid','Ask','OI','Lot','Tick','Feed','Trade'].map(v => <th className="p-2" key={v}>{v}</th>)}</tr></thead><tbody>{(market?.options || []).map(c => <tr key={c.symbol} className="border-t"><td className="p-2 font-medium text-ink">{c.symbol}</td><td className="p-2">{c.option_type}</td><td className="p-2">{price(c.strike)}</td><td className="p-2">{price(c.ltp)}</td><td className="p-2">{price(c.bid)}</td><td className="p-2">{price(c.ask)}</td><td className="p-2">{integer(c.oi)}</td><td className="p-2">{integer(c.lot_size)}</td><td className="p-2">{price(c.tick_size)}</td><td className="p-2">{c.transport || 'unavailable'}</td><td className="p-2"><button type="button" disabled={buying || (!pendingBuy.current && (!c.ask || c.stale || !market?.manual_execution_enabled || market?.session_status!=='OPEN')) || (pendingBuy.current && pendingBuy.current.symbol !== c.symbol)} onClick={() => handleMcxBuy(c.symbol)} className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold disabled:opacity-40">Buy 1</button></td></tr>)}</tbody></table></div>
-      {!market?.options?.length && <p className="text-sm text-slate-300 mt-3">No current option quotes to display.</p>}
     </div>
     </div>
   </section>;
