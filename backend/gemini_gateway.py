@@ -47,6 +47,7 @@ quota = RollingQuota(_limits, storage=_storage if settings.CLOUD_PRODUCTION else
 _gate = asyncio.Semaphore(max(1, settings.GEMINI_MAX_CONCURRENT))
 _model_lock = asyncio.Lock()
 _model_state: dict[str, Any] = {}
+_models_cache: Optional[tuple[float, dict[str, Any]]] = None
 
 
 def model_limits(model_name: str) -> dict[str, int]:
@@ -101,24 +102,32 @@ def _check_model_eligible(row: dict[str, Any], model_name: str, now: float, est_
 
 
 async def _edit_models(fn):
+    global _models_cache
     async with _model_lock:
         if settings.CLOUD_PRODUCTION:
             async with _model_storage() as data:
-                return fn(data)
+                res = fn(data)
+                _models_cache = (time.monotonic(), {k: dict(v) if isinstance(v, dict) else v for k, v in data.items()})
+                return res
         return fn(_model_state)
 
 
-async def _read_models() -> dict[str, Any]:
+async def _read_models(max_age: float = 0.0) -> dict[str, Any]:
+    global _models_cache
     if settings.CLOUD_PRODUCTION:
+        if max_age > 0 and _models_cache is not None and (time.monotonic() - _models_cache[0]) < max_age:
+            return _models_cache[1]
         from mcx_storage import read
-        return await read(_model_key, dict)
+        data = await read(_model_key, dict)
+        _models_cache = (time.monotonic(), {k: dict(v) if isinstance(v, dict) else v for k, v in data.items()})
+        return data
     return _model_state
 
 
 async def can_use_model(model_name: str, est_tokens: int = 0) -> bool:
     now = time.time()
     today = _today_pt()
-    data = await _read_models()
+    data = await _read_models(max_age=10.0)
     row = _prune_model_row(dict(data.get(model_name) or {}), now, today)
     ok, _ = _check_model_eligible(row, model_name, now, est_tokens)
     return ok
@@ -128,7 +137,12 @@ async def check_debate_quota(roles: tuple[str, ...] = ("bull", "bear", "judge"),
     """Verify sufficient quota exists for all debate roles before starting a debate."""
     now = time.time()
     today = _today_pt()
-    data = await _read_models()
+    if quota.storage:
+        from mcx_storage import read
+        data, global_data = await asyncio.gather(_read_models(max_age=0.0), read(_key, dict))
+    else:
+        data = await _read_models(max_age=0.0)
+        global_data = quota.state
     # Plan all roles together: Bull and Bear share the same primary model.
     # This is a preflight simulation, not a reservation; every actual request is
     # checked and charged atomically again immediately before sending.
@@ -152,11 +166,6 @@ async def check_debate_quota(roles: tuple[str, ...] = ("bull", "bear", "judge"),
         raise QuotaExceeded(f"Insufficient Gemini quota for combined debate roles: {', '.join(roles)}")
     # Also account for the unchanged application-wide safety budget. This avoids
     # beginning a three-agent debate when the global budget cannot finish it.
-    if quota.storage:
-        from mcx_storage import read
-        global_data = await read(_key, dict)
-    else:
-        global_data = quota.state
     global_status = quota.summary(global_data)["gemini"]
     if global_status["cooldown_seconds"] > 0 or any(
             row["used"] + len(roles) > row["limit"] for row in global_status["windows"].values()):

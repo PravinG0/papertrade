@@ -235,7 +235,7 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
         memory[ledger+'_hypothetical']=memory_summary(research.get('trades',[]),now)
     mem='### MCX EPISODIC MEMORY — measured paper and separately labelled research outcomes\n'+json.dumps(memory)
     if agent is gemini_json:
-        await bounded(check_debate_quota,6,name="quota_preflight_sec")
+        await bounded(check_debate_quota,10,name="quota_preflight_sec")
     bull,bear=await parallel_agents(lambda: agent('Bull',snap,mem),lambda: agent('Bear',snap,mem))
     judge=await bounded(lambda: agent('Judge',{'market':snap,'bull':bull,'bear':bear},mem),ROLE_TIMEOUT_SECONDS,name="judge_sec")
     verdict,confidence,strike,entry,sl,target=validated_verdict(judge)

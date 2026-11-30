@@ -558,7 +558,7 @@ class DebateEngine:
         _stage("RESERVING_QUOTA")
         t_q = _t.monotonic()
         from gemini_gateway import check_debate_quota
-        await bounded(lambda: check_debate_quota(("bull", "bear", "judge")), 6, name="quota_preflight_sec")
+        await bounded(lambda: check_debate_quota(("bull", "bear", "judge")), 10, name="quota_preflight_sec")
         quota_sec = _t.monotonic() - t_q
 
         # Account-scoped memory per request; never mutate shared agent prompts.
