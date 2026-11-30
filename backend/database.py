@@ -119,14 +119,16 @@ else:
     # A NullPool opened a brand-new TLS connection for EVERY query (seconds each from Render),
     # which made order placement time out. A tiny pool reuses connections; the transaction
     # pooler (port 6543) multiplexes server-side so this stays well under its client limit.
-    engine_kwargs["pool_size"] = 3
-    engine_kwargs["max_overflow"] = 2
+    engine_kwargs["pool_size"] = 5
+    engine_kwargs["max_overflow"] = 5
     engine_kwargs["pool_pre_ping"] = True
     engine_kwargs["pool_recycle"] = 240
-    engine_kwargs["pool_timeout"] = 15
+    engine_kwargs["pool_timeout"] = 10
     engine_kwargs["connect_args"] = {
         "statement_cache_size": 0,
         "prepared_statement_cache_size": 0,
+        "timeout": 10,
+        "command_timeout": 15,
     }
 
 engine: AsyncEngine = create_async_engine(DATABASE_URL_NORMALIZED, **engine_kwargs)

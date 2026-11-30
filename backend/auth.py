@@ -182,9 +182,11 @@ class TokenResponse(BaseModel):
 
 # ── FastAPI Dependencies ──────────────────────────────────────────────────────
 
+_cloud_user_cache: dict[int, tuple[float, UserModel]] = {}
+
+
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-    session: AsyncSession = Depends(get_session),
 ) -> UserModel:
     """Strict dependency: requires valid Bearer token and returns active UserModel."""
     if not credentials or not credentials.credentials:
@@ -212,15 +214,26 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    stmt = select(UserModel).where(UserModel.id == user_id)
-    user = (await session.execute(stmt)).scalars().first()
+    import time as _t
+    if settings.CLOUD_PRODUCTION:
+        cached = _cloud_user_cache.get(user_id)
+        if cached and (_t.monotonic() - cached[0]) < 60.0:
+            return cached[1]
+
+    from database import async_session_factory
+    async with async_session_factory() as session:
+        stmt = select(UserModel).where(UserModel.id == user_id)
+        user = (await session.execute(stmt)).scalars().first()
+        if user is not None:
+            session.expunge(user)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-
+    if settings.CLOUD_PRODUCTION:
+        _cloud_user_cache[user_id] = (_t.monotonic(), user)
     return user
 
 
