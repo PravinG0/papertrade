@@ -677,7 +677,7 @@ class DebateEngine:
         )
 
         _stage("SAVING_RESULT", {"verdict_validation_sec": round(_t.monotonic() - validation_started, 2)})
-        await bounded(lambda: self._persist(session, strict=True), 10, name="persistence_sec")
+        await bounded(lambda: self._persist(session, strict=True), 20, name="persistence_sec")
         async with self._lock:
             self._history.insert(0, session)
             del self._history[200:]
