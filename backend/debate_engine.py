@@ -457,19 +457,31 @@ class DebateEngine:
             spot_exchange_timestamp=selected.get("exchange_timestamp"), option_expiry=option_expiry,
         )
 
-    async def run_debate(self, symbol: str = "NIFTY", user_id: Optional[int] = None) -> DebateSession:
+    async def run_debate(self, symbol: str = "NIFTY", user_id: Optional[int] = None, progress_cb: Any = None) -> DebateSession:
         """Execute full three-agent debate sequence: Bull -> Bear -> Judge."""
         import time as _t
         t0 = _t.monotonic()
         sym = require_active_index(symbol)
         logger.info("Starting AI Debate round for %s", sym)
 
+        def _stage(name: str, extra: Optional[dict[str, Any]] = None) -> None:
+            if progress_cb:
+                try:
+                    progress_cb(name, extra or {})
+                except Exception:
+                    pass
+
         # 1. Ingest and validate market snapshot BEFORE consuming Gemini quota
+        _stage("FETCHING_MARKET_DATA")
         snapshot = await self.build_snapshot(sym)
         snap_sec = _t.monotonic() - t0
+        _stage("VALIDATING_MARKET_DATA", {"snapshot_sec": round(snap_sec, 2)})
 
+        _stage("RESERVING_QUOTA")
+        t_q = _t.monotonic()
         from gemini_gateway import check_debate_quota
         await check_debate_quota(("bull", "bear", "judge"))
+        quota_sec = _t.monotonic() - t_q
 
         # Account-scoped memory per request; never mutate shared agent prompts.
         try:
@@ -478,6 +490,7 @@ class DebateEngine:
             logger.warning("Memory lookup unavailable: %s", type(exc).__name__)
             memory = "### EPISODIC TRADING MEMORY (LESSONS FROM RECENT LOSSES & WINS)\nHistorical memory unavailable; do not invent prior results."
         # 2. Run Bull Agent & Bear Agent in parallel for low latency
+        _stage("BULL_ANALYZING")
         t_bb = _t.monotonic()
         bull_task = asyncio.create_task(self.bull_agent.analyze(snapshot, memory=memory))
         bear_task = asyncio.create_task(self.bear_agent.analyze(snapshot, memory=memory))
@@ -485,12 +498,14 @@ class DebateEngine:
         bb_sec = _t.monotonic() - t_bb
 
         # 3. Run Judge Agent evaluation with cross-examination
+        _stage("JUDGE_EVALUATING", {"bull_bear_sec": round(bb_sec, 2)})
         t_j = _t.monotonic()
         judge_output = await self.judge_agent.evaluate(snapshot, bull_output, bear_output, memory=memory)
         j_sec = _t.monotonic() - t_j
+        _stage("SAVING_RESULT", {"judge_sec": round(j_sec, 2)})
         logger.info(
-            "Debate stage timings for %s: snapshot=%.2fs, bull_bear=%.2fs, judge=%.2fs, total=%.2fs",
-            sym, snap_sec, bb_sec, j_sec, _t.monotonic() - t0,
+            "Debate stage timings for %s: snapshot=%.2fs, quota=%.2fs, bull_bear=%.2fs, judge=%.2fs, total=%.2fs",
+            sym, snap_sec, quota_sec, bb_sec, j_sec, _t.monotonic() - t0,
         )
         original_verdict = judge_output.verdict
         original_proposal = judge_output.model_dump(mode="json")
@@ -794,6 +809,80 @@ class DebateEngine:
     async def mark_skipped(self, session: DebateSession, reason: str) -> None:
         session.skip_reason = reason
         await self._persist(session)
+
+    async def start_debate_job(self, symbol: str = "NIFTY", user_id: Optional[int] = None) -> dict[str, Any]:
+        """Start an asynchronous debate job with duplicate-request protection and stage tracking."""
+        import time as _t
+        import uuid as _u
+        sym = require_active_index(symbol)
+        if not hasattr(self, "_jobs"):
+            self._jobs: dict[str, dict[str, Any]] = {}
+        # Deduplicate active in-flight job for same user + symbol
+        for existing in self._jobs.values():
+            if existing.get("user_id") == user_id and existing.get("symbol") == sym and existing.get("status") in ("QUEUED", "RUNNING"):
+                return {k: v for k, v in existing.items() if k != "task"}
+
+        job_id = f"job-{_u.uuid4().hex[:12]}"
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "user_id": user_id,
+            "symbol": sym,
+            "status": "QUEUED",
+            "stage": "QUEUED",
+            "started_at": _t.monotonic(),
+            "elapsed_sec": 0.0,
+            "timings": {},
+            "error": None,
+            "session": None,
+        }
+        self._jobs[job_id] = job
+        while len(self._jobs) > 50:
+            oldest = next(iter(self._jobs))
+            if oldest != job_id:
+                self._jobs.pop(oldest, None)
+
+        def on_progress(stage: str, extra: dict[str, Any]) -> None:
+            job["status"] = "RUNNING"
+            job["stage"] = stage
+            job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
+            job["timings"].update(extra)
+
+        async def _runner() -> None:
+            try:
+                job["status"] = "RUNNING"
+                session = await asyncio.wait_for(
+                    self.run_debate(sym, user_id=user_id, progress_cb=on_progress),
+                    timeout=120.0,
+                )
+                job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
+                job["stage"] = "COMPLETED"
+                job["status"] = "COMPLETED"
+                job["session"] = session
+            except asyncio.TimeoutError:
+                job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
+                job["stage"] = "FAILED"
+                job["status"] = "FAILED"
+                job["error"] = f"AI Debate timed out after {job['elapsed_sec']}s."
+            except Exception as exc:
+                job["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
+                job["stage"] = "FAILED"
+                job["status"] = "FAILED"
+                job["error"] = str(exc) or type(exc).__name__
+
+        job["task"] = asyncio.create_task(_runner())
+        return {k: v for k, v in job.items() if k != "task"}
+
+    def get_debate_job(self, job_id: str, user_id: Optional[int] = None) -> Optional[dict[str, Any]]:
+        if not hasattr(self, "_jobs"):
+            return None
+        job = self._jobs.get(job_id)
+        if not job or job.get("user_id") != user_id:
+            return None
+        out = {k: v for k, v in job.items() if k != "task"}
+        if out.get("status") in ("QUEUED", "RUNNING"):
+            import time as _t
+            out["elapsed_sec"] = round(_t.monotonic() - job["started_at"], 2)
+        return out
 
 
 debate_engine = DebateEngine.get_instance()

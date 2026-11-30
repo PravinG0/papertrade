@@ -3,15 +3,17 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 
-_lock = asyncio.Lock()
+_locks: dict[str, asyncio.Lock] = {}
+_sqlite_lock = asyncio.Lock()
 
 @asynccontextmanager
 async def edit(key, default):
     from sqlalchemy import text
     from database import AppKVModel, async_session_factory, is_sqlite
-    # SQLite tests use a process lock + BEGIN IMMEDIATE; PostgreSQL uses a
-    # transaction-scoped advisory lock, including when the row does not exist.
-    async with _lock:
+    # SQLite tests serialize writers with _sqlite_lock + BEGIN IMMEDIATE;
+    # PostgreSQL uses per-key asyncio locks + transaction-scoped advisory locks.
+    lock = _sqlite_lock if is_sqlite else _locks.setdefault(str(key), asyncio.Lock())
+    async with lock:
         async with async_session_factory() as db:
             if is_sqlite:
                 await db.execute(text('BEGIN IMMEDIATE'))

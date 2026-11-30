@@ -212,3 +212,35 @@ async def test_gemini_503_fallback_and_429_circuit_breaker(monkeypatch):
     assert statuses["gemini-3.5-flash-lite"]["fallback_count"] == 1
     assert statuses["gemini-3.5-flash-lite"]["success_count"] == 1
     assert statuses["gemini-3.5-flash-lite"]["failure_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_gemini_pt_daily_rollover_and_debate_job_dedup(monkeypatch):
+    import gemini_gateway
+    from debate_engine import DebateEngine
+
+    assert gemini_gateway.PT.key == "America/Los_Angeles"
+    row = gemini_gateway._prune_model_row({"day_date": "1999-01-01", "rpd_used": 99}, 1000.0, gemini_gateway._today_pt())
+    assert row["rpd_used"] == 0
+
+    engine = DebateEngine()
+    engine._jobs = {}
+
+    async def fake_run(symbol="NIFTY", user_id=None, progress_cb=None):
+        if progress_cb:
+            progress_cb("FETCHING_MARKET_DATA", {"snapshot_sec": 0.1})
+            progress_cb("BULL_ANALYZING", {})
+        await asyncio.sleep(0.05)
+        return SimpleNamespace(id="deb-job-1", symbol=symbol, user_id=user_id)
+
+    monkeypatch.setattr(engine, "run_debate", fake_run)
+    j1 = await engine.start_debate_job("NIFTY", user_id=42)
+    j2 = await engine.start_debate_job("NIFTY", user_id=42)
+    assert j1["job_id"] == j2["job_id"]  # duplicate active request returns same job
+    assert engine.get_debate_job(j1["job_id"], user_id=99) is None  # user isolation
+
+    await asyncio.sleep(0.12)
+    done = engine.get_debate_job(j1["job_id"], user_id=42)
+    assert done["status"] == "COMPLETED"
+    assert done["stage"] == "COMPLETED"
+    assert done["session"].id == "deb-job-1"

@@ -14,7 +14,7 @@ from api_quota import QuotaExceeded, RollingQuota
 from config import gemini_models_for_role, settings
 from token_budget import estimated_input, reconcile, reserve, summary
 
-IST = ZoneInfo("Asia/Kolkata")
+PT = ZoneInfo("America/Los_Angeles")
 
 # Provisional per-model safety ceilings
 MODEL_LIMITS: dict[str, dict[str, int]] = {
@@ -55,8 +55,9 @@ def model_limits(model_name: str) -> dict[str, int]:
     }
 
 
-def _today_ist() -> str:
-    return datetime.now(IST).date().isoformat()
+def _today_pt() -> str:
+    """Gemini daily RPD resets at midnight Pacific Time (America/Los_Angeles)."""
+    return datetime.now(PT).date().isoformat()
 
 
 def _prune_model_row(row: dict[str, Any], now: float, today: str) -> dict[str, Any]:
@@ -111,7 +112,7 @@ async def _read_models() -> dict[str, Any]:
 
 async def can_use_model(model_name: str, est_tokens: int = 0) -> bool:
     now = time.time()
-    today = _today_ist()
+    today = _today_pt()
     data = await _read_models()
     row = _prune_model_row(dict(data.get(model_name) or {}), now, today)
     ok, _ = _check_model_eligible(row, model_name, now, est_tokens)
@@ -121,7 +122,7 @@ async def can_use_model(model_name: str, est_tokens: int = 0) -> bool:
 async def check_debate_quota(roles: tuple[str, ...] = ("bull", "bear", "judge"), est_tokens_per_agent: int = 3500) -> None:
     """Verify sufficient quota exists for all debate roles before starting a debate."""
     now = time.time()
-    today = _today_ist()
+    today = _today_pt()
     data = await _read_models()
     for role in roles:
         candidates = gemini_models_for_role(role)
@@ -181,7 +182,7 @@ async def token_status():
 
 async def models_status() -> list[dict[str, Any]]:
     now = time.time()
-    today = _today_ist()
+    today = _today_pt()
     data = await _read_models()
 
     role_map: dict[str, dict[str, list[str]]] = {}
@@ -232,7 +233,7 @@ async def generate(client, *, is_fallback: bool = False, **kwargs):
         await quota.acquire("gemini", max_wait=0)
         ident, _ = await _reserve_tokens(kwargs)
         now = time.time()
-        today = _today_ist()
+        today = _today_pt()
 
         def _reserve_model(data):
             row = _prune_model_row(data.setdefault(model_name, {}), now, today)
@@ -250,15 +251,21 @@ async def generate(client, *, is_fallback: bool = False, **kwargs):
         t0 = time.monotonic()
         try:
             if hasattr(client, "aio"):
-                response = await client.aio.models.generate_content(**kwargs)
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(**kwargs),
+                    timeout=18.0,
+                )
             else:
                 # Compatibility with synchronous test doubles.
-                response = await asyncio.to_thread(client.models.generate_content, **kwargs)
+                response = await asyncio.wait_for(
+                    asyncio.to_thread(client.models.generate_content, **kwargs),
+                    timeout=18.0,
+                )
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             actual_tok = await _reconcile_tokens(ident, response)
 
             def _record_ok(data):
-                row = _prune_model_row(data.setdefault(model_name, {}), time.time(), _today_ist())
+                row = _prune_model_row(data.setdefault(model_name, {}), time.time(), _today_pt())
                 row["consecutive_failures"] = 0
                 row["cooldown_until"] = 0.0
                 row["success_count"] = int(row.get("success_count", 0)) + 1
@@ -280,7 +287,7 @@ async def generate(client, *, is_fallback: bool = False, **kwargs):
 
             def _record_err(data):
                 now_err = time.time()
-                row = _prune_model_row(data.setdefault(model_name, {}), now_err, _today_ist())
+                row = _prune_model_row(data.setdefault(model_name, {}), now_err, _today_pt())
                 row["failure_count"] = int(row.get("failure_count", 0)) + 1
                 row["consecutive_failures"] = int(row.get("consecutive_failures", 0)) + 1
                 row["last_error"] = f"{type(exc).__name__}: {msg[:160]}"

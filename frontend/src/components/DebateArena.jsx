@@ -279,6 +279,7 @@ export default function DebateArena({
   const [archivedDebate, setArchivedDebate] = useState(null);
   const debate = archivedDebate || latestDebate;
   const [loading, setLoading] = useState(false);
+  const [jobStage, setJobStage] = useState('');
   const [history, setHistory] = useState([]);
   const [historyError, setHistoryError] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -358,7 +359,10 @@ export default function DebateArena({
     } catch (err) {
       console.warn('No active debate found:', err);
     } finally {
-      if (request === latestRequestRef.current) setLoading(false);
+      if (request === latestRequestRef.current) {
+        setLoading(false);
+        setJobStage('');
+      }
     }
   }, []);
 
@@ -568,9 +572,14 @@ export default function DebateArena({
     const request = ++latestRequestRef.current;
     const symbol = currentSymbol;
     setLoading(true);
+    setJobStage('QUEUED');
     setErrorMsg(null);
     try {
-      const res = await runDebate(symbol);
+      const res = await runDebate(symbol, (job) => {
+        if (request === latestRequestRef.current && job?.stage) {
+          setJobStage(`${job.stage}${job.elapsed_sec ? ` (${Math.round(job.elapsed_sec)}s)` : ''}`);
+        }
+      });
       if (res.data) {
         if (request === latestRequestRef.current && symbol === symbolRef.current) setDebate(res.data);
         await fetchHistoryList();
@@ -579,7 +588,10 @@ export default function DebateArena({
       const msg = err?.response?.data?.detail || err.message || 'Failed to trigger debate';
       if (request === latestRequestRef.current) setErrorMsg(msg);
     } finally {
-      if (request === latestRequestRef.current) setLoading(false);
+      if (request === latestRequestRef.current) {
+        setLoading(false);
+        setJobStage('');
+      }
     }
   };
 
@@ -864,6 +876,13 @@ export default function DebateArena({
           </button>
         </div>
       </div>
+
+      {loading && jobStage && (
+        <div role="status" className="bg-cyan-50 border border-cyan-200 rounded-xl p-3 text-xs text-cyan-900 font-mono flex items-center gap-2">
+          <Loader2 size={14} className="animate-spin text-cyan-700 shrink-0" />
+          <span>Running AI Debate: <strong>{jobStage}</strong></span>
+        </div>
+      )}
 
       {/* Error Message with Controlled Retry */}
       {errorMsg && (

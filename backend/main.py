@@ -1426,6 +1426,29 @@ async def run_debate_endpoint(
         raise HTTPException(status_code=500, detail=f"AI Debate failed: {str(exc)}")
 
 
+@app.post("/api/debate/start")
+async def start_debate_job_endpoint(
+    req: Optional[DebateRunRequest] = None,
+    symbol: Optional[str] = Query(default=None),
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Start an asynchronous NIFTY AI debate job and return immediately with job_id."""
+    target_symbol = active_index_or_400(symbol or (req.symbol if req else "NIFTY"))
+    return await debate_engine.start_debate_job(target_symbol, user_id=current_user.id)
+
+
+@app.get("/api/debate/job/{job_id}")
+async def get_debate_job_endpoint(
+    job_id: str,
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Poll status, stage progress, and completed session for an asynchronous debate job."""
+    job = debate_engine.get_debate_job(job_id, user_id=current_user.id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Debate job not found.")
+    return job
+
+
 @app.get("/api/debate/latest")
 async def get_latest_debate_endpoint(
     symbol: Optional[str] = Query(default=None),

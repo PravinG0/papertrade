@@ -52,4 +52,8 @@
   - `gemini-3.1-flash-lite` & `gemini-3.5-flash-lite`: `12 RPM`, `200,000 TPM`, `400 RPD`
   - `gemini-3.8-flash`: `4 RPM`, `200,000 TPM`, `15 RPD` (not a mandatory dependency for normal debates)
 - **Resilience & Monitoring:** Persistent per-model RPM/TPM/RPD tracking in `app_kv` (`gemini-models-v622:*`), automatic `429`/`503`/timeout circuit breakers, pre-debate quota reservation (`check_debate_quota`), `10m` staggered MCX scheduler, and expanded Gemini monitoring table in `BrokerQuotaPanel.jsx` (`/api/gemini/quota`).
-- **Verified offline tests:** `453 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules) passed.
+- **Verified offline tests:** `454 passed, 1 skipped` (`PYTHONPATH=backend:. python3 -m pytest -q backend/tests`), `33 passed` (`node --test frontend/tests/*.test.js`), `vite build` (`1,598` modules) passed.
+- **Job-Based Async Debate & PT Quota Reset:**
+  - Added `POST /api/debate/start` + `GET /api/debate/job/{job_id}` (`debate_engine.py`, `main.py`, `api.js`, `DebateArena.jsx`) to eliminate `90000ms` HTTP timeouts and display live stage progress (`FETCHING_MARKET_DATA`, `VALIDATING_MARKET_DATA`, `RESERVING_QUOTA`, `BULL_ANALYZING`, `JUDGE_EVALUATING`, `SAVING_RESULT`, `COMPLETED`).
+  - Replaced global `mcx_storage._lock` with per-key asyncio locks for PostgreSQL (retaining `_sqlite_lock` for SQLite tests) to eliminate Supabase `app_kv` serialization bottlenecks across broker/Gemini/cache locks.
+  - Switched Gemini daily RPD rollover to `America/Los_Angeles` (Pacific Time) and added an `18s` bounded deadline inside `gemini_gateway.generate()`. See `PRODUCTION_DEBATE_ROOT_CAUSE_REPORT.md`.

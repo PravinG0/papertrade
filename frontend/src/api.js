@@ -153,9 +153,29 @@ export const getPnlCalendar = () =>
 export const getStrategyPayoff = (payload) =>
   api.post('/analytics/payoff', payload);
 
-// AI Debate Studio Endpoints (90-second timeout to allow Bull, Bear & Judge LLM deliberation)
-export const runDebate = (symbol = 'NIFTY') =>
-  api.post('/debate/run', { symbol }, { timeout: 90000 });
+// AI Debate Studio Endpoints (Job-based async execution to prevent HTTP 90s timeouts)
+export const runDebate = async (symbol = 'NIFTY', onProgress = null) => {
+  const startRes = await api.post('/debate/start', { symbol }, { timeout: 15000 });
+  const job = startRes.data;
+  if (!job?.job_id) {
+    return startRes;
+  }
+  onProgress?.(job);
+  const deadline = Date.now() + 135000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const pollRes = await api.get(`/debate/job/${job.job_id}`, { timeout: 15000 });
+    const state = pollRes.data || {};
+    onProgress?.(state);
+    if (state.status === 'COMPLETED' && state.session) {
+      return { data: state.session };
+    }
+    if (state.status === 'FAILED') {
+      throw new Error(state.error || 'AI Debate failed');
+    }
+  }
+  throw new Error('AI Debate timed out waiting for completion');
+};
 
 export const getLatestDebate = (symbol = null) =>
   api.get('/debate/latest', { params: symbol ? { symbol } : {} });
