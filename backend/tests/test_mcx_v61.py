@@ -259,3 +259,14 @@ async def test_partial_mcx_never_reaches_shadow_or_execution(storage,monkeypatch
     assert result['execution']['status']=='BLOCKED'
     candidate.assert_not_awaited();fill.assert_not_awaited()
     assert storage['mcx-paper:1']['debates'][0]['id']=='partial-debate'
+
+
+def test_auto_resolve_option_future_mapping():
+    from mcx_market import resolve_option_future_mapping
+    contracts = [
+        CommodityContract('CRUDEOIL','2026-12-18',0,'FUT','MCX','1','CRUDEOIL18DEC26FUT',100,.1),
+        CommodityContract('CRUDEOIL','2027-01-19',0,'FUT','MCX','2','CRUDEOIL19JAN27FUT',100,.1),
+    ]
+    assert resolve_option_future_mapping(contracts, '2026-12-16', 'CRUDEOIL18DEC26FUT', '{}') is True
+    assert resolve_option_future_mapping(contracts, '2026-12-16', 'CRUDEOIL19JAN27FUT', '{}') is False
+    assert resolve_option_future_mapping(contracts, '2027-01-15', 'CRUDEOIL19JAN27FUT', '{}') is True

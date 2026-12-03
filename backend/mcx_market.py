@@ -110,6 +110,24 @@ def select_contracts(contracts, today, future_symbol=None, expiry=None):
     return futures, future, expiries, selected, [c for c in options if c.expiry == selected]
 
 
+def resolve_option_future_mapping(contracts, expiry: str, future_symbol: str, explicit_map_json: str = "{}") -> bool:
+    """Verify option expiry maps to the matching futures contract automatically via scrip master (with optional explicit override)."""
+    import json
+    if not expiry or not future_symbol:
+        return False
+    try:
+        explicit = json.loads(explicit_map_json or "{}")
+    except (ValueError, TypeError):
+        explicit = {}
+    if isinstance(explicit, dict) and expiry in explicit:
+        return explicit.get(expiry) == future_symbol
+    futures = sorted(
+        (c for c in (contracts or []) if getattr(c, "option_type", None) == "FUT" and getattr(c, "expiry", "") >= expiry),
+        key=lambda c: (c.expiry, c.symbol),
+    )
+    return bool(futures and futures[0].symbol == future_symbol)
+
+
 def quote_view(contract, quote):
     result = asdict(contract)
     quote = quote or {}

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from collections import Counter
 from adaptive_memory import number, parse_time, prompt_with_memory
 from mcx_market import (IST, configured_mcx_bounds, historical_mcx_bounds, select_contracts,
-    get_mcx_paper_state, place_mcx_paper_order, settle_mcx_positions, calculate_mcx_charges,
+    resolve_option_future_mapping, get_mcx_paper_state, place_mcx_paper_order, settle_mcx_positions, calculate_mcx_charges,
     ledger_key, _empty_mcx_ledger)
 from analysis_readiness import require_analysis_frames, is_analysis_only, recorded_analysis_frames
 from quant_engine import validated_bars, frame_features, market_regime, validate_direction, option_validation
@@ -211,7 +211,7 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
         strikes=sorted({c.strike for c in opts},key=lambda s:abs(s-spot))[:5]
         choices=[c for c in opts if c.strike in strikes]
         quotes=await service.get_token_quotes([('MCX',c.token) for c in choices])
-        mapped=json.loads(settings.MCX_OPTION_FUTURE_MAP).get(expiry)==fut.symbol
+        mapped=resolve_option_future_mapping(scrip_master.mcx_contracts(),expiry,fut.symbol,settings.MCX_OPTION_FUTURE_MAP)
         if cache_frames is not None:
             cache_frames=await service.analysis_market_frames('CRUDEOIL',fut)
             now=datetime.now(IST)
@@ -313,8 +313,8 @@ async def execution_candidate(result,lots):
     if not settings.MCX_SPECIFICATIONS_VERIFIED or not settings.MCX_CALENDAR_VERIFIED: raise ValueError('Commodity specifications and official calendar not verified')
     if not session_active(now) or near_close(now): raise ValueError('MCX entry window closed')
     if not 0 <= (now-parse_time(result['timestamp'])).total_seconds() <= 180: raise ValueError('MCX debate expired')
-    if json.loads(settings.MCX_OPTION_FUTURE_MAP).get(result['expiry'])!=result['future']: raise ValueError('Verified option mapping required')
     contracts=scrip_master.mcx_contracts()
+    if not resolve_option_future_mapping(contracts,result['expiry'],result['future'],settings.MCX_OPTION_FUTURE_MAP): raise ValueError('Verified option mapping required')
     matches=[c for c in contracts if c.expiry==result['expiry'] and c.strike==j['recommended_strike'] and c.option_type==verdict[-2:]]
     if len(matches)!=1: raise ValueError('Exact MCX option contract unavailable or ambiguous')
     c=matches[0]

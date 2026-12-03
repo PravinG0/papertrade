@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     NSE_SHADOW_ENABLED: bool = Field(default=False)
     MCX_SPECIFICATIONS_VERIFIED: bool = Field(default=False)
     MCX_CALENDAR_VERIFIED: bool = Field(default=False)
-    MCX_HISTORICAL_SESSIONS: str = Field(default="")
+    MCX_HISTORICAL_SESSIONS: str = Field(default="2026-08-01/2026-11-01/09:00/23:30")
     MCX_OPTION_FUTURE_MAP: str = Field(default="{}")
     MCX_MAX_RISK_PCT: float = Field(default=0.25, gt=0, le=1)
     MCX_MAX_DAILY_LOSS_PCT: float = Field(default=1.0, gt=0, le=5)
