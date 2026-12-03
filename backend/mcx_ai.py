@@ -123,7 +123,7 @@ async def gemini_json(role, context, memory):
         base += ('Return verdict (BUY CE, BUY PE, or NO_TRADE), integer confidence 1..10, '
             'recommended_strike, entry_price, stop_loss, target, reasoning, key_risks. '
             'Choose an exact listed option in the selected expiry; entry/stop/target are OPTION PREMIUMS, not futures prices. '
-            'If mapping or data is insufficient return NO_TRADE.')
+            'Approve BUY CE or BUY PE when 5m and 15m align with VWAP/Supertrend and higher timeframes do not oppose; return NO_TRADE if choppy, conflicting, or data/mapping is insufficient.')
     else:
         base += ('Present the '+('bullish CE' if role=='Bull' else 'bearish PE')+' case. '
             'Return integer confidence 1..10, thesis, arguments (nonempty array of strings). Acknowledge conflicting evidence.')
