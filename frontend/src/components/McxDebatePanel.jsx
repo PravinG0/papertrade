@@ -9,6 +9,7 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  Scale,
   ShieldAlert,
   TrendingDown,
   TrendingUp,
@@ -207,81 +208,225 @@ function DebateResult({ result }) {
         )}
       </div>
 
-      {/* Bull vs Bear Agent Cards */}
-      <div className="grid md:grid-cols-2 gap-3">
+      {/* Conviction Tug-of-War Bar (matches NIFTY 50) */}
+      {(() => {
+        const bullScore = Number(result.bull?.confidence || 0);
+        const bearScore = Number(result.bear?.confidence || 0);
+        const totalScore = Math.max(1, bullScore + bearScore);
+        const bullPct = Math.round((bullScore / totalScore) * 100);
+        const bearPct = 100 - bullPct;
+        const diff = bullScore - bearScore;
+        const edgeText =
+          diff >= 1.5
+            ? `Bull Dominance (+${diff.toFixed(1)} pts)`
+            : diff <= -1.5
+              ? `Bear Dominance (+${Math.abs(diff).toFixed(1)} pts)`
+              : 'Balanced Conviction';
+        const edgeColor =
+          diff >= 1.5 ? 'text-[#047857]' : diff <= -1.5 ? 'text-[#be123c]' : 'text-[#b45309]';
+        return (
+          <div className="bg-white border border-[#e2e8f0] rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-[#eef2ff] border border-[#c7d2fe] flex items-center justify-center text-[#4338ca]">
+                  <Scale className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-xs sm:text-sm font-bold text-[#0f172a] tracking-wide">
+                    Conviction Tug-of-War
+                  </h3>
+                  <p className="text-[11px] text-[#475569]">
+                    Adversarial conviction balance between Bull &amp; Bear quantitative models
+                  </p>
+                </div>
+              </div>
+              <span className={`text-xs font-bold font-mono px-2.5 py-1 rounded-md bg-[#f8fafc] border border-[#e2e8f0] ${edgeColor}`}>
+                {edgeText}
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs font-mono font-bold tabular-nums">
+                <div className="flex items-center gap-1.5 text-[#047857]">
+                  <span>🐂 Bull Agent</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#ecfdf5] border border-[#a7f3d0] text-[11px]">
+                    {bullScore.toFixed(1)}/10 ({bullPct}%)
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 text-[#be123c]">
+                  <span className="px-1.5 py-0.5 rounded bg-[#fff1f2] border border-[#fecdd3] text-[11px]">
+                    ({bearPct}%) {bearScore.toFixed(1)}/10
+                  </span>
+                  <span>Bear Agent 🐻</span>
+                </div>
+              </div>
+              <div className="relative h-3.5 bg-[#f1f5f9] rounded-full overflow-hidden p-0.5 border border-[#e2e8f0] flex shadow-inner">
+                <div
+                  className="h-full bg-gradient-to-r from-emerald-600 to-emerald-400 rounded-l-full transition-all duration-700 ease-out"
+                  style={{ width: `${bullPct}%` }}
+                />
+                <div className="w-1 h-full bg-white shadow-sm z-10 -ml-0.5" />
+                <div
+                  className="h-full bg-gradient-to-l from-rose-600 to-rose-400 rounded-r-full transition-all duration-700 ease-out"
+                  style={{ width: `${bearPct}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Three-Column Arena Grid (Bull | Bear | Judge & Risk Manager — matches NIFTY 50) */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {['bull', 'bear'].map((role) => {
           const agent = result[role] || {};
           const isBull = role === 'bull';
+          const src = String(agent.analysis_source || '').toLowerCase();
+          const isGemini = src === 'gemini';
           return (
             <article
               key={role}
-              className={`rounded-xl border p-4 bg-white ${
-                isBull ? 'border-emerald-200' : 'border-rose-200'
-              }`}
+              className="bg-white border border-[#e2e8f0] rounded-2xl overflow-hidden shadow-sm flex flex-col justify-between"
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  {isBull ? (
-                    <TrendingUp className="w-4 h-4 text-emerald-600" />
-                  ) : (
-                    <TrendingDown className="w-4 h-4 text-rose-600" />
-                  )}
-                  <h3 className="font-bold text-sm capitalize text-ink">{role} Agent</h3>
-                  {agent.analysis_source && (
-                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px]">
-                      {agent.analysis_source}
+              <div>
+                <div className={`h-1.5 bg-gradient-to-r ${isBull ? 'from-emerald-500 to-teal-400' : 'from-rose-500 to-pink-500'}`} />
+                <div className="p-4 sm:p-5 space-y-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-2xl">{isBull ? '🐂' : '🐻'}</span>
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <h3 className="font-bold text-[#0f172a] text-sm sm:text-base">
+                            {isBull ? 'Bull Agent' : 'Bear Agent'}
+                          </h3>
+                          {agent.analysis_source && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold uppercase ${
+                                isGemini
+                                  ? 'bg-[#eef2ff] text-[#4338ca] border border-[#c7d2fe]'
+                                  : 'bg-[#fffbeb] text-[#92400e] border border-[#fde68a]'
+                              }`}
+                            >
+                              {isGemini ? 'GEMINI AI' : agent.analysis_source}
+                            </span>
+                          )}
+                        </div>
+                        <p className={`text-[11px] font-medium ${isBull ? 'text-[#047857]' : 'text-[#be123c]'}`}>
+                          {isBull ? 'CE Call Option Strategist' : 'PE Put Option Strategist'}
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg border font-mono font-bold text-xs ${
+                        isBull
+                          ? 'bg-[#ecfdf5] border-[#a7f3d0] text-[#047857]'
+                          : 'bg-[#fff1f2] border-[#fecdd3] text-[#be123c]'
+                      }`}
+                    >
+                      {agent.confidence ?? 0}/10
                     </span>
-                  )}
+                  </div>
+
+                  <div
+                    className={`p-3 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] text-xs text-[#0f172a] italic leading-relaxed border-l-2 ${
+                      isBull ? 'border-l-emerald-500' : 'border-l-rose-500'
+                    }`}
+                  >
+                    &ldquo;{agent.thesis || 'No thesis recorded.'}&rdquo;
+                  </div>
+
+                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#f8fafc] border border-[#e2e8f0]">
+                    <div>
+                      <span className="text-[10px] text-[#475569] uppercase font-semibold">Advocated Strike</span>
+                      <div className={`font-mono font-bold text-xs ${isBull ? 'text-[#047857]' : 'text-[#be123c]'}`}>
+                        {agent.strike ? `${Math.round(agent.strike)} ${isBull ? 'CE' : 'PE'}` : isBull ? 'ATM CE' : 'ATM PE'}
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-mono text-[#475569]">{result.future || 'CRUDEOIL'}</span>
+                  </div>
+
+                  <ul className="list-disc pl-5 text-xs space-y-1 text-[#334155]">
+                    {(agent.arguments || []).map((v, i) => (
+                      <li key={i}>{v}</li>
+                    ))}
+                  </ul>
                 </div>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-xs font-bold ${
-                    isBull ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
-                  }`}
-                >
-                  {agent.confidence ?? '—'}/10
-                </span>
               </div>
-              <p className="text-sm font-medium mt-2 text-ink">{agent.thesis || 'No thesis recorded.'}</p>
-              <ul className="list-disc pl-5 text-xs space-y-1 mt-2 text-slate-700">
-                {(agent.arguments || []).map((v, i) => (
-                  <li key={i}>{v}</li>
-                ))}
-              </ul>
             </article>
           );
         })}
-      </div>
 
-      {/* Institutional Judge CRO Card */}
-      <article className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Brain className="w-4 h-4 text-indigo-700" />
-            <h3 className="font-bold text-sm text-ink">Judge Agent · Institutional CRO</h3>
-            {result.judge?.analysis_source && (
-              <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700 font-mono text-[10px]">
-                {result.judge.analysis_source}
-              </span>
-            )}
+        {/* ── JUDGE & RISK MANAGER CARD ── */}
+        <article className="bg-white border border-[#e2e8f0] rounded-2xl overflow-hidden shadow-sm flex flex-col justify-between">
+          <div>
+            <div className="h-1.5 bg-gradient-to-r from-amber-500 to-indigo-500" />
+            <div className="p-4 sm:p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-lg bg-[#fffbeb] border border-[#fde68a] flex items-center justify-center text-[#b45309]">
+                    <Scale className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      <h3 className="font-bold text-[#0f172a] text-sm sm:text-base">Judge &amp; Risk Manager</h3>
+                      {result.judge?.analysis_source && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold uppercase ${
+                            String(result.judge.analysis_source).toLowerCase() === 'gemini'
+                              ? 'bg-[#eef2ff] text-[#4338ca] border border-[#c7d2fe]'
+                              : 'bg-[#fffbeb] text-[#92400e] border border-[#fde68a]'
+                          }`}
+                        >
+                          {String(result.judge.analysis_source).toLowerCase() === 'gemini' ? 'GEMINI AI' : result.judge.analysis_source}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#475569] font-medium">Chief Risk Officer Final Verdict</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[#e2e8f0] bg-[#f8fafc] p-3 text-center">
+                <span className={`inline-block px-3 py-1 rounded-full text-sm font-bold ${verdictStyle}`}>
+                  {verdict.replace('_', ' ')}
+                </span>
+                <div className="text-xs text-[#475569] mt-1 font-semibold">
+                  {result.judge?.confidence ?? '—'}/10 conviction
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-[#fffbeb] border border-[#fde68a] text-xs text-[#0f172a] space-y-1">
+                <div className="text-[10px] font-bold uppercase tracking-wide text-[#92400e]">CRO Decision Rationale</div>
+                <p className="leading-relaxed">{result.judge?.reasoning || 'No reasoning recorded.'}</p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs font-mono">
+                <div className="rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-2">
+                  <div className="text-[10px] text-[#475569]">Strike</div>
+                  <strong className="text-[#0f172a]">{result.recommended_strike || '—'}</strong>
+                </div>
+                <div className="rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-2">
+                  <div className="text-[10px] text-[#475569]">Proposed Entry</div>
+                  <strong className="text-[#0f172a]">{money(result.judge?.entry_price)}</strong>
+                </div>
+                <div className="rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-2">
+                  <div className="text-[10px] text-[#475569]">Stop Loss</div>
+                  <strong className="text-[#be123c]">{money(result.judge?.stop_loss)}</strong>
+                </div>
+                <div className="rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-2">
+                  <div className="text-[10px] text-[#475569]">Target</div>
+                  <strong className="text-[#047857]">{money(result.judge?.target)}</strong>
+                </div>
+              </div>
+
+              <div className="text-xs text-[#475569] border-t border-[#e2e8f0] pt-2">
+                Execution: <strong className="text-[#0f172a]">{result.execution?.status || 'NOT_EXECUTED'}</strong>{' '}
+                {result.execution?.reason || ''}
+              </div>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${verdictStyle}`}>
-              {verdict}
-            </span>
-            <span className="text-xs font-semibold text-slate-700">
-              {result.judge?.confidence ?? '—'}/10 conviction
-            </span>
-          </div>
-        </div>
-        <p className="text-sm text-ink">{result.judge?.reasoning || 'No reasoning recorded.'}</p>
-        <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-slate-700 pt-1">
-          <span>Strike: <strong>{result.recommended_strike || '—'}</strong></span>
-          <span>Proposed entry: <strong>{money(result.judge?.entry_price)}</strong></span>
-          <span>SL: <strong>{money(result.judge?.stop_loss)}</strong></span>
-          <span>Target: <strong>{money(result.judge?.target)}</strong></span>
-          <span>Execution: <strong>{result.execution?.status || 'NOT_EXECUTED'}</strong> {result.execution?.reason || ''}</span>
-        </div>
-      </article>
+        </article>
+      </div>
 
       {/* MCX Adaptive Learning Memory */}
       <details className="border border-slate-200 bg-white rounded-xl p-3 text-ink">
