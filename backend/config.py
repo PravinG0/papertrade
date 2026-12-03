@@ -133,7 +133,7 @@ class Settings(BaseSettings):
     MEMORY_SHORT_DAYS: int = Field(default=5, ge=1, le=30)
     MEMORY_LONG_DAYS: int = Field(default=30, ge=5, le=90)
     MEMORY_EXTENDED_DAYS: int = Field(default=90, ge=30, le=90)
-    QUANT_MIN_CONFIDENCE: int = Field(default=8, ge=1, le=10)
+    QUANT_MIN_CONFIDENCE: int = Field(default=6, ge=1, le=10)
     QUANT_MIN_NET_RR: float = Field(default=1.5, gt=0, le=10)
     QUANT_MAX_SPREAD_PCT: float = Field(default=2.0, gt=0, le=20)
     QUANT_MAX_VERDICT_AGE_SECONDS: int = Field(default=180, ge=30, le=600)

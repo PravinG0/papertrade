@@ -142,8 +142,8 @@ def validate_direction(snapshot, verdict, confidence, min_confidence=8):
     opposite = 'BEARISH' if desired=='BULLISH' else 'BULLISH'
     for frame in FRAMES:
         direction = frames.get(frame,{}).get('direction','UNKNOWN')
-        # Core 5m & 15m intraday alignment is mandatory; 1m/1h/1d may be NEUTRAL (never opposing or UNKNOWN).
-        passed = direction in ((desired,) if frame in ('5m','15m') else (desired,'NEUTRAL'))
+        # Core 5m direction must match; 1m/15m/1h/1d may be NEUTRAL (never opposing or UNKNOWN).
+        passed = direction in ((desired,) if frame == '5m' else (desired, 'NEUTRAL'))
         checks[frame]=passed
         if not passed: reasons.append(f'{frame} direction {direction} does not support {verdict}.')
     score = number(confidence)

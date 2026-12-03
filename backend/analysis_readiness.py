@@ -15,6 +15,15 @@ def analysis_frame(rows, now, frame, bounds):
     info = {k: strict[k] for k in ('coverage', 'expected', 'consecutive', 'missing_timestamps', 'invalid_timestamps')}
     if strict['status'] == 'READY':
         return strict['rows'], dict(info, status='FULL', reason=None)
+    # Newly listed futures contracts (<50 trading days since listing) with 100% daily coverage
+    if (frame == '1d' and 15 <= strict['expected'] < 50
+            and strict['coverage'] == strict['expected']
+            and strict['consecutive'] == strict['expected']
+            and not strict['invalid_timestamps']):
+        from quant_engine import candle_diagnostics as _cd
+        full_1d = _cd(rows, now - timedelta(seconds=2), frame, bounds, minimum=strict['expected'])
+        if full_1d['status'] == 'READY':
+            return full_1d['rows'], dict(info, status='FULL', reason=None)
     # Only a bounded publication delay may make the immediately previous
     # completed bar the analysis cutoff. Never stitch across recent gaps.
     grace = candle_diagnostics(rows, now-timedelta(seconds=PUBLICATION_GRACE_SECONDS[frame]), frame, bounds)
