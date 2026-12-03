@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from quant_engine import FRAMES, candle_diagnostics, frame_features
 
-PUBLICATION_GRACE_SECONDS = {'1m': 15, '5m': 30, '15m': 60, '1h': 120, '1d': 600}
+PUBLICATION_GRACE_SECONDS = {'1m': 45, '5m': 90, '15m': 90, '1h': 120, '1d': 600}
 
 
 def analysis_frame(rows, now, frame, bounds):
