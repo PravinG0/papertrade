@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://papertrade-1-uv24.onrender.com/api/:path*"
+      "destination": "https://p01--papertrade-backend--hwy7pmyfqtfm.code.run/api/:path*"
     },
     {
       "source": "/(.*)",
