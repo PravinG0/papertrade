@@ -18,6 +18,7 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import (
@@ -95,9 +96,27 @@ def normalize_database_url(url: str) -> str:
         raw_url = raw_url.replace(".pooler.supabase.com:5432", ".pooler.supabase.com:6543")
 
     if raw_url.startswith("postgres://"):
-        return raw_url.replace("postgres://", "postgresql+asyncpg://", 1)
+        raw_url = raw_url.replace("postgres://", "postgresql+asyncpg://", 1)
     elif raw_url.startswith("postgresql://"):
-        return raw_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+        raw_url = raw_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+
+    # Translate libpq query params (used by Neon/Supabase) that asyncpg rejects.
+    if raw_url.startswith("postgresql+asyncpg://") and "?" in raw_url:
+        parts = urlsplit(raw_url)
+        query_items = parse_qsl(parts.query, keep_blank_values=True)
+        normalized_query = []
+        has_ssl = any(k == "ssl" for k, _ in query_items)
+        for key, value in query_items:
+            if key == "sslmode":
+                if not has_ssl:
+                    normalized_query.append(("ssl", value))
+                    has_ssl = True
+            elif key == "channel_binding":
+                continue
+            else:
+                normalized_query.append((key, value))
+        raw_url = urlunsplit(parts._replace(query=urlencode(normalized_query)))
+
     return raw_url
 
 
