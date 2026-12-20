@@ -29,6 +29,7 @@ if _backend_dir not in sys.path:
 
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -295,6 +296,9 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+
+# ── GZip Compression (reduces JSON bandwidth usage ~70-85%) ──────────────────
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # ── CORS Middleware ──────────────────────────────────────────────────────────
 app.add_middleware(
