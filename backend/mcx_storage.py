@@ -1,10 +1,31 @@
 """Serialize MCX JSON-ledger changes without changing the existing DB schema."""
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 
 _locks: dict[str, asyncio.Lock] = {}
 _sqlite_lock = asyncio.Lock()
+
+# In-memory write-through caches for PostgreSQL production to prevent repeated
+# full-blob JSON reads from polling loops from exhausting database egress quotas.
+_READ_CACHE_TTL_SECONDS = 300.0
+_KEYS_CACHE_TTL_SECONDS = 60.0
+_read_cache: dict[str, tuple[float, str | None]] = {}
+_keys_cache: dict[str, tuple[float, list[str]]] = {}
+
+
+def invalidate_cache(key: str | None = None) -> None:
+    """Clear cached values (single key or entire cache)."""
+    if key is None:
+        _read_cache.clear()
+        _keys_cache.clear()
+        return
+    _read_cache.pop(str(key), None)
+    for prefix in list(_keys_cache.keys()):
+        if str(key).startswith(prefix):
+            _keys_cache.pop(prefix, None)
+
 
 @asynccontextmanager
 async def edit(key, default):
@@ -23,20 +44,45 @@ async def edit(key, default):
             data = json.loads(row.value) if row and row.value else default()
             yield data
             value = json.dumps(data, allow_nan=False)
-            if row is None:
+            is_new = row is None
+            if is_new:
                 db.add(AppKVModel(key=key,value=value))
             else:
                 row.value = value
             await db.commit()
+            if not is_sqlite:
+                _read_cache[str(key)] = (time.monotonic(), value)
+                if is_new:
+                    for prefix in list(_keys_cache.keys()):
+                        if str(key).startswith(prefix):
+                            _keys_cache.pop(prefix, None)
 
 async def read(key, default):
-    from database import AppKVModel, async_session_factory
+    from database import AppKVModel, async_session_factory, is_sqlite
+    key_str = str(key)
+    now = time.monotonic()
+    if not is_sqlite:
+        cached = _read_cache.get(key_str)
+        if cached is not None and (now - cached[0]) < _READ_CACHE_TTL_SECONDS:
+            return json.loads(cached[1]) if cached[1] else default()
     async with async_session_factory() as db:
         row = await db.get(AppKVModel,key)
-        return json.loads(row.value) if row and row.value else default()
+        raw = row.value if row and row.value else None
+    if not is_sqlite:
+        _read_cache[key_str] = (time.monotonic(), raw)
+    return json.loads(raw) if raw else default()
 
 async def keys(prefix):
-    from database import AppKVModel, async_session_factory
+    from database import AppKVModel, async_session_factory, is_sqlite
     from sqlalchemy import select
+    prefix_str = str(prefix)
+    now = time.monotonic()
+    if not is_sqlite:
+        cached = _keys_cache.get(prefix_str)
+        if cached is not None and (now - cached[0]) < _KEYS_CACHE_TTL_SECONDS:
+            return list(cached[1])
     async with async_session_factory() as db:
-        return list((await db.scalars(select(AppKVModel.key).where(AppKVModel.key.startswith(prefix)))).all())
+        result = list((await db.scalars(select(AppKVModel.key).where(AppKVModel.key.startswith(prefix)))).all())
+    if not is_sqlite:
+        _keys_cache[prefix_str] = (time.monotonic(), result)
+    return list(result)

@@ -252,7 +252,7 @@ async def monitor_shadow_loop():
                     await monitor_shadow_user(int(key.split(':')[1]))
         except asyncio.CancelledError: raise
         except Exception: logger.exception('Shadow monitor cycle failed')
-        await asyncio.sleep(3)
+        await asyncio.sleep(15)
 
 
 async def get_shadow_summary(user_id: Optional[int]) -> dict[str, Any]:

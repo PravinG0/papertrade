@@ -436,7 +436,7 @@ async def monitor_loop(tick_monitor=None):
         try: await monitor_once(tick_monitor)
         except asyncio.CancelledError: raise
         except Exception: logger.exception('MCX position monitor failed; no fabricated exits')
-        await asyncio.sleep(3 if session_active(datetime.now(IST)) else 30)
+        await asyncio.sleep(10 if session_active(datetime.now(IST)) else 60)
 
 
 async def scheduler_loop():
@@ -460,7 +460,7 @@ async def scheduler_loop():
                         if cfg: tasks[uid]=asyncio.create_task(worker(uid,cfg))
             except asyncio.CancelledError: raise
             except Exception: logger.exception('MCX scheduler scan failed')
-            await asyncio.sleep(5)
+            await asyncio.sleep(15)
     finally:
         for task in tasks.values(): task.cancel()
         await asyncio.gather(*tasks.values(),return_exceptions=True)
