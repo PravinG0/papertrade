@@ -1,0 +1,44 @@
+name: Daily Data Export
+
+on:
+  schedule:
+    # Mon-Fri 16:00 IST (10:30 UTC) — after NSE NIFTY close
+    - cron: "30 10 * * 1-5"
+    # Mon-Fri 23:59 IST (18:29 UTC) — after MCX close
+    - cron: "29 18 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install asyncpg
+        run: pip install --no-cache-dir asyncpg tzdata
+
+      - name: Export anonymized history from PostgreSQL
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python scripts/export_history.py
+
+      - name: Commit and push if data changed
+        run: |
+          if git diff --quiet data/exports/ && [ -z "$(git ls-files --others --exclude-standard data/exports/)" ]; then
+            echo "No changes in data/exports/ — skipping commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/exports/
+          git commit -m "Automated daily data export ($(date -u +%Y-%m-%d))"
+          git push
