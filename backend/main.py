@@ -259,12 +259,13 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(angel_service.ensure_contracts())
     _mtm_task = asyncio.create_task(_periodic_mtm_loop())
     from mcx_ai import monitor_loop, scheduler_loop
+    from market_monitor import market_monitor_loop
     from shadow_engine import monitor_shadow_loop
     mcx_tick_monitor=None
     if settings.CLOUD_PRODUCTION:
         from mcx_exit_monitor import McxExitMonitor
         mcx_tick_monitor=McxExitMonitor(angel_service)
-    mcx_tasks = [asyncio.create_task(monitor_loop(mcx_tick_monitor)), asyncio.create_task(scheduler_loop()), asyncio.create_task(monitor_shadow_loop()), asyncio.create_task(_market_push_loop()), asyncio.create_task(_historical_warmup_loop())]
+    mcx_tasks = [asyncio.create_task(monitor_loop(mcx_tick_monitor)), asyncio.create_task(scheduler_loop()), asyncio.create_task(monitor_shadow_loop()), asyncio.create_task(market_monitor_loop()), asyncio.create_task(_market_push_loop()), asyncio.create_task(_historical_warmup_loop())]
     if mcx_tick_monitor: mcx_tasks.append(asyncio.create_task(mcx_tick_monitor.run()))
     if settings.CLOUD_PRODUCTION:
         from exit_monitor import ExitMonitor
@@ -501,6 +502,13 @@ async def health_check():
 async def get_keep_alive_status():
     """Return diagnostics on the Render self-ping keep-alive loop."""
     return keep_alive_manager.get_status()
+
+
+@app.get("/api/monitor/summary")
+async def get_live_market_monitor_summary(date: Optional[str] = Query(default=None, description="Optional IST date YYYY-MM-DD")):
+    """Return 30-minute live-market snapshots & NO_TRADE reason history (NIFTY + MCX)."""
+    from market_monitor import get_monitor_summary
+    return await get_monitor_summary(date)
 
 
 @app.post("/api/keep-alive/ping")
