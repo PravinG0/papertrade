@@ -408,8 +408,13 @@ class AngelService:
             async with self._fallback_lock:
                 missing = lookup()  # a concurrent reader may already have recovered them
                 now = time.time()
-                self._rest_attempts = {k:v for k,v in self._rest_attempts.items() if now-v<60}
-                missing = [k for k in missing if now-self._rest_attempts.get(k,0)>=2.0]
+                # A missing closing snapshot should not cause endless broker
+                # login attempts on legacy tabs. Allow a closing-data retry
+                # every 5 minutes, but retain the 2s live recovery cadence.
+                self._rest_attempts = {k:v for k,v in self._rest_attempts.items() if now-v<300}
+                missing = [k for k in missing if
+                    (self._exchange_is_open(k[0]) or allow_closed) and
+                    now-self._rest_attempts.get(k,0)>=(2.0 if self._exchange_is_open(k[0]) else 300.0)]
                 for i in range(0, min(len(missing),100), 50):
                     group = {}
                     for ex,tok in missing[i:i+50]:

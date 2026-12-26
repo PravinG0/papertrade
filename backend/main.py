@@ -209,8 +209,10 @@ async def _periodic_mtm_loop() -> None:
                 if live_feed or settings.ALLOW_SIMULATED_TRADING:
                     await paper_engine.check_intraday_squareoff(fresh_quotes=quotes_dict)
 
-            # Broadcast real-time market price TICK to all connected WebSockets
-            if ws_manager.active_connections:
+            # Live index ticks only during NSE hours. Closed-market browser
+            # sessions already have INIT/last-known prices and replay has its
+            # own stream; never re-authenticate the broker on the 0.5s UI loop.
+            if ws_manager.active_connections and _is_market_open() and not replay_engine.is_replaying:
                 spots = spots or await angel_service.get_spot_indices()
                 await ws_manager.broadcast({
                     "type": "TICK",
@@ -273,8 +275,11 @@ async def lifespan(app: FastAPI):
     # Restore AI debate history from the database and resume the auto-debate scheduler if it was on
     await debate_engine.load_history()
     await get_scheduler().restore()
-    # Attempt initial auth
-    asyncio.create_task(angel_service.authenticate())
+    # Open sessions authenticate immediately; closed sessions wait for the
+    # broker stream/session-aware on-demand paths rather than login on boot.
+    now = datetime.now(ZoneInfo('Asia/Kolkata'))
+    if _warmup_exchange_open(now, get_session_bounds(now)) or _warmup_exchange_open(now, configured_mcx_bounds(now)):
+        asyncio.create_task(angel_service.authenticate())
     angel_service.stream.watch([(INDEX_CONFIG[sym]['exchange'], INDEX_CONFIG[sym]['token']) for sym in ACTIVE_INDEX_SYMBOLS] + [('NSE','99926017')], persistent=True)
     asyncio.create_task(angel_service.ensure_contracts())
     _mtm_task = asyncio.create_task(_periodic_mtm_loop())
