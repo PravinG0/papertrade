@@ -248,7 +248,7 @@ class AngelService:
                     logger.warning("Angel One login failed: %s - %s", data.get("errorcode"), data.get("message"))
                     return False
             except Exception as exc:
-                logger.error("Exception during Angel One authentication: %s", exc)
+                logger.error("Exception during Angel One authentication (%s)", type(exc).__name__)
                 return False
 
     # ── Live quote plumbing ──────────────────────────────────────────────────

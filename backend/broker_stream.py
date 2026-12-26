@@ -188,10 +188,28 @@ class BrokerStream:
         for mode, exchanges in groups.items():
             await ws.send(json.dumps({'correlationID':f'cloud{action}{mode}','action':action,'params':{'mode':mode,'tokenList':[{'exchangeType':e,'tokens':t} for e,t in exchanges.items()]}}))
 
+    def _market_session_open(self, now=None):
+        # NSE and MCX have distinct calendars; keep streaming for either open
+        # session (including MCX evening trading and configured special days).
+        from config import get_session_bounds
+        from mcx_market import configured_mcx_bounds
+        now = now or datetime.now(ZoneInfo('Asia/Kolkata'))
+        for bounds in (get_session_bounds(now), configured_mcx_bounds(now)):
+            if bounds and bounds[0] <= now.time() < bounds[1]:
+                return True
+        return False
+
     async def run(self):
         from websockets.asyncio.client import connect
         delay=2
         while True:
+            if not self._market_session_open():
+                # No market data can be fresh outside both sessions. Don't
+                # spin through broker login/quota DB writes while closed.
+                self.error=None
+                delay=2
+                await asyncio.sleep(15)
+                continue
             try:
                 if not await self.service.authenticate(): raise RuntimeError('authentication unavailable')
                 if not self.service._feed_token: raise RuntimeError('feed token missing')
@@ -200,7 +218,7 @@ class BrokerStream:
                 async with connect(URL,additional_headers=headers,open_timeout=15,close_timeout=3,ping_interval=None,max_size=65536) as ws:
                     self.connected=True; self.error=None; self.quotes.clear(); self.active.clear(); self.bars.clear(); self.observed_completed.clear()
                     self.last_pong=time.monotonic(); last_ping=0.; last_sync=0.; last_rx=time.monotonic()
-                    while True:
+                    while self._market_session_open():
                         now=time.monotonic()
                         if now-last_sync>=1:
                             desired=self.desired(); removed=self.active-desired; added=desired-self.active
