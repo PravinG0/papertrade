@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { auth } from '../api';
+import { mountGoogleButton } from '../googleSignIn.js';
 
 const GOOGLE_CLIENT_ID = '518222337987-4gkeuho6suld8hbtml9hk4jopofurn35.apps.googleusercontent.com';
 
@@ -54,42 +55,37 @@ export default function AuthModal({ isOpen, onClose, initialTab = 'login', onAut
     if (!isOpen) return;
 
     let timer = null;
+    let dispose = null;
     const setupGoogleBtn = () => {
       const element = document.getElementById('googleSignInButton');
-      if (!element) return false;
+      const client = window.google?.accounts?.id;
+      if (!element || !client) return false;
 
-      if (window.google?.accounts?.id) {
-        try {
-          window.google.accounts.id.initialize({
-            client_id: GOOGLE_CLIENT_ID,
-            callback: handleGoogleCredentialResponse,
-          });
-          element.innerHTML = '';
-          window.google.accounts.id.renderButton(element, {
-            theme: 'filled_black',
-            size: 'large',
-            width: 320,
-            text: 'continue_with',
-          });
-          return true;
-        } catch (err) {
-          console.error('Failed to initialize Google Sign-In:', err);
-        }
+      try {
+        dispose = mountGoogleButton(client, element, GOOGLE_CLIENT_ID, handleGoogleCredentialResponse);
+        return true;
+      } catch (err) {
+        console.error('Failed to initialize Google Sign-In:', err);
+        setError('Google Sign-In is unavailable. Please try again or use your existing account password.');
+        return true;
       }
-      return false;
     };
 
     if (!setupGoogleBtn()) {
       const startTime = Date.now();
       timer = setInterval(() => {
-        if (setupGoogleBtn() || Date.now() - startTime > 4000) {
+        if (setupGoogleBtn()) {
           clearInterval(timer);
+        } else if (Date.now() - startTime > 10000) {
+          clearInterval(timer);
+          setError('Google Sign-In did not load. Please reload or use your existing account password.');
         }
       }, 150);
     }
 
     return () => {
       if (timer) clearInterval(timer);
+      dispose?.();
     };
   }, [isOpen, tab]);
 
