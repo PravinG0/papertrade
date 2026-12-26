@@ -97,6 +97,27 @@ Use only supplied evidence; acknowledge missing or contradictory metrics. Keep e
 """
 
 
+# Constrain provider JSON to the same contract already validated server-side.
+# Use a serializable schema so request deduplication continues to work.
+_JUDGE_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "verdict": {"type": "STRING", "enum": ["BUY CE", "BUY PE", "NO_TRADE"]},
+        "research_direction": {"type": "STRING", "enum": ["BUY CE", "BUY PE", "NO_TRADE"]},
+        "confidence": {"type": "INTEGER"},
+        "recommended_strike": {"type": "NUMBER"},
+        "entry_price": {"type": "NUMBER"},
+        "stop_loss": {"type": "NUMBER"},
+        "target": {"type": "NUMBER"},
+        "risk_reward_ratio": {"type": "NUMBER"},
+        "reasoning": {"type": "STRING"},
+        "key_risks": {"type": "ARRAY", "items": {"type": "STRING"}},
+    },
+    "required": ["verdict", "research_direction", "confidence", "recommended_strike",
+                 "entry_price", "stop_loss", "target", "risk_reward_ratio", "reasoning", "key_risks"],
+}
+
+
 class JudgeAgent:
     """Impartial judge agent evaluating Bull vs Bear arguments."""
 
@@ -146,6 +167,7 @@ class JudgeAgent:
                             config=genai_types.GenerateContentConfig(
                                 system_instruction=prompt_with_memory(_JUDGE_SYSTEM_PROMPT if snapshot.symbol == "NIFTY" else _LEGACY_JUDGE_SYSTEM_PROMPT, memory),
                                 response_mime_type="application/json",
+                                response_schema=_JUDGE_RESPONSE_SCHEMA if snapshot.symbol == "NIFTY" else None,
                                 temperature=0.2,
                                 max_output_tokens=3072,
                             ),
@@ -153,7 +175,7 @@ class JudgeAgent:
                         min(ATTEMPT_TIMEOUT_SECONDS, remaining),
                         name=f"judge_{'fallback' if idx else 'primary'}_sec",
                     )
-                    raw_text = response.text.strip()
+                    raw_text = (response.text or "").strip()
                     if raw_text.startswith("```"):
                         raw_text = raw_text.split("```")[1]
                         if raw_text.startswith("json"):
@@ -176,7 +198,11 @@ class JudgeAgent:
                     logger.info("JudgeAgent rendered verdict: %s (model=%s)", output.verdict, model_name)
                     return output.model_copy(update={"analysis_source": "gemini"})
                 except Exception as exc:
-                    logger.warning("JudgeAgent attempt with %s failed: %s", model_name, type(exc).__name__)
+                    # Log the failure category, never raw prompts or provider payloads.
+                    category = "invalid JSON" if isinstance(exc, json.JSONDecodeError) else (
+                        "incomplete structured verdict" if str(exc) == "Incomplete structured Gemini Judge response" else type(exc).__name__
+                    )
+                    logger.warning("JudgeAgent attempt with %s failed: %s", model_name, category)
                     continue
 
         # A synthetic fallback cannot supply missing evidence in partial analysis.
