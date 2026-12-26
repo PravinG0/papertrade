@@ -972,7 +972,6 @@ class AngelService:
                     if time.time() < self._candle_cooldown_until:
                         return _stale_or_unavailable('Historical broker cooldown active', 'RATE_LIMIT_COOLDOWN')
                     self._last_candle_ts = time.time()
-                    client = await self.get_http_client()
                     requested_at=time.time()
                     resp = await self._broker_post(
                         "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData",
@@ -1072,13 +1071,32 @@ class AngelService:
                     old=self._completed_candles.get(cache_key)
                     candles=merge_series(old[1] if old else [],incoming,angel_interval)
                     if not candles: return _stale_or_unavailable('No completed broker candles', 'COMPLETED_BAR_PENDING')
-                    self._completed_candles[cache_key]=(requested_at,candles)
+                    snapshot = (requested_at,candles)
+                    changed = old is None or old[1] != candles
+                    self._completed_candles[cache_key]=snapshot
                     self._series_broker_fetched[cache_key]=requested_at
                     self.stream.reconcile_completed(spec['exchange'],spec['token'],angel_interval,incoming)
-                    try:
-                        if self._canonical_key(cache_key): await save_series(cache_key,candles,requested_at,angel_interval,broker_fetched=requested_at)
-                        else: await save(cache_key,candles,requested_at)
-                    except Exception: logger.warning('Completed candle cache persistence failed')
+                    # Canonical series are live in memory; only durable recovery
+                    # checkpoints go to Supabase. Keep dirty state across saves,
+                    # and coordinate with the websocket aggregation checkpoint.
+                    if self._canonical_key(cache_key):
+                        if changed or cache_key not in self._series_persisted:
+                            self._series_dirty.add(cache_key)
+                        if (cache_key in self._series_dirty and cache_key not in self._series_saving
+                                and requested_at-self._series_persisted.get(cache_key,0)>=300):
+                            self._series_saving.add(cache_key)
+                            try:
+                                await save_series(cache_key,candles,requested_at,angel_interval,broker_fetched=requested_at)
+                                self._series_persisted[cache_key]=requested_at
+                                if self._completed_candles.get(cache_key) is snapshot:
+                                    self._series_dirty.discard(cache_key)
+                            except Exception:
+                                logger.warning('Completed candle cache persistence failed')
+                            finally:
+                                self._series_saving.discard(cache_key)
+                    elif changed:
+                        try: await save(cache_key,candles,requested_at)
+                        except Exception: logger.warning('Completed candle cache persistence failed')
                     if not current(candles,datetime.now(IST),angel_interval,bounds_fn):
                         self._last_valid_candles[cache_key]=(requested_at,candles)
                         return _stale_or_unavailable('Latest completed broker candle not yet available.', 'COMPLETED_BAR_PENDING')
@@ -1790,13 +1808,13 @@ class AngelService:
             pending = []
             if persist:
                 for f,key in keys.items():
-                    if key in self._series_dirty and key not in self._series_saving and now.timestamp()-self._series_persisted.get(key,0)>=60:
+                    if key in self._series_dirty and key not in self._series_saving and now.timestamp()-self._series_persisted.get(key,0)>=300:
                         pending.append((f,key,self._completed_candles[key]))
                         self._series_saving.add(key)
         try:
             for f,key,entry in pending:
                 try:
-                    await asyncio.wait_for(save_series(key,entry[1],entry[0],FRAME_INTERVALS[f]),5)
+                    await asyncio.wait_for(save_series(key,entry[1],entry[0],FRAME_INTERVALS[f],broker_fetched=self._series_broker_fetched.get(key) or None),5)
                     self._series_persisted[key]=now.timestamp()
                     # Do not clear a dirty flag if a newer candle arrived during the save.
                     if self._completed_candles.get(key) is entry:

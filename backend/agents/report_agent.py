@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from google import genai
 from google.genai import types as genai_types
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from config import gemini_models_for_role, get_index_spec, normalize_index_symbol, settings
 from database import DailyReportModel, DebateRecordModel, PaperTradeModel, async_session_factory
@@ -40,7 +40,7 @@ You have been provided with:
 2. The initial AI debate records (Bull thesis, Bear counter-thesis, Judge reasoning, confidence) for executed setups.
 3. Market conditions and technical indicator snapshots.
 
-Your task is to generate a rigorous, data-backed Daily Trading Report. Provide clear, analytical explanations grounded in specific price levels, numbers, indicator readings, and price action rather than generic advice.
+Do not infer unprovided indicator values, market conditions, or causal factors. Mark unverified explanations as hypotheses. Never invent AI approval or confidence for unlinked/manual trades. Use realized net P&L for closed trades; open trades have no final outcome. Do not recommend automatic strategy or threshold changes. Your task is to generate a rigorous, data-backed Daily Trading Report. Provide clear, analytical explanations grounded in specific price levels, numbers, indicator readings, and price action rather than generic advice.
 
 Return your response as a valid JSON object matching this schema:
 {
@@ -150,18 +150,24 @@ class ReportAgent:
 
         # 2. Query associated AI debate sessions from DB
         debates_by_pos_or_order: dict[str, dict[str, Any]] = {}
-        async with async_session_factory() as session:
-            stmt = select(DebateRecordModel).where(DebateRecordModel.user_id == user_id).order_by(DebateRecordModel.created_at.desc())
-            db_debates = (await session.execute(stmt)).scalars().all()
-            for d in db_debates:
-                try:
-                    payload = json.loads(d.payload)
-                except Exception:
-                    payload = {}
-                if d.position_id:
-                    debates_by_pos_or_order[d.position_id] = payload
-                if d.order_id:
-                    debates_by_pos_or_order[d.order_id] = payload
+        pos_ids = {t.get("id") or t.get("pos_id") for t in trades} - {None}
+        order_ids = {t.get("order_id") for t in trades} - {None}
+        if pos_ids or order_ids:
+            async with async_session_factory() as session:
+                stmt = select(DebateRecordModel).where(
+                    DebateRecordModel.user_id == user_id,
+                    or_(DebateRecordModel.position_id.in_(pos_ids), DebateRecordModel.order_id.in_(order_ids)),
+                ).order_by(DebateRecordModel.created_at.desc())
+                db_debates = (await session.execute(stmt)).scalars().all()
+                for d in db_debates:
+                    try:
+                        payload = json.loads(d.payload)
+                    except Exception:
+                        continue
+                    if d.position_id:
+                        debates_by_pos_or_order.setdefault(d.position_id, payload)
+                    if d.order_id:
+                        debates_by_pos_or_order.setdefault(d.order_id, payload)
 
         # 3. Calculate statistics
         total_trades = len(trades)
@@ -187,6 +193,12 @@ class ReportAgent:
         realized_net_pnl = sum(t.get("realized_pnl", 0.0) for t in closed_trades)
         unrealized_pnl = sum(t.get("unrealized_pnl", 0.0) for t in open_trades)
         net_pnl = round(realized_net_pnl + unrealized_pnl, 2)
+        # Peak-to-trough of recorded realized exits only (not intraday mark-to-market).
+        cumulative = peak = max_drawdown = 0.0
+        for trade in sorted(closed_trades, key=lambda t: str(t.get("exit_time") or t.get("closed_at") or "")):
+            cumulative += trade.get("realized_pnl") or 0.0
+            peak = max(peak, cumulative)
+            max_drawdown = max(max_drawdown, peak - cumulative)
 
         metrics = {
             "report_date": target_date,
@@ -206,11 +218,33 @@ class ReportAgent:
             "profit_factor": profit_factor,
             "average_win": avg_win,
             "average_loss": avg_loss,
-            "max_drawdown": round(gross_loss, 2),
+            "max_drawdown": round(max_drawdown, 2),
+            "gross_loss": round(gross_loss, 2),
+            "drawdown_basis": "realized_exit_sequence",
         }
 
         # 4. Generate AI Analysis (with Gemini LLM or data-backed quantitative rule engine)
         ai_analysis = await self._generate_ai_analysis(trades, debates_by_pos_or_order, metrics)
+        # Authoritative accounting, separate from the AI's narrative hypotheses.
+        observed = {}
+        linked_closed = 0
+        for t in closed_trades:
+            reason = t.get("exit_reason") or t.get("trade_status") or "UNKNOWN"
+            row = observed.setdefault(reason, {"count": 0, "net_pnl": 0.0})
+            row["count"] += 1
+            row["net_pnl"] = round(row["net_pnl"] + (t.get("realized_pnl") or 0), 2)
+            if debates_by_pos_or_order.get(t.get("id") or t.get("pos_id")) or debates_by_pos_or_order.get(t.get("order_id")):
+                linked_closed += 1
+        ai_analysis["observed_review"] = {
+            "closed_count": total_closed,
+            "open_count": len(open_trades),
+            "break_even": total_closed - len(winning_trades) - len(losing_trades),
+            "ai_linked_closed": linked_closed,
+            "net_realized_pnl": metrics["realized_pnl"],
+            "total_charges": metrics["total_charges"],
+            "by_exit_reason": observed,
+            "note": "Recorded outcomes only; explanations are hypotheses unless supported by evidence. No automatic strategy changes.",
+        }
 
         # 5. Build presentation Markdown report
         markdown_report = self._build_markdown_report(metrics, trades, ai_analysis)
@@ -250,7 +284,7 @@ class ReportAgent:
                 db_report.profit_factor = profit_factor
                 db_report.average_win = avg_win
                 db_report.average_loss = avg_loss
-                db_report.max_drawdown = round(gross_loss, 2)
+                db_report.max_drawdown = round(max_drawdown, 2)
                 db_report.open_trades_count = len(open_trades)
                 db_report.sl_hit_count = len(sl_hits)
                 db_report.target_hit_count = len(tgt_hits)
@@ -277,7 +311,7 @@ class ReportAgent:
                     profit_factor=profit_factor,
                     average_win=avg_win,
                     average_loss=avg_loss,
-                    max_drawdown=round(gross_loss, 2),
+                    max_drawdown=round(max_drawdown, 2),
                     open_trades_count=len(open_trades),
                     sl_hit_count=len(sl_hits),
                     target_hit_count=len(tgt_hits),
@@ -319,7 +353,7 @@ class ReportAgent:
                 },
                 "key_lessons_learned": [
                     "Preserving capital during non-confluent market regimes prevents unforced drawdowns.",
-                    "Wait for high-conviction (>7.0/10) multi-agent institutional confluences.",
+                    "No completed trade outcomes are available to evaluate this session.",
                 ],
             }
 
@@ -345,6 +379,10 @@ class ReportAgent:
                 "trade_status": t.get("trade_status") or t.get("status"),
                 "exit_reason": t.get("exit_reason"),
                 "realized_pnl": t.get("realized_pnl"),
+                "gross_pnl": t.get("gross_pnl"),
+                "total_charges": t.get("total_charges"),
+                "position_status": t.get("status"),
+                "original_judge_verdict": debate_info.get("original_judge_verdict") if debate_info else None,
                 "unrealized_pnl": t.get("unrealized_pnl"),
                 "entry_time": t.get("entry_time") or t.get("created_at"),
                 "exit_time": t.get("exit_time") or t.get("closed_at"),
@@ -386,7 +424,8 @@ class ReportAgent:
                             raw = raw.split("\n", 1)[1].rsplit("\n", 1)[0]
                         parsed = json.loads(raw)
                         logger.info("Successfully generated AI Daily Report using model %s", model_name)
-                        return parsed
+                        if isinstance(parsed, dict):
+                            return parsed
                 except Exception as exc:
                     logger.warning("Gemini AI report generation failed on %s: %s", model_name, exc)
 
@@ -409,7 +448,8 @@ class ReportAgent:
             exit_p = t.get("exit_price") or entry
             sl = t.get("stop_loss")
             tgt = t.get("target")
-            pnl = t.get("realized_pnl") or t.get("unrealized_pnl") or 0.0
+            closed = t.get("position_status") == "CLOSED" or t.get("trade_status") in {"CLOSED", "TARGET_HIT", "STOP_LOSS_HIT"}
+            pnl = (t.get("realized_pnl") or 0.0) if closed else (t.get("unrealized_pnl") or 0.0)
             status = t.get("trade_status") or t.get("status")
             opt_type = t.get("option_type") or "CE"
             underlying = t.get("underlying") or "NIFTY"
@@ -426,7 +466,7 @@ class ReportAgent:
                     "stop_loss": sl,
                     "loss_amount": abs(pnl),
                     "market_conditions": (
-                        f"Underlying {underlying} experienced an intraday directional rejection. "
+                        
                         f"Option premium declined by {price_drop_pct}% from entry ₹{entry:.2f} down to ₹{exit_p:.2f}, "
                         f"breaching the pre-set risk threshold of {'₹' + f'{sl:.2f}' if sl is not None else 'market SL'}."
                     ),
@@ -438,7 +478,7 @@ class ReportAgent:
                     ),
                     "key_takeaway": (
                         f"Strict adherence to the {'₹' + f'{sl:.2f}' if sl is not None else 'Stop Loss'} successfully protected capital from unmanaged max drawdown. "
-                        f"For future {opt_type} setups, demand confirmation of 2 consecutive candle closes above VWAP before entry."
+                        "Review the logged setup before drawing conclusions."
                     ),
                 })
 
@@ -453,7 +493,7 @@ class ReportAgent:
                     "target": tgt,
                     "profit_amount": pnl,
                     "market_trends": (
-                        f"Underlying {underlying} established a sustained intraday directional expansion. "
+                        
                         f"The premium expanded by +{gain_pct}% from ₹{entry:.2f} to precisely achieve the target objective of {'₹' + f'{tgt:.2f}' if tgt is not None else 'target'}."
                     ),
                     "supporting_indicators": (
@@ -463,45 +503,43 @@ class ReportAgent:
                         f"Observed favorable premium expansion of +{gain_pct}% from ₹{entry:.2f} to ₹{exit_p:.2f} reaching configured target."
                     ),
                     "key_takeaway": (
-                        f"Excellent execution on {sym}. When directional confluence aligns with option chain open interest, "
-                        f"allow the position to complete its full trajectory to target."
+                        "The recorded target was reached; inspect supporting evidence before attributing an edge."
                     ),
                 })
 
             # 3. Trade Decision Analysis
-            verdict = t.get("debate_verdict") or ("BUY " + opt_type)
-            conf = t.get("debate_confidence") or 7
-            aligned = (pnl >= 0) if status != "OPEN" else True
+            verdict = t.get("debate_verdict") or "No linked Judge verdict"
+            conf = t.get("debate_confidence")
             decision_analyses.append({
                 "trade_id": tid,
                 "symbol": sym,
                 "initial_verdict": verdict,
                 "judge_rationale": (
                     t.get("judge_reasoning") or
-                    f"Chief Risk Officer authorized {verdict} on {sym} with {conf}/10 confidence based on multi-indicator confluence and strict capital guardrails."
+                    "No recorded Judge reasoning linked to this trade."
                 ),
                 "actual_market_movement": (
-                    f"Premium moved from ₹{entry:.2f} to ₹{exit_p:.2f} ({'+' if pnl >= 0 else ''}₹{pnl:.2f} net P&L). "
-                    f"Status: {status}."
+                    f"Premium moved from ₹{entry:.2f} to ₹{exit_p:.2f}; "
+                    f"{'realized' if closed else 'unrealized'} net P&L ₹{pnl:.2f}. Status: {status}."
                 ),
                 "alignment_evaluation": (
-                    f"The recommendation was {'CORRECT and fully aligned with market trajectory' if aligned else 'DISRUPTED by unexpected intraday market reversal'}. "
-                    f"{'The Bull thesis correctly anticipated the expansion.' if aligned and is_ce else ('The Bear thesis correctly warned of overhead headwinds.' if not aligned and is_ce else 'Strategy maintained strict risk discipline.')}"
+                    ("Profitable" if pnl > 0 else "Losing" if pnl < 0 else "Break-even") + " recorded outcome; causal attribution is not established."
+                    if closed else "Open position; final outcome pending."
                 ),
                 "agent_calibration_feedback": (
-                    f"Maintain minimum confidence threshold of 7/10 for {underlying} entries. "
-                    f"{'Agent correctly identified momentum confluence.' if aligned else 'Agent should elevate weighting of OI wall resistance when spot approaches round numbers.'}"
+                    f"Recorded confidence: {conf}/10. Review with other comparable trades; no automatic changes."
+                    if conf is not None else "No recorded confidence; exclude from AI calibration."
                 ),
             })
 
         # Key Lessons
         if sl_analyses:
             lessons.append(
-                f"Stop-loss discipline capped total downside on {len(sl_analyses)} trade(s) to predetermined thresholds, preventing catastrophic drawdown."
+                f"Stop-loss exits recorded on {len(sl_analyses)} trade(s); review actual net losses including charges."
             )
         if tgt_analyses:
             lessons.append(
-                f"Target achievement on {len(tgt_analyses)} trade(s) demonstrated high statistical edge when trades align with higher timeframe VWAP and EMA trend."
+                f"Target achievement recorded on {len(tgt_analyses)} trade(s); this alone does not establish a statistical edge."
             )
         lessons.append(
             f"Net P&L of {'+' if metrics['net_pnl'] >= 0 else ''}₹{metrics['net_pnl']:.2f} with a {metrics['win_rate']}% win rate underscores the value of disciplined risk-reward execution."
@@ -525,7 +563,7 @@ class ReportAgent:
                 "net_pnl": metrics["net_pnl"],
                 "profit_factor": metrics["profit_factor"],
                 "risk_discipline_rating": "EXCELLENT" if metrics["sl_hit_count"] == 0 or metrics["profit_factor"] >= 1.5 else "GOOD",
-                "overall_critique": "Solid execution with strict capital protection and transparent trade rationale.",
+                "overall_critique": "Recorded session outcomes are descriptive, not proof of strategy quality.",
             },
             "key_lessons_learned": lessons,
         }
@@ -554,6 +592,14 @@ class ReportAgent:
         md.append(f"| **Net Realized P&L** | `₹{metrics['realized_pnl']:,.2f}` | **Unrealized (Open)** | `₹{metrics['unrealized_pnl']:,.2f}` |")
         md.append(f"| **Net Session P&L** | **`{pnl_badge}`** | **Profit Factor** | `{metrics['profit_factor']}` |")
         md.append(f"| **Average Win** | `₹{metrics['average_win']:,.2f}` | **Average Loss** | `₹{metrics['average_loss']:,.2f}` |\n")
+
+        observed = ai_analysis.get("observed_review", {})
+        if observed:
+            md.append("## Recorded trade outcomes (net of charges)")
+            md.append(f"Closed: {observed['closed_count']} · Break-even: {observed['break_even']} · Open: {observed['open_count']} · AI-linked closed: {observed['ai_linked_closed']}")
+            for reason, row in observed["by_exit_reason"].items():
+                md.append(f"- {reason}: {row['count']} trade(s), net ₹{row['net_pnl']:,.2f}")
+            md.append(observed["note"])
 
         # Key Lessons Learned
         md.append("## 💡 Key Lessons Learned & Actionable Takeaways")

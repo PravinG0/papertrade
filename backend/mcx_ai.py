@@ -123,13 +123,13 @@ async def gemini_json(role, context, memory):
         base += ('Return verdict (BUY CE, BUY PE, or NO_TRADE), integer confidence 1..10, '
             'recommended_strike, entry_price, stop_loss, target, reasoning, key_risks. '
             'Choose an exact listed option in the selected expiry; entry/stop/target are OPTION PREMIUMS, not futures prices. '
-            'Approve BUY CE or BUY PE when 5m and 15m align with VWAP/Supertrend and higher timeframes do not oppose; return NO_TRADE if choppy, conflicting, or data/mapping is insufficient.')
+            'Compare Bull and Bear arguments to actual market evidence. Select the materially stronger side, or NO_TRADE when evidence is balanced or insufficient. A conflicting indicator or timeframe lowers conviction and should be explained, not independently veto the opportunity. Give a positive market-based stop below entry and target above. Separate directional judgment from deterministic portfolio/execution validation. Include research_direction (BUY CE, BUY PE, or NO_TRADE) when contracts or mapping are unavailable.')
     else:
         base += ('Present the '+('bullish CE' if role=='Bull' else 'bearish PE')+' case. '
             'Return integer confidence 1..10, thesis, arguments (nonempty array of strings). Acknowledge conflicting evidence.')
     evidence=context.get('market',context)
     if is_analysis_only(evidence):
-        base += ' ANALYSIS ONLY: RECORDED_TEST refers to historical candle close, not a current quote. Do not infer unavailable indicators or propose an executable trade. Return NO_TRADE for Judge.'
+        base += ' ANALYSIS ONLY: RECORDED_TEST refers to historical candle close, not a current quote. Do not infer unavailable indicators or propose an executable trade. Return NO_TRADE for Judge, with research_direction to describe the evidence-based historical directional view only.'
     client=genai.Client(api_key=settings.GEMINI_API_KEY)
     try:
         role_deadline=time.monotonic()+31
@@ -228,6 +228,18 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
             'data_quality':quality,'data_status':'cached' if cache_frames is not None else 'live','candle_provenance':'mixed_observed_websocket' if cache_frames and any('websocket' in r.get('provenance','') for rows in cache_frames.values() for r in rows) else 'broker_history','spot_fresh':True,'session_active':session_active(now),'vwap':ref,'session_reference':kind,
             'supertrend_direction':frames['5m'].get('supertrend'),'external_macro':'UNAVAILABLE','option_mapping_verified':mapped,
             'options':[quote_view(c,quotes.get(c.token)) for c in choices if quotes.get(c.token)],'missing_frames':missing}
+    # Informational affordability only; separate NSE ₹5k confirm API never runs MCX.
+    # Use actual observed option quote and broker lot, not assumed commodity multipliers.
+    from small_capital import affordable_contracts
+    observed_options=snap.get('options') or []
+    mcx_candidates=affordable_contracts(
+        {'data_source':'live' if snap.get('session_active') and mapped else 'unavailable',
+         'expiry':{'date':expiry},'atm_strike':spot,
+         'chain':[{o['option_type'].lower():o} for o in observed_options if o.get('option_type') in ('CE','PE')]},
+        datetime.now(IST),lambda b,s:calculate_mcx_charges(b,s)['total_charges'],
+        settings.BROKER_QUOTE_MAX_AGE_SECONDS,settings.QUANT_MAX_SPREAD_PCT)
+    snap['small_capital_affordability']={'contracts':mcx_candidates,'profile_execution_available':False,
+        'note':'Informational only. MCX requires separate verified commodity mapping, specifications, quotes and risk validation; NIFTY ₹5k wallet cannot execute MCX.'}
     primary=await read(ledger_key(user_id,'paper'),_empty_mcx_ledger)
     memory={'primary':memory_summary(primary.get('trades',[]),now)}
     for ledger in ('champion','challenger'):
@@ -247,6 +259,7 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
     quant['eligible']=not quant['reasons']
     return {'id':uuid.uuid4().hex,'timestamp':now.isoformat(),'future':fut.symbol,'expiry':expiry,
         'spot_price':spot,'technical':frames['5m'],'bull':bull,'bear':bear,'judge':{'verdict':verdict,'confidence':confidence,
+        'research_direction':judge.get('research_direction') if judge.get('research_direction') in ('BUY CE','BUY PE','NO_TRADE') else verdict,
         'recommended_strike':strike,'entry_price':entry,'stop_loss':sl,'target':target,'reasoning':str(judge.get('reasoning',''))[:4000]},
         'verdict':verdict if quant['eligible'] else 'NO_TRADE','recommended_strike':strike,
         'quantitative_validation':quant,'market_snapshot':snap,'memory':memory,'auto_execution_enabled':(settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())}

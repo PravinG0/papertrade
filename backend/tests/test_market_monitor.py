@@ -99,3 +99,20 @@ async def test_record_and_get_monitor_summary(monkeypatch):
     assert summary["count"] == 1
     assert summary["alert_counts"] == {"BROKER_STREAM_DISCONNECTED": 1}
     assert summary["latest"]["vix"] == 12.5
+
+
+def test_health_is_warning_only_and_recovers():
+    unhealthy = mm.market_data_health(market_open=True, data_source="stale",
+        stream={"enabled": True, "connected": False, "error": "timeout"},
+        frames=[{"timeframe": "5m", "status": "RECOVERY IN PROGRESS"}])
+    assert unhealthy["warning_only"] is True
+    assert unhealthy["status"] == "WARNING"
+    assert len(unhealthy["warnings"]) == 4
+    healthy = mm.market_data_health(market_open=True, data_source="live",
+        stream={"enabled": True, "connected": True, "last_tick_age_seconds": 1},
+        frames=[{"timeframe": "5m", "status": "READY"}])
+    assert healthy["status"] == "OBSERVED_OK"
+    assert healthy["warnings"] == []
+    closed = mm.market_data_health(market_open=False, data_source="stale",
+        stream={"enabled": True, "connected": False}, frames=[])
+    assert closed["status"] == "MARKET_CLOSED"

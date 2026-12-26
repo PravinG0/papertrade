@@ -885,6 +885,24 @@ async def get_shadow_summary_endpoint(current_user: Optional[UserModel] = Depend
     return await get_shadow_summary(current_user.id if current_user else None)
 
 
+@app.post("/api/shadow/small-capital/{debate_id}/confirm")
+async def confirm_small_capital_paper_endpoint(
+    debate_id: str, current_user: UserModel = Depends(get_current_user),
+):
+    """Explicit user confirmation for an isolated simulated position only."""
+    if current_user is None:
+        raise HTTPException(401, "Sign in required")
+    if not debate_id.startswith("deb-") or len(debate_id) > 64:
+        raise HTTPException(400, "Invalid debate ID")
+    from shadow_engine import execute_small_capital_paper
+    try:
+        return await execute_small_capital_paper(current_user.id, debate_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(503, "Fresh option quote unavailable; no new simulated position confirmed.") from exc
+
+
 @app.post("/api/shadow/settle")
 async def settle_shadow_endpoint(current_user: Optional[UserModel] = Depends(get_current_user)):
     if current_user is None:

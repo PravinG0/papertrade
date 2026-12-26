@@ -431,6 +431,7 @@ class DebateEngine:
         ce_oi_change = 0.0
         pe_oi_change = 0.0
         option_expiry = None
+        chain_data = None
         chain_spot = None
 
         try:
@@ -507,7 +508,10 @@ class DebateEngine:
         session_active = bool(bounds and bounds[0] <= observed_at.time() < bounds[1])
         if cache_frames is not None and (not spot_fresh or not session_active):
             raise ValueError("Fresh spot and active NSE session required before Gemini analysis.")
+        from small_capital import affordable_contracts
+        candidates = affordable_contracts(chain_data, observed_at, lambda b,s: calculate_trade_charges(b,s,underlying=sym)["total_charges"], settings.BROKER_QUOTE_MAX_AGE_SECONDS, settings.QUANT_MAX_SPREAD_PCT) if sym=="NIFTY" and spot_fresh and session_active else []
         return MarketSnapshot(
+            affordable_contracts=candidates,
             symbol=sym,
             spot_price=round(spot, 2),
             ema_20=tech["ema_20"],
@@ -609,6 +613,19 @@ class DebateEngine:
         if any(agent.analysis_source != 'gemini' for agent in (bull_output, bear_output, judge_output)):
             quantitative['eligible'] = False
             quantitative['reasons'].append('All three agents must complete Gemini analysis.')
+        from small_capital import core_ready, selected_candidate, validate_candidate
+        preview_quote = None
+        if sym == 'NIFTY':
+            candidate = selected_candidate(snapshot.model_dump(), original_proposal)
+            all_gemini = all(agent.analysis_source == 'gemini' for agent in (bull_output, bear_output, judge_output))
+            if candidate and all_gemini and core_ready(snapshot.model_dump(),datetime.now(IST),get_session_bounds):
+                try:
+                    preview_quote = await bounded(lambda: angel_service.get_option_quote(sym, candidate['strike'],candidate['option_type'],expiry=candidate['expiry']),6,name="small_capital_quote_sec")
+                except (ValueError,TypeError,KeyError,OverflowError,asyncio.TimeoutError):
+                    pass
+            quantitative['small_capital'] = validate_candidate(snapshot.model_dump(),original_proposal,preview_quote,
+                datetime.now(IST),get_session_bounds,lambda b,s:calculate_trade_charges(b,s,underlying=sym)['total_charges'],
+                all_gemini,settings.BROKER_QUOTE_MAX_AGE_SECONDS,settings.QUANT_MAX_SPREAD_PCT)
         if quantitative['eligible']:
             try:
                 snapshot_at = parse_time(snapshot.timestamp)
@@ -621,7 +638,8 @@ class DebateEngine:
                 step = get_index_spec(sym)['strike_step']
                 if strike <= 0 or strike % step != 0:
                     raise ValueError('Judge strike is not a valid strike increment.')
-                preview_quote = await bounded(lambda: angel_service.get_option_quote(sym, strike, opt_type, expiry=snapshot.option_expiry), 6, name="option_validation_quote_sec")
+                if preview_quote is None:
+                    preview_quote = await bounded(lambda: angel_service.get_option_quote(sym, strike, opt_type, expiry=snapshot.option_expiry), 6, name="option_validation_quote_sec")
                 if not preview_quote:
                     raise ValueError('Exact option quote unavailable.')
                 if preview_quote.get('expiry') != snapshot.option_expiry:

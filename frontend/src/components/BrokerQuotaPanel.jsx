@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { getBrokerQuota, getGeminiQuota, getHistoricalReadiness } from '../api';
 
-export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
+export default function BrokerQuotaPanel({ symbol = "NIFTY", brokerStream, marketOpen, dataSource }) {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState(null);
   const [gemini, setGemini] = useState(null);
@@ -41,12 +41,29 @@ export default function BrokerQuotaPanel({ symbol = "NIFTY" }) {
     return () => { alive = false; clearTimeout(timer); };
   }, [open, symbol]);
 
+  const warnings = [];
+  if (marketOpen && dataSource && dataSource !== "live") warnings.push("Live broker data unavailable");
+  if (marketOpen && brokerStream?.enabled) {
+    if (!brokerStream.connected) warnings.push('Broker stream disconnected');
+    if (brokerStream.last_tick_age_seconds != null && brokerStream.last_tick_age_seconds > 15) warnings.push('Broker ticks are stale');
+    if (brokerStream.error) warnings.push('Broker stream reported an error');
+  }
+  if (open) {
+    if (error) warnings.push('Broker API status unavailable');
+    if (!readiness) warnings.push('Candle cache status unavailable');
+    for (const frame of readiness?.timeframes || []) {
+      if (frame.status !== 'READY') warnings.push(`${frame.timeframe}: ${frame.status || 'UNKNOWN'}`);
+    }
+  }
+
   return (
     <details className="mb-3 rounded-xl bg-white border border-slate-200 p-3" onToggle={e => setOpen(e.currentTarget.open)}>
-      <summary className="cursor-pointer text-sm font-semibold text-ink">Angel One &amp; Gemini API usage &amp; cooldowns</summary>
+      <summary className="cursor-pointer text-sm font-semibold text-ink">Angel One &amp; Gemini API usage &amp; cooldowns {warnings.length > 0 && <span className="text-amber-700">· {warnings.length} health warning(s)</span>}</summary>
+      {warnings.length > 0 && <div role="status" className="mt-2 text-xs text-amber-800"><strong>Market data monitor (warning only)</strong> · {warnings.join(" · ")}. Existing execution validity checks still apply.</div>}
       {open && (
         <div className="pt-3 space-y-4 text-xs readiness-readable">
           <div>
+            <p className="mb-1.5">Market data health is observational only; recovery status is updated from existing cache and broker readings.</p>
             <p className="mb-1.5">Rolling TradeLab broker request attempts / configured safety ceilings. Other applications using the broker account are not counted.</p>
             {error ? (
               <p role="alert" className="text-amber-700">Broker quota status unavailable. Last values are not displayed as current.</p>

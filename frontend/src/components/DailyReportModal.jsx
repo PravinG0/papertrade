@@ -311,12 +311,12 @@ export default function DailyReportModal({ isOpen, onClose }) {
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                 {/* 1. Net P&L */}
                 <div className="p-3 bg-slate-900/90 rounded-xl border border-slate-800">
-                  <span className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">Net Realized P&amp;L</span>
+                  <span className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">Net Session P&amp;L</span>
                   <div className={`text-base font-black font-mono mt-0.5 ${isNetProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
                     {isNetProfit ? '+' : ''}₹{Number(netPnl).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </div>
                   <div className="text-[10px] text-slate-400 font-mono">
-                    Gross: ₹{Number(metrics.gross_pnl ?? netPnl).toFixed(2)}
+                    Realized: ₹{Number(metrics.realized_pnl ?? netPnl).toFixed(2)}
                   </div>
                 </div>
 
@@ -376,6 +376,15 @@ export default function DailyReportModal({ isOpen, onClose }) {
                 </div>
               </div>
 
+              {analysis.observed_review && (
+                <div className="p-4 rounded-xl border border-slate-700 bg-slate-900 text-xs text-slate-200 space-y-2">
+                  <h4 className="font-bold text-sm">Recorded trade outcomes (net of charges)</h4>
+                  <p>Closed: {analysis.observed_review.closed_count} · Break-even: {analysis.observed_review.break_even} · Open: {analysis.observed_review.open_count} · Linked to AI: {analysis.observed_review.ai_linked_closed}</p>
+                  <p>Realized net ₹{Number(analysis.observed_review.net_realized_pnl).toFixed(2)} · Charges ₹{Number(analysis.observed_review.total_charges).toFixed(2)}</p>
+                  {Object.entries(analysis.observed_review.by_exit_reason || {}).map(([reason, row]) => <p key={reason}>{reason}: {row.count} trades · ₹{Number(row.net_pnl).toFixed(2)}</p>)}
+                  <p className="text-slate-400">{analysis.observed_review.note}</p>
+                </div>
+              )}
               {/* Tab 1: Executive Summary */}
               {activeTab === 'summary' && (
                 <div className="space-y-4">

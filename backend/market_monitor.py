@@ -97,6 +97,26 @@ def _evaluate_alerts(
     return alerts
 
 
+def market_data_health(*, market_open: bool, data_source: str, stream: dict[str, Any], frames: list[dict[str, Any]]) -> dict[str, Any]:
+    """Observational warnings only: never authorizes or vetoes a trade."""
+    warnings = []
+    if market_open:
+        if data_source != "live":
+            warnings.append("Live broker data unavailable")
+        if stream.get("enabled") and not stream.get("connected"):
+            warnings.append("Broker stream disconnected")
+        age = stream.get("last_tick_age_seconds")
+        if stream.get("enabled") and stream.get("connected") and age is not None and age > 15:
+            warnings.append(f"Broker ticks stale ({age:.0f}s)")
+        if stream.get("error"):
+            warnings.append("Broker stream reported an error")
+    for frame in frames:
+        if frame.get("status") != "READY":
+            warnings.append(f"{frame.get('timeframe', '?')} candles: {frame.get('status', 'UNKNOWN')}")
+    return {"warning_only": True, "status": "WARNING" if warnings else "OBSERVED_OK" if market_open and frames else "MARKET_CLOSED" if not market_open else "UNKNOWN",
+            "warnings": warnings, "market_open": market_open, "source": data_source}
+
+
 async def build_snapshot(now: Optional[datetime] = None) -> dict[str, Any]:
     from angel_service import angel_service
     from debate_engine import debate_engine
@@ -138,6 +158,13 @@ async def build_snapshot(now: Optional[datetime] = None) -> dict[str, Any]:
             debates_all.extend(ledger.get("debates") or [])
         mcx_summary = _summarize_mcx_debates(debates_all)
 
+    try:
+        frames = angel_service.historical_readiness("NIFTY") if nifty_open else []
+    except Exception:
+        frames = [{"timeframe": "NIFTY", "status": "CACHE STATUS UNAVAILABLE"}]
+    health = market_data_health(market_open=nifty_open or mcx_open,
+                                data_source=getattr(angel_service, "data_source", "unknown"),
+                                stream=stream_status, frames=frames)
     alerts = _evaluate_alerts(
         nifty_open=nifty_open,
         mcx_open=mcx_open,
@@ -155,6 +182,7 @@ async def build_snapshot(now: Optional[datetime] = None) -> dict[str, Any]:
         "nifty_last_debate": last_debate,
         "mcx_summary": mcx_summary,
         "alerts": alerts,
+        "market_data_health": health,
     }
 
 

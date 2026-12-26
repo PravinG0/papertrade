@@ -39,6 +39,34 @@ _JUDGE_SYSTEM_PROMPT = """\
 You are the CHIEF RISK OFFICER (CRO) and HEAD OF DERIVATIVES DESK for an institutional Indian index options trading fund.
 You are evaluating an adversarial debate between a BULL strategist (advocating Call CE) and a BEAR strategist (advocating Put PE) based on real-time market data for NIFTY / BANK NIFTY.
 
+## Your Mandate:
+1. Compare the Bull and Bear arguments against observed evidence. Choose the materially stronger side or NO_TRADE when evidence is weak or balanced. Do not require every timeframe or indicator to agree; contradictory evidence should reduce conviction and be explained, not independently veto a trade.
+2. Separate directional judgment from portfolio risk. Do not invent market data or use confidence as a probability. Note missing data.
+3. For a trade select an actual affordable contract from the supplied list, using its observed ask as entry. Provide a market-based positive stop below entry and target above entry. Do not force an arbitrary loss or profit target. The independent validation layer checks current executable quotes, lot budget, fees and portfolio risk.
+4. If no affordable contract is supplied, give NO_TRADE with a research_direction of BUY CE, BUY PE, or NO_TRADE based only on the evidence. Do not invent a contract or option price. In recorded analysis always use research_direction and NO_TRADE.
+## Output Requirements
+Use only supplied evidence; acknowledge missing or contradictory metrics. Keep each argument to one short sentence and avoid repetition. Return ONLY a valid JSON object matching this schema (no markdown fences, no text outside JSON):
+{
+  "verdict": "BUY CE" | "BUY PE" | "NO_TRADE",
+  "research_direction": "BUY CE" | "BUY PE" | "NO_TRADE",
+  "confidence": <integer between 1 and 10 reflecting judge conviction>,
+  "recommended_strike": <float - strike price e.g. 24500.0, or 0.0 for NO_TRADE>,
+  "entry_price": <float - estimated option entry premium e.g. 120.0, or 0.0 for NO_TRADE>,
+  "stop_loss": <float - stop loss option premium level, or 0.0 for NO_TRADE>,
+  "target": <float - target option premium level, or 0.0 for NO_TRADE>,
+  "risk_reward_ratio": <float - reward divided by risk e.g. 1.5, or 0.0 for NO_TRADE>,
+  "reasoning": "<Comprehensive paragraph detailing why the winning side was chosen or why NO_TRADE was mandated>",
+  "key_risks": [
+    "<Key risk 1: e.g. Overhead Call OI Wall at 24600>",
+    "<Key risk 2: e.g. India VIX expansion or upcoming macroeconomic data>"
+  ]
+}
+"""
+
+_LEGACY_JUDGE_SYSTEM_PROMPT = """\
+You are the CHIEF RISK OFFICER (CRO) and HEAD OF DERIVATIVES DESK for an institutional Indian index options trading fund.
+You are evaluating an adversarial debate between a BULL strategist (advocating Call CE) and a BEAR strategist (advocating Put PE) based on real-time market data for NIFTY / BANK NIFTY.
+
 ## Your Mandate & Institutional Principles:
 1. **Disciplined Conviction**: Approve a directional trade (BUY CE or BUY PE) whenever the 5m and 15m trend, VWAP/EMA confluence, and OI/PCR structure align with a clear risk-reward setup and higher timeframes do not oppose. Return **NO_TRADE** only when indicators genuinely conflict, price is trapped flat inside CPR, or conviction is low (< 6/10).
 2. **Cross-Examination**: Verify the Bull and Bear claims against the raw market snapshot numbers (Moving Averages, VWAP, RSI, PCR, CPR, and OI walls). Reject hallucinated or weak claims.
@@ -91,8 +119,10 @@ class JudgeAgent:
         """Arbitrate between Bull and Bear, applying institutional risk guardrails."""
         user_prompt = self._build_prompt(snapshot, bull, bear)
         user_prompt += "\nIndependent completed-bar multi-timeframe data (UNKNOWN means unavailable; do not invent). Regime: " + snapshot.market_regime + "; frames: " + json.dumps(snapshot.timeframes, separators=(",", ":"))
-        if getattr(snapshot, "data_quality", {}).get('analysis_only'):
+        from small_capital import core_ready
+        if getattr(snapshot, "data_quality", {}).get('analysis_only') and (snapshot.symbol != "NIFTY" or not core_ready(snapshot.model_dump())):
             user_prompt += "\nANALYSIS ONLY. For RECORDED_TEST, spot is the recorded candle close, not a current price; discuss historical evidence only. Do not invent unavailable indicators or treat missing evidence as confirmation. No executable trade. Judge must return NO_TRADE. Quality: " + json.dumps(snapshot.data_quality, default=str, separators=(",", ":"))
+        user_prompt += "\nObserved affordable one-lot contracts (no invented prices): " + json.dumps(snapshot.affordable_contracts, separators=(",", ":"))
         user_prompt += f"\nSession open: {snapshot.day_open}; session price reference: {snapshot.session_reference}. If not VWAP, do not call it true VWAP."
 
         models_to_try = gemini_models_for_role("judge")
@@ -114,7 +144,7 @@ class JudgeAgent:
                             model=model_name,
                             contents=user_prompt,
                             config=genai_types.GenerateContentConfig(
-                                system_instruction=prompt_with_memory(_JUDGE_SYSTEM_PROMPT, memory),
+                                system_instruction=prompt_with_memory(_JUDGE_SYSTEM_PROMPT if snapshot.symbol == "NIFTY" else _LEGACY_JUDGE_SYSTEM_PROMPT, memory),
                                 response_mime_type="application/json",
                                 temperature=0.2,
                                 max_output_tokens=3072,
@@ -134,6 +164,15 @@ class JudgeAgent:
                     if not isinstance(data, dict) or data.get("verdict") not in ("BUY CE", "BUY PE", "NO_TRADE") or type(data.get("confidence")) is not int or not 1 <= data["confidence"] <= 10 or not isinstance(data.get("reasoning"), str) or not data["reasoning"].strip():
                         raise ValueError("Incomplete structured Gemini Judge response")
                     output = self._parse_and_guardrail(data, snapshot)
+                    if snapshot.symbol == "NIFTY" and output.verdict in ("BUY CE", "BUY PE"):
+                        from small_capital import selected_candidate
+                        if not selected_candidate(snapshot.model_dump(), output.model_dump()):
+                            output = output.model_copy(update={
+                                "research_direction":output.research_direction or output.verdict,
+                                "verdict":"NO_TRADE","recommended_strike":0.,"selected_strike":None,
+                                "entry_price":0.,"stop_loss":0.,"target":0.,"risk_reward_ratio":"N/A",
+                                "reasoning":"No observed affordable exact contract selected. " + output.reasoning,
+                            })
                     logger.info("JudgeAgent rendered verdict: %s (model=%s)", output.verdict, model_name)
                     return output.model_copy(update={"analysis_source": "gemini"})
                 except Exception as exc:
@@ -177,17 +216,18 @@ class JudgeAgent:
         verdict, confidence, strike_val, entry, sl, tgt = validated_verdict(data)
         data = data if isinstance(data, dict) else {}
 
-        # Apply strict ₹700 Max SL and ₹1000 Max Target clamp
+        # Legacy non-candidate path retains clamps; the small-capital route validates separately.
         if verdict != "NO_TRADE" and entry > 0:
             try:
-                sl, tgt = compute_clamped_sl_target(
-                    symbol=snapshot.symbol,
-                    entry_price=entry,
-                    stop_loss=sl,
-                    target=tgt,
-                    max_loss_inr=700.0,
-                    max_gain_inr=1000.0,
-                )
+                if not snapshot.affordable_contracts:
+                    sl, tgt = compute_clamped_sl_target(
+                        symbol=snapshot.symbol,
+                        entry_price=entry,
+                        stop_loss=sl,
+                        target=tgt,
+                        max_loss_inr=700.0,
+                        max_gain_inr=1000.0,
+                    )
             except ValueError as exc:
                 verdict = "NO_TRADE"
                 strike_val, entry, sl, tgt = 0.0, 0.0, 0.0, 0.0
@@ -214,6 +254,7 @@ class JudgeAgent:
         return JudgeAgentOutput(
             verdict=verdict,
             confidence=confidence,
+            research_direction=data.get("research_direction") if data.get("research_direction") in ("BUY CE", "BUY PE", "NO_TRADE") else verdict,
             recommended_strike=strike_val,
             selected_strike=selected_strike,
             entry_price=round(entry, 2),

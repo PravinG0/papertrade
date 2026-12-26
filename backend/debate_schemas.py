@@ -69,6 +69,7 @@ class MarketSnapshot(BaseModel):
     session_active: bool = False
     spot_exchange_timestamp: Optional[str] = None
     option_expiry: Optional[str] = None
+    affordable_contracts: list[dict[str, Any]] = Field(default_factory=list)
     candle_count: int = Field(default=0, description="Number of validated candles used for indicators")
 
 
@@ -123,6 +124,7 @@ class JudgeAgentOutput(BaseModel):
 
     verdict: Literal["BUY CE", "BUY PE", "NO_TRADE"] = Field(..., description="Trading action")
     analysis_source: Literal["gemini", "fallback", "unknown"] = "unknown"
+    research_direction: Optional[Literal["BUY CE", "BUY PE", "NO_TRADE"]] = None
     confidence: int = Field(..., ge=1, le=10, description="Judge conviction (1-10)")
     recommended_strike: float = Field(default=0.0, description="Strike price recommended")
     selected_strike: Optional[str] = Field(default=None, description="Strike string e.g. '24500CE'")

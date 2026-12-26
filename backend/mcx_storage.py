@@ -1,5 +1,6 @@
 """Serialize MCX JSON-ledger changes without changing the existing DB schema."""
 import asyncio
+from collections import OrderedDict
 import json
 import time
 from contextlib import asynccontextmanager
@@ -11,7 +12,17 @@ _sqlite_lock = asyncio.Lock()
 # full-blob JSON reads from polling loops from exhausting database egress quotas.
 _READ_CACHE_TTL_SECONDS = 300.0
 _KEYS_CACHE_TTL_SECONDS = 60.0
-_read_cache: dict[str, tuple[float, str | None]] = {}
+_read_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+_MAX_CACHE_ENTRIES = 128
+_MAX_CACHE_CHARS = 8 * 1024 * 1024
+
+def _remember(key, raw):
+    _read_cache.pop(key, None)
+    if raw is not None and len(raw) > _MAX_CACHE_CHARS:
+        return
+    _read_cache[key] = (time.monotonic(), raw)
+    while len(_read_cache) > _MAX_CACHE_ENTRIES or sum(len(v[1] or "") for v in _read_cache.values()) > _MAX_CACHE_CHARS:
+        _read_cache.popitem(last=False)
 _keys_cache: dict[str, tuple[float, list[str]]] = {}
 
 
@@ -51,26 +62,32 @@ async def edit(key, default):
                 row.value = value
             await db.commit()
             if not is_sqlite:
-                _read_cache[str(key)] = (time.monotonic(), value)
+                _remember(str(key), value)
                 if is_new:
                     for prefix in list(_keys_cache.keys()):
                         if str(key).startswith(prefix):
                             _keys_cache.pop(prefix, None)
 
-async def read(key, default):
+async def read(key, default, *, fresh=False):
     from database import AppKVModel, async_session_factory, is_sqlite
     key_str = str(key)
-    now = time.monotonic()
-    if not is_sqlite:
-        cached = _read_cache.get(key_str)
-        if cached is not None and (now - cached[0]) < _READ_CACHE_TTL_SECONDS:
+    async def fetch():
+        cached = _read_cache.get(key_str) if not is_sqlite and not fresh else None
+        if cached is not None and time.monotonic() - cached[0] < _READ_CACHE_TTL_SECONDS:
+            _read_cache.move_to_end(key_str)
             return json.loads(cached[1]) if cached[1] else default()
-    async with async_session_factory() as db:
-        row = await db.get(AppKVModel,key)
-        raw = row.value if row and row.value else None
-    if not is_sqlite:
-        _read_cache[key_str] = (time.monotonic(), raw)
-    return json.loads(raw) if raw else default()
+        async with async_session_factory() as db:
+            row = await db.get(AppKVModel, key)
+            raw = row.value if row and row.value else None
+        if not is_sqlite:
+            _remember(key_str, raw)
+        return json.loads(raw) if raw else default()
+    if is_sqlite:
+        return await fetch()
+    # Same lock as writers prevents older in-flight reads replacing a new cache
+    # entry, and coalesces polling cache misses within the process.
+    async with _locks.setdefault(key_str, asyncio.Lock()):
+        return await fetch()
 
 async def keys(prefix):
     from database import AppKVModel, async_session_factory, is_sqlite

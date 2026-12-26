@@ -1,3 +1,4 @@
+import { canConfirmSmallCapital } from '../utils/smallCapitalEntry';
 import { usePageVisible, schedulerPollInterval } from '../utils/pollingPolicy';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
@@ -336,6 +337,19 @@ export default function DebateArena({
   const [shadowSummary, setShadowSummary] = useState(null);
   const [riskConfig, setRiskConfig] = useState(null);
   const [riskSaving, setRiskSaving] = useState(false);
+  const [smallEntryPending, setSmallEntryPending] = useState(false);
+  const smallEntryPendingRef = useRef(false);
+  const [smallEntryNotice, setSmallEntryNotice] = useState(null);
+  const [smallEntryEntered, setSmallEntryEntered] = useState({});
+  const [smallEntryNow, setSmallEntryNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!debate?.quantitative_validation?.small_capital?.eligible || archivedDebate) return;
+    setSmallEntryNow(Date.now());
+    const timer = setInterval(() => setSmallEntryNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [debate?.id, debate?.quantitative_validation?.small_capital?.eligible, archivedDebate]);
+
 
   const loadShadowAndRisk = useCallback(async () => {
     try {
@@ -695,6 +709,42 @@ export default function DebateArena({
   const bear = debate?.bear || {};
   const judge = debate?.judge || {};
   const snapshot = debate?.market_snapshot;
+  const enteredCurrentSmallTrade = Boolean(smallEntryEntered[debate?.id] ||
+    shadowSummary?.small_capital_recent_trades?.some(t => t.debate_id === debate?.id));
+  const smallEntryContext = {
+    debate, latestDebateId: latestDebate?.id, archived: Boolean(archivedDebate),
+    authenticated: isAuthenticated, marketOpen, currentSymbol, alreadyEntered: enteredCurrentSmallTrade,
+  };
+  const smallEntryEligible = canConfirmSmallCapital({ ...smallEntryContext, now: smallEntryNow });
+
+  const handleConfirmSmallCapital = async () => {
+    if (smallEntryPendingRef.current || !canConfirmSmallCapital(smallEntryContext)) return;
+    if (!window.confirm('Confirm a simulated entry in the isolated ₹5,000 PAPER wallet? No real-money order and no effect on your main wallet. The server will recheck the current quote and risk limits.')) return;
+    if (!canConfirmSmallCapital(smallEntryContext)) return;
+    const id = debate.id;
+    smallEntryPendingRef.current = true;
+    setSmallEntryPending(true);
+    setSmallEntryNotice(null);
+    try {
+      const response = await api.post(`/shadow/small-capital/${encodeURIComponent(id)}/confirm`);
+      if (response.data?.paper_only !== true || !response.data?.trade) {
+        setSmallEntryNotice({ id, ok: false, text: 'Unable to verify simulated entry. Refresh the isolated wallet before retrying.' });
+      } else {
+        setSmallEntryEntered(previous => ({ ...previous, [id]: true }));
+        setSmallEntryNotice({ id, ok: true, text: `Paper entry recorded: ${response.data.trade.symbol || 'option contract'} in the isolated wallet.` });
+        if (response.data.small_capital) setShadowSummary(previous => ({ ...(previous || {}), small_capital: response.data.small_capital,
+          small_capital_recent_trades: [response.data.trade, ...(previous?.small_capital_recent_trades || []).filter(t => t.id !== response.data.trade.id)] }));
+      }
+    } catch (error) {
+      const detail = error?.response?.data?.detail;
+      setSmallEntryNotice({ id, ok: false, text: typeof detail === 'string' ? detail : 'Simulated entry not confirmed. Refresh wallet or run a fresh debate before retrying.' });
+    } finally {
+      await loadShadowAndRisk();
+      smallEntryPendingRef.current = false;
+      setSmallEntryPending(false);
+    }
+  };
+
   const displayedSymbol = debate?.symbol || currentSymbol;
   const isBank = displayedSymbol === 'BANKNIFTY';
   const lotSize = isBank ? 30 : displayedSymbol === 'SENSEX' ? 20 : 65;
@@ -1074,6 +1124,7 @@ export default function DebateArena({
               <summary className="cursor-pointer text-sm font-bold text-ink">Quantitative validation · {debate.quantitative_validation.eligible ? 'Direction & option checks passed' : 'NO TRADE / blocked'}</summary>
               <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-300">
                 <span>AI proposal: <strong className="text-ink">{debate.original_judge_verdict || judge.verdict}</strong></span>
+                <span>· Final decision: <strong className="text-ink">{judge.verdict}</strong></span>
                 <span>· Regime: <strong className="text-ink">{snapshot.market_regime || 'UNKNOWN'}</strong></span>
                 <span>· {snapshot.spot_fresh ? 'Fresh exchange spot' : 'Spot freshness unverified'}</span>
               </div>
@@ -1090,6 +1141,34 @@ export default function DebateArena({
               {!!debate.quantitative_validation.reasons?.length && <ul className="mt-3 space-y-1 text-xs font-medium text-amber-800">{debate.quantitative_validation.reasons.map((r,i) => <li key={i}>• {r}</li>)}</ul>}
               {debate.quantitative_validation.option && <div className="mt-3 text-xs text-slate-300">One-lot preview · Spread {debate.quantitative_validation.option.metrics?.spread_pct ?? 'N/A'}% · Net reward/risk {debate.quantitative_validation.option.metrics?.net_rr ?? 'N/A'} · Model delta {debate.quantitative_validation.option.greeks_estimate?.delta ?? 'N/A'}</div>}
               {debate.execution_validation && <div className="mt-2 text-xs text-slate-300">Execution recheck · {debate.execution_validation.eligible ? 'Passed' : 'Blocked'} · Net reward/risk {debate.execution_validation.metrics?.net_rr ?? 'N/A'}</div>}
+              {debate.quantitative_validation.small_capital && (() => {
+                const result = debate.quantitative_validation.small_capital;
+                return <div className="mt-3 rounded-lg border border-slate-200 p-3 text-xs space-y-1">
+                  <strong className="text-ink">₹5,000 isolated paper strategy · {result.eligible ? 'Eligible' : 'Not eligible'}</strong>
+                  {result.contract && <p>{result.contract.symbol || result.contract.strike} {result.contract.option_type} · Total ₹{result.estimated_total_cost ?? '—'} · Planned net risk ₹{result.net_risk ?? '—'} · Planned net reward ₹{result.net_reward ?? '—'}</p>}
+                  {(result.reasons || []).map((r,i) => <p key={i} className="text-amber-800">{r}</p>)}
+                  {(result.warnings || []).map((r,i) => <p key={i} className="text-slate-600">Warning: {r}</p>)}
+                  <p>Revised Judge: <strong>{result.judge_verdict || '—'}</strong> · {result.research_direction || '—'} · Confidence {result.confidence ?? '—'}/10</p>
+                  {result.reasoning && <p className="whitespace-pre-line">{result.reasoning}</p>}
+                  <p>No real orders or primary wallet changes.</p>
+                  {smallEntryEligible && (
+                    <button type="button" onClick={handleConfirmSmallCapital} disabled={smallEntryPending}
+                      className="rounded bg-cyan-700 text-white px-3 py-2 font-semibold disabled:opacity-50">
+                      {smallEntryPending ? 'Confirming paper entry…' : 'Confirm isolated paper entry'}
+                    </button>
+                  )}
+                  {enteredCurrentSmallTrade && <p className="text-emerald-800">Already entered in the isolated paper wallet.</p>}
+                  {result.eligible && !smallEntryEligible && !enteredCurrentSmallTrade && <p className="text-slate-600">Run a fresh live debate while signed in and the market is open to confirm this paper opportunity.</p>}
+                  {smallEntryNotice?.id === debate.id && <p role="status" className={smallEntryNotice.ok ? 'text-emerald-800 font-bold' : 'text-rose-800 font-semibold'}>{smallEntryNotice.text}</p>}
+                </div>;
+              })()}
+              {Array.isArray(snapshot?.affordable_contracts) && (
+                <div className="mt-3 text-xs space-y-1">
+                  <strong className="text-ink">Affordable option candidates</strong>
+                  {snapshot.affordable_contracts.length === 0 && <p>No validated affordable candidates in this snapshot.</p>}
+                  {snapshot.affordable_contracts.map((c,i) => <p key={c.symbol || i}>{c.symbol || c.strike} · {c.option_type} · {c.expiry} · Lot {c.lot_size} · Estimated cost ₹{c.estimated_total_cost}</p>)}
+                </div>
+              )}
               <p className="mt-3 text-xs text-slate-400">Rule-based validation is not a probability or guarantee of profit. Old debates remain unchanged.</p>
             </details>
           )}
@@ -1126,6 +1205,17 @@ export default function DebateArena({
                     onChange={(e) => handleSaveRisk({ no_count_limit: e.target.checked })} />
                   <span className="text-ink font-semibold">Experiment: No Count Limit</span>
                 </label>
+              </div>
+            </details>
+          )}
+          {isAuthenticated && shadowSummary?.small_capital && (
+            <details open className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 text-ink shadow-sm">
+              <summary className="font-bold text-sm cursor-pointer">₹5,000 isolated paper strategy · not the main wallet</summary>
+              <div className="mt-2 text-xs space-y-2">
+                <p>Initial ₹{shadowSummary.small_capital.initial_capital ?? 5000} · Available ₹{shadowSummary.small_capital.available_cash ?? '—'} · Ending ₹{shadowSummary.small_capital.ending_capital ?? '—'}</p>
+                <p>Net P&amp;L ₹{shadowSummary.small_capital.net_pnl ?? '—'} · Closed {shadowSummary.small_capital.closed_count ?? 0} · Open {shadowSummary.small_capital.open_count ?? 0} · Win rate {shadowSummary.small_capital.win_rate ?? 0}%</p>
+                {(shadowSummary.small_capital_recent_decisions || []).slice(0,5).map((d,i) => <p key={d.debate_id || i}>{d.timestamp || ''} · {d.eligible ? 'Eligible' : 'Rejected'} · {(d.reasons || []).join('; ')} {(d.warnings || []).join('; ')}</p>)}
+                {(shadowSummary.small_capital_recent_trades || []).slice(0,5).map((t,i) => <p key={t.id || i}>{t.symbol || 'Paper trade'} · {t.status || ''} · Net P&amp;L ₹{t.net_pnl ?? t.realized_pnl ?? '—'}</p>)}
               </div>
             </details>
           )}

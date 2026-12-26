@@ -52,6 +52,8 @@ def _empty_ledger() -> dict[str, Any]:
         "opportunities": [],   # retain all proposals
         "champion_trades": [],
         "challenger_trades": [],
+        "small_capital_trades": [],
+        "small_capital_decisions": [],
     }
 
 
@@ -101,6 +103,11 @@ async def update_risk_settings(user_id: int, patch: dict[str, Any]) -> dict[str,
             await _save_kv(session, f"risk-config:{user_id}", cur)
             await session.commit()
             return {**DEFAULT_RISK_CONFIG, **cur}
+
+
+def _small_wallet_stats(trades):
+    stats=_wallet_stats(trades,5000.)
+    return {**stats,'initial_capital':5000.,'available_cash':round(stats['ending_capital']-sum(float(t.get('reserved_cost') or 0) for t in trades if t.get('status')=='OPEN'),2)}
 
 
 def _wallet_stats(trades: list[dict[str, Any]], initial_capital: float = 1000000.0) -> dict[str, Any]:
@@ -154,8 +161,10 @@ async def record_debate_opportunity(user_id: Optional[int], session_obj: Any) ->
     original = getattr(session_obj,'original_judge_proposal',None) or {}
     verdict = str(original.get('verdict') or getattr(session_obj,'original_judge_verdict',None) or 'NO_TRADE').upper()
     from analysis_readiness import is_analysis_only
-    if is_analysis_only(session_obj.market_snapshot): return
     quant = getattr(session_obj,'quantitative_validation',None) or {}
+    small = quant.get("small_capital")
+    analysis_only = is_analysis_only(session_obj.market_snapshot)
+    if analysis_only and (not small or not getattr(session_obj.market_snapshot,"session_active",False)): return
     eligible = bool(quant.get('eligible')) and verdict in ('BUY CE','BUY PE')
     opp = {'id':f'opp-{uuid.uuid4().hex[:10]}','debate_id':session_obj.id,'timestamp':session_obj.timestamp,
            'symbol':session_obj.symbol,'original_verdict':verdict,'original_proposal':original,
@@ -163,7 +172,7 @@ async def record_debate_opportunity(user_id: Optional[int], session_obj: Any) ->
            'confidence':original.get('confidence'), 'regime':getattr(session_obj.market_snapshot,'market_regime','UNKNOWN')}
     base=None
     try:
-        if settings.NSE_SHADOW_ENABLED and verdict in ('BUY CE','BUY PE') and session_obj.symbol=='NIFTY':
+        if not analysis_only and settings.NSE_SHADOW_ENABLED and verdict in ('BUY CE','BUY PE') and session_obj.symbol=='NIFTY':
             now=datetime.now(IST); bounds=get_session_bounds(now); stamp=parse_time(session_obj.timestamp)
             if not bounds or not bounds[0]<=now.time()<bounds[1] or not stamp or not 0<=(now-stamp).total_seconds()<=settings.QUANT_MAX_VERDICT_AGE_SECONDS:
                 raise ValueError('Snapshot or session not current')
@@ -190,6 +199,12 @@ async def record_debate_opportunity(user_id: Optional[int], session_obj: Any) ->
     async with edit(f'shadow-ledger:{user_id}',_empty_ledger) as ledger:
         if any(o.get('debate_id')==session_obj.id for o in ledger.get('opportunities',[])): return
         ledger.setdefault('opportunities',[]).insert(0,opp)
+        if small is not None:
+            decisions=ledger.setdefault('small_capital_decisions',[])
+            decisions.insert(0,{**small,'debate_id':session_obj.id,'timestamp':session_obj.timestamp,
+                               'execution_mode':'explicit_paper_only'})
+            del decisions[200:]
+
         if base:
             for strategy in ('champion','challenger'):
                 if strategy=='challenger' and not opp['challenger_eligible']: continue
@@ -199,6 +214,58 @@ async def record_debate_opportunity(user_id: Optional[int], session_obj: Any) ->
                 reserve=sum(float(t['entry_price'])*int(t['quantity']) for t in active)
                 if len(active)<10 and capital-reserve >= base['entry_price']*base['quantity']:
                     rows.insert(0,{**base,'id':f'shd-{uuid.uuid4().hex[:10]}','engine':strategy})
+
+
+async def execute_small_capital_paper(user_id: int, debate_id: str) -> dict[str, Any]:
+    """Explicit confirmation only; isolated simulated ledger, no broker orders."""
+    from config import settings,get_session_bounds
+    from mcx_storage import edit
+    from adaptive_memory import parse_time
+    from angel_service import angel_service
+    from debate_engine import DebateEngine
+    from replay_engine import replay_engine
+    from small_capital import core_ready,selected_candidate,validate_candidate,portfolio_reasons
+    if user_id is None or replay_engine.is_replaying:
+        raise ValueError('Authenticated live paper session required.')
+    engine=DebateEngine.get_instance()
+    sess=next((x for x in engine.get_debate_history(200) if x.id==debate_id and x.user_id==user_id),None)
+    if not sess or sess.symbol!='NIFTY':
+        raise ValueError('Current owned NIFTY debate required.')
+    proposal=sess.original_judge_proposal or {}
+    snapshot=sess.market_snapshot.model_dump()
+    now=datetime.now(IST); stamp=parse_time(sess.timestamp); bounds=get_session_bounds(now)
+    if not bounds or not bounds[0]<=now.time()<bounds[1] or not stamp or not 0<=(now-stamp).total_seconds()<=settings.QUANT_MAX_VERDICT_AGE_SECONDS or not core_ready(snapshot,now,get_session_bounds):
+        raise ValueError('Debate expired or core market data unavailable; run fresh debate.')
+    candidate=selected_candidate(snapshot,proposal)
+    if not candidate:
+        raise ValueError('Judge has no affordable contract to simulate.')
+    if not all(a.analysis_source=='gemini' for a in (sess.bull,sess.bear,sess.judge)):
+        raise ValueError('All three agents require completed Gemini analysis.')
+    quote=await asyncio.wait_for(angel_service.get_option_quote('NIFTY',candidate['strike'],candidate['option_type'],expiry=candidate['expiry']),timeout=8)
+    validation=validate_candidate(snapshot,proposal,quote,datetime.now(IST),get_session_bounds,
+        lambda b,s:calculate_trade_charges(b,s)['total_charges'],True,settings.BROKER_QUOTE_MAX_AGE_SECONDS,settings.QUANT_MAX_SPREAD_PCT)
+    if not validation['eligible']:
+        raise ValueError(' '.join(validation['reasons']))
+    q=validation['contract']; quote_stamp=parse_time(q.get('exchange_timestamp'))
+    async with edit(f'shadow-ledger:{user_id}',_empty_ledger) as ledger:
+        rows=ledger.setdefault('small_capital_trades',[])
+        if any(t.get('debate_id')==debate_id for t in rows):
+            raise ValueError('This debate has already entered the small-capital paper wallet.')
+        now=datetime.now(IST); bounds=get_session_bounds(now)
+        if not bounds or not bounds[0]<=now.time()<bounds[1] or not quote_stamp or not 0<=(now-quote_stamp).total_seconds()<=settings.BROKER_QUOTE_MAX_AGE_SECONDS or not core_ready(snapshot,now,get_session_bounds):
+            raise ValueError('Quote or market snapshot expired while waiting for wallet lock.')
+        if replay_engine.is_replaying:
+            raise ValueError('Historical replay cannot fill.')
+        reasons=portfolio_reasons(rows,validation,now)
+        if reasons:
+            raise ValueError(' '.join(reasons))
+        trade=dict(id=f'shd-{uuid.uuid4().hex[:10]}',debate_id=debate_id,engine='small_capital',
+            underlying='NIFTY',symbol=q['symbol'],option_type=q['option_type'],strike=q['strike'],expiry=q['expiry'],
+            quantity=q['quantity'],entry_price=q['entry_price'],stop_loss=q['stop_loss'],target=q['target'],
+            entered_at=now.isoformat(),status='OPEN',verified_entry=True,entry_quote_timestamp=quote_stamp.isoformat(),
+            net_pnl=0.,charges=0.,exit_reason=None,exit_price=None,reserved_cost=validation['estimated_total_cost'],planned_risk=validation['net_risk'])
+        rows.insert(0,trade)
+        return {'trade':trade,'small_capital':_small_wallet_stats(rows),'paper_only':True}
 
 
 async def update_shadow_positions(user_id: int, quotes_by_position: dict[str, float]) -> int:
@@ -213,7 +280,7 @@ async def update_shadow_positions(user_id: int, quotes_by_position: dict[str, fl
     cutoff=datetime.combine(now.date(),bounds[1],IST)-timedelta(minutes=15)
     settled=0
     async with edit(f'shadow-ledger:{user_id}',_empty_ledger) as ledger:
-        for bucket in ('champion_trades','challenger_trades'):
+        for bucket in ('champion_trades','challenger_trades','small_capital_trades'):
             for t in ledger.get(bucket,[]):
                 if t.get('status')!='OPEN' or not t.get('verified_entry'): continue
                 px=quotes_by_position.get(t['id'])
@@ -234,7 +301,7 @@ async def monitor_shadow_user(user_id):
     from mcx_storage import read
     from angel_service import angel_service
     data=await read(f'shadow-ledger:{user_id}',_empty_ledger)
-    open_trades=[t for bucket in ('champion_trades','challenger_trades') for t in data.get(bucket,[]) if t.get('status')=='OPEN' and t.get('verified_entry')]
+    open_trades=[t for bucket in ('champion_trades','challenger_trades','small_capital_trades') for t in data.get(bucket,[]) if t.get('status')=='OPEN' and t.get('verified_entry')]
     if not open_trades: return 0
     # Same executable-quote service as primary positions, keyed to exact dated contracts.
     prices=await angel_service.executable_prices(open_trades)
@@ -265,6 +332,9 @@ async def get_shadow_summary(user_id: Optional[int]) -> dict[str, Any]:
             "challenger": _wallet_stats([]),
             "recent_opportunities": [],
             "recent_trades": [],
+            "small_capital": _small_wallet_stats([]),
+            "small_capital_recent_trades": [],
+            "small_capital_recent_decisions": [],
             "shared_debate_note": "Shared AI debate with independent Champion (original AI) and Challenger (V6 quant-validated) virtual research wallets. Isolated from primary paper wallet.",
         }
     async with async_session_factory() as db:
@@ -281,6 +351,9 @@ async def get_shadow_summary(user_id: Optional[int]) -> dict[str, Any]:
         "champion": _wallet_stats(champ_trades, float(ledger.get("champion_capital", 1000000.0))),
         "challenger": _wallet_stats(chall_trades, float(ledger.get("challenger_capital", 1000000.0))),
         "recent_opportunities": opps[:20],
+        "small_capital": _small_wallet_stats(ledger.get("small_capital_trades",[])),
+        "small_capital_recent_trades": ledger.get("small_capital_trades",[])[:20],
+        "small_capital_recent_decisions": ledger.get("small_capital_decisions",[])[:20],
         "recent_trades": (chall_trades[:10] + champ_trades[:10])[:20],
         "legacy_unverified_count": sum(not t.get("verified_entry") for t in champ_trades+chall_trades),
         "verified_champion": _wallet_stats([t for t in champ_trades if t.get("verified_entry")]),

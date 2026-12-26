@@ -169,6 +169,25 @@ function DebateResult({ result }) {
 
       <MarketMatrixBar result={result} />
 
+      {result.market_snapshot?.small_capital_affordability && (() => {
+        const affordability = result.market_snapshot.small_capital_affordability;
+        const contracts = Array.isArray(affordability.contracts) ? affordability.contracts : [];
+        return (
+          <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2 text-xs text-ink">
+            <h4 className="font-bold text-sm">MCX evidence &amp; ₹5,000 budget observation</h4>
+            <p>Judge research direction: <strong>{result.judge?.research_direction || '—'}</strong> · Final execution verdict: <strong>{verdict}</strong></p>
+            <p className="font-semibold text-amber-800">₹5,000 paper-wallet execution is unavailable for MCX.</p>
+            {affordability.note && <p>{affordability.note}</p>}
+            {contracts.length === 0 ? <p>No validated affordable MCX contracts in this snapshot.</p> : (
+              <div className="space-y-1">
+                <p className="font-bold">Observed affordable contracts (information only)</p>
+                {contracts.map((c, i) => <p key={c.symbol || i}>{c.symbol || c.strike} · {c.option_type} · Expiry {c.expiry || '—'} · Lot {c.lot_size ?? '—'} · Estimated cost {c.estimated_total_cost == null ? '—' : money(c.estimated_total_cost)}</p>)}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Quantitative Validation & 5-Timeframe Cards (matches NIFTY 50) */}
       <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
