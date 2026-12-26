@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from datetime import datetime, time
+from datetime import datetime
 import logging
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from config import get_session_bounds, settings
+from mcx_market import configured_mcx_bounds
 from mcx_storage import edit, keys, read
 
 logger = logging.getLogger("tradelab_market_monitor")
@@ -33,15 +34,14 @@ def _empty_day() -> dict[str, Any]:
 
 def is_nifty_session(now: datetime) -> bool:
     bounds = get_session_bounds(now)
-    return bool(bounds and bounds[0] <= now.time() < bounds[1])
+    return bool(bounds and bounds[0] <= now.astimezone(IST).time() < bounds[1])
 
 
 def is_mcx_session(now: datetime) -> bool:
     if not settings.MCX_RESEARCH_ENABLED:
         return False
-    if now.weekday() >= 5:
-        return False
-    return time(9, 0) <= now.time() < time(23, 55)
+    bounds = configured_mcx_bounds(now)
+    return bool(bounds and bounds[0] <= now.astimezone(IST).time() < bounds[1])
 
 
 def _summarize_mcx_debates(debates: list[dict[str, Any]]) -> dict[str, Any]:
@@ -118,7 +118,7 @@ async def build_snapshot(now: Optional[datetime] = None) -> dict[str, Any]:
             "error": raw_stream.get("error"),
         }
 
-    trace = debate_engine.last_debate_trace()
+    trace = debate_engine.last_trace()
     last_debate = None
     if isinstance(trace, dict):
         last_debate = {

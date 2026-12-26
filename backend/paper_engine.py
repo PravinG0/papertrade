@@ -228,10 +228,15 @@ class PaperEngine:
         async with self._lock:
             async with async_session_factory() as session:
                 port = await self._get_or_create_portfolio(session, user_id)
-                # Read wallet, reset baseline and trade rows in one SQL statement.
+                # A lightweight poll needs full active positions but only the narrow
+                # accounting columns of closed trades. Never transfer the entire
+                # closed trade record or repeat the wallet row for every closed trade.
+                trade_join = self._owner(PaperTradeModel, user_id)
+                if not include_history:
+                    trade_join = trade_join & (PaperTradeModel.status == "ACTIVE")
                 snapshot = (await session.execute(select(PortfolioModel, PaperTradeModel, AppKVModel)
                     .select_from(PortfolioModel)
-                    .outerjoin(PaperTradeModel, self._owner(PaperTradeModel, user_id))
+                    .outerjoin(PaperTradeModel, trade_join)
                     .outerjoin(AppKVModel, AppKVModel.key == f"wallet-reset-baseline:{port.id}")
                     .where(PortfolioModel.id == port.id)
                     .execution_options(populate_existing=True))).all()
@@ -241,6 +246,18 @@ class PaperEngine:
                 initial_capital = port.initial_capital
                 reset_baseline = float(baseline_record.value) if baseline_record else 0.0
                 rows = [row.to_dict() for _, row, _ in snapshot if row is not None]
+                if not include_history:
+                    accounting_rows = (await session.execute(select(
+                        PaperTradeModel.realized_pnl, PaperTradeModel.gross_pnl,
+                        PaperTradeModel.total_charges, PaperTradeModel.closed_at,
+                        PaperTradeModel.exit_reason,
+                    ).where(self._owner(PaperTradeModel, user_id),
+                            PaperTradeModel.status == "CLOSED"))).all()
+                    # Preserve the per-trade rounding and time semantics of to_dict().
+                    rows.extend({"status": "CLOSED", "realized_pnl": round(r.realized_pnl, 2),
+                                 "gross_pnl": round(r.gross_pnl, 2), "total_charges": round(r.total_charges, 2),
+                                 "closed_at": r.closed_at, "exit_time": r.closed_at or "",
+                                 "exit_reason": r.exit_reason} for r in accounting_rows)
                 pending = (await session.execute(select(PendingOrderModel).where(self._owner(PendingOrderModel, user_id)))).scalars().all()
                 user_orders = [json.loads(row.payload) for row in pending]
 

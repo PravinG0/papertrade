@@ -17,17 +17,22 @@ import {
 } from 'lucide-react';
 import { getOptionChain, getExpiries } from '../api';
 import {useMarketQuotes,overlayQuote,hasStreamQuote,stampQuote} from '../utils/marketStream';
+import { usePageVisible, shouldRefreshOptionChain } from '../utils/pollingPolicy';
 
 export default function OptionChain({
   selectedIndex = 'NIFTY',
   onSelectIndex = () => {},
   spotPrice = 0,
   marketOpen = true,
+  viewActive = true,
+  replayActive = false,
   userId = null,
   onOpenOrder = () => {},
   onSelectContract = () => {},
   onExecuteBasket = null,
 }) {
+  const pageVisible = usePageVisible();
+  const visible = pageVisible && viewActive;
   const [baseChain, setChain] = useState([]);
   const [advanced, setAdvanced] = useState(() => {
     try {
@@ -45,9 +50,11 @@ export default function OptionChain({
     });
   const [chainMeta, setChainMeta] = useState({ data_source: null, lot_size: null, vix: null });
   const contracts=baseChain.flatMap(r=>[r.ce,r.pe]).filter(c=>c?.token);
-  const quotes=useMarketQuotes(contracts,chainMeta.data_source==='live');
-  const fullyStreaming=contracts.length>0&&contracts.every(c=>hasStreamQuote(c,quotes));
+  const quotes=useMarketQuotes(contracts,visible && marketOpen && !replayActive && chainMeta.data_source==='live');
+  const fullyStreaming=visible && marketOpen && !replayActive && contracts.length>0&&contracts.every(c=>hasStreamQuote(c,quotes));
   const streamRef=useRef(false);streamRef.current=fullyStreaming;
+  const snapshotNeededRef=useRef(false);
+  snapshotNeededRef.current=advanced;
   const chain=chainMeta.data_source==='live'?baseChain.map(r=>({...r,ce:overlayQuote(r.ce,quotes),pe:overlayQuote(r.pe,quotes)})):baseChain;
   const spotRef = useRef(spotPrice);
   spotRef.current = spotPrice;
@@ -95,9 +102,14 @@ export default function OptionChain({
   const lotSize =
     Number(chainMeta.lot_size) || null;
   const strikeStep = selectedIndex === 'BANKNIFTY' || selectedIndex === 'SENSEX' ? 100 : 50;
+  const chainAtm = baseChain.find(row => row.is_atm)?.strike;
+  // Greeks/VIX are absent from WebSocket; recenter when the underlying moves.
+  const spotAtm = spotPrice ? Math.round(spotPrice / strikeStep) * strikeStep : null;
+  snapshotNeededRef.current = advanced || chainMeta.vix != null || (chainAtm != null && spotAtm != null && chainAtm !== spotAtm);
 
   // Load available expiries
   useEffect(() => {
+    if (!visible) return;
     let isSubscribed = true;
     async function loadExpiries() {
       try {
@@ -130,7 +142,7 @@ export default function OptionChain({
     return () => {
       isSubscribed = false;
     };
-  }, [selectedIndex, userId]);
+  }, [selectedIndex, userId, visible]);
 
   // Fetch option chain
   const chainBusy = useRef(false);
@@ -179,15 +191,21 @@ export default function OptionChain({
   }, [selectedIndex, strikeCount, selectedExpiry, marketOpen]);
 
   useEffect(() => {
+    if (!visible) return;
     generation.current++;chainBusy.current=false;setChain([]);setChainMeta({data_source:null,lot_size:null,vix:null});
-    fetchChain();let last=Date.now();
-    const pollMs = marketOpen ? 30000 : 300000;
-    const timer=setInterval(()=>{
-      if(!marketOpen){if(Date.now()-last>=pollMs){last=Date.now();fetchChain();}return;}
-      if(!streamRef.current||Date.now()-last>=pollMs){last=Date.now();fetchChain();}
-    }, marketOpen ? 5000 : 60000);
-    return ()=>{clearInterval(timer);generation.current++;chainBusy.current=false;};
-  }, [fetchChain, marketOpen, userId]);
+    fetchChain();
+    let last=Date.now();
+    // Off-hours: one snapshot on entry/filter change; no recurring market requests.
+    // Live: stream carries prices/OI; REST only if stale or for occasional Greek/ATM snapshots.
+    // Replay is an explicit user mode and needs its own snapshot refresh while active.
+    const timer = marketOpen || replayActive ? setInterval(() => {
+      if (!chainBusy.current && shouldRefreshOptionChain(visible, marketOpen, replayActive, streamRef.current, snapshotNeededRef.current, Date.now()-last)) {
+        last=Date.now();
+        fetchChain();
+      }
+    }, 15000) : null;
+    return ()=>{if (timer) clearInterval(timer);generation.current++;chainBusy.current=false;};
+  }, [fetchChain, marketOpen, replayActive, visible, userId]);
 
   // Compute calculated ATM and max OI for bars
   const calculatedAtm = useMemo(() => {

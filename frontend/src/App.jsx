@@ -15,6 +15,7 @@ import BottomNav from './components/BottomNav';
 import { useAuth } from './context/AuthContext';
 import sound from './utils/audio';
 import {setMarketSender,receiveMarketQuotes} from './utils/marketStream';
+import { shouldPollMarket, shouldPollReplay, usePageVisible } from './utils/pollingPolicy';
 import {
   getStatus,
   getIndices,
@@ -90,6 +91,12 @@ export default function App() {
   const positionsRef = useRef(null);
   const [feedInfo, setFeedInfo] = useState({ source: 'stale', marketOpen: false });
 
+  const pageVisible = usePageVisible();
+  const lastMarketTick = useRef(0);
+  const marketRequest = useRef(false);
+  const statusRequest = useRef(false);
+  const replayRequest = useRef(false);
+
   // Auth state & context
   const { user, token, loading: authLoading } = useAuth();
   const userRef = useRef(user);
@@ -147,6 +154,8 @@ export default function App() {
 
   // Sync market indices
   const syncMarketIndices = useCallback(async () => {
+    if (marketRequest.current) return;
+    marketRequest.current = true;
     try {
       const res = await getIndices();
       const raw = res.data?.indices || res.data || [];
@@ -174,15 +183,19 @@ export default function App() {
       if (!Object.keys(map).length) setFeedInfo(f => ({ ...f, source: 'stale' }));
       if (Object.keys(map).length > 0) {
         setIndices((prev) => ({ ...prev, ...map }));
-        if (map[selectedIndex]?.ltp) {
-          setSpotPrice(map[selectedIndex].ltp);
+        if (map[selectedIndexRef.current]?.ltp) {
+          setSpotPrice(map[selectedIndexRef.current].ltp);
         }
       }
     } catch (e) {
       // Preserve last known prices; never present random ticks as market data.
       setFeedInfo(f => ({ ...f, source: 'stale' }));
-    }
-  }, [selectedIndex]);
+    } finally { marketRequest.current = false; }
+  }, []);
+
+  useEffect(() => {
+    if (indices[selectedIndex]?.ltp) setSpotPrice(indices[selectedIndex].ltp);
+  }, [selectedIndex, indices]);
 
   // Sync portfolio and trading state
   const tradingSyncRequest = useRef(null);
@@ -233,6 +246,8 @@ export default function App() {
 
   // Sync replay state
   const syncReplayState = useCallback(async () => {
+    if (replayRequest.current) return;
+    replayRequest.current = true;
     try {
       const res = await getReplayState();
       const data = res.data || {};
@@ -242,7 +257,7 @@ export default function App() {
       }
     } catch (e) {
       // Replay endpoint not yet active or disabled
-    }
+    } finally { replayRequest.current = false; }
   }, []);
 
   // Global WebSocket Live Streaming Feed
@@ -311,6 +326,8 @@ export default function App() {
                   }
                 });
                 const sources = data.indices.map(item => item?.source);
+                const selected = data.indices.find(item => item?.symbol === selectedIndexRef.current);
+                if (selected?.source === 'live' && selected.ltp > 0) lastMarketTick.current = Date.now();
                 setFeedInfo(f => ({ ...f, source: sources.includes('simulated') ? 'simulated' : sources.length && sources.every(v => v === 'live') ? 'live' : 'stale' }));
                 if (Object.keys(map).length > 0) {
                   setIndices((prev) => ({ ...prev, ...map }));
@@ -341,6 +358,7 @@ export default function App() {
 
         ws.onclose = () => {
           if (isMounted) {
+            lastMarketTick.current = 0;
             setMarketSender(null); receiveMarketQuotes([]);
             reconnectTimer = setTimeout(connectWs, 3000);
           }
@@ -360,6 +378,7 @@ export default function App() {
 
     return () => {
       isMounted = false;
+      lastMarketTick.current = 0;
       setMarketSender(null); receiveMarketQuotes([]);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws) {
@@ -377,29 +396,56 @@ export default function App() {
     };
   }, [authLoading, token]);
 
-  // Resilient REST fallback polling (independent of WS lifecycle)
+  // Load one snapshot, then refresh only lightweight status while visible.
+  // Status remains available off-hours to discover reopening and server mode changes.
   useEffect(() => {
+    if (!pageVisible) return;
     syncMarketIndices();
-    syncTradingState();
     syncReplayState();
-    const refreshStatus = () =>
-      getStatus()
-        .then((r) => setFeedInfo((f) => ({ ...f, marketOpen: Boolean(r.data?.market_open), broker: r.data?.broker_stream, autoEnabled: r.data?.v6_auto_execution_enabled })))
-        .catch(() => {});
-    refreshStatus();
-    const statusTimer = setInterval(refreshStatus, 30000);
-
-    const interval = setInterval(() => {
-      syncMarketIndices();
-      syncTradingState({ lightweight: true });
-      syncReplayState();
-    }, 4000);
-
-    return () => {
-      clearInterval(interval);
-      clearInterval(statusTimer);
+    const refreshStatus = async () => {
+      if (statusRequest.current) return;
+      statusRequest.current = true;
+      try {
+        const r = await getStatus();
+        setFeedInfo(f => ({ ...f, marketOpen: Boolean(r.data?.market_open), broker: r.data?.broker_stream, autoEnabled: r.data?.v6_auto_execution_enabled }));
+      } catch {
+        // Unknown market state is not a reason to resume high-frequency polling.
+        setFeedInfo(f => ({ ...f, marketOpen: false }));
+      } finally { statusRequest.current = false; }
     };
-  }, [syncMarketIndices, syncTradingState, syncReplayState]);
+    refreshStatus();
+    const timer = setInterval(refreshStatus, 30000);
+    return () => clearInterval(timer);
+  }, [pageVisible, syncMarketIndices, syncReplayState]);
+
+  // WebSocket-first: REST only when the selected index has no fresh live tick.
+  useEffect(() => {
+    if (!pageVisible || !feedInfo.marketOpen) return;
+    const refresh = () => {
+      if (shouldPollMarket(pageVisible, feedInfo.marketOpen, lastMarketTick.current)) syncMarketIndices();
+    };
+    const timer = setInterval(refresh, 15000);
+    return () => clearInterval(timer);
+  }, [pageVisible, feedInfo.marketOpen, syncMarketIndices]);
+
+  // Authenticated positions have user-specific P&L which global TICK omits.
+  // Keep that snapshot fresh modestly during market hours; orders are event-driven.
+  useEffect(() => {
+    if (!pageVisible || !feedInfo.marketOpen || !token) return;
+    const refresh = () => syncTradingState({ lightweight: true });
+    refresh();
+    const timer = setInterval(refresh, positions.length || orders.length ? 30000 : 60000);
+    return () => clearInterval(timer);
+  }, [pageVisible, feedInfo.marketOpen, token, positions.length, orders.length, syncTradingState]);
+
+  // Historical playback needs its own updates even outside trading hours.
+  // Never poll the replay endpoint merely because a dashboard is open.
+  const replayActive = Boolean(replayState.is_active || replayState.is_replaying);
+  useEffect(() => {
+    if (!shouldPollReplay(pageVisible, replayActive)) return;
+    const timer = setInterval(syncReplayState, 4000);
+    return () => clearInterval(timer);
+  }, [pageVisible, replayActive, syncReplayState]);
 
   // Order Placement Handler
   const handlePlaceOrder = async (orderPayload) => {
@@ -632,6 +678,8 @@ export default function App() {
                 }}
                 spotPrice={spotPrice}
                 marketOpen={feedInfo.marketOpen}
+                viewActive={activeTab === 'terminal' && terminalTab === 'trade'}
+                replayActive={replayActive}
                 userId={user?.id ?? null}
                 onOpenOrder={handleOpenOrder}
                 onSelectContract={(contract) => setSelectedContract(contract)}
@@ -733,6 +781,8 @@ export default function App() {
           <DebateArena key={user?.id || 'guest'} selectedIndex={selectedIndex} onSelectIndex={(idx) => { setSelectedIndex(idx); setSelectedContract(null); }}
             autoExecutionAllowed={Boolean(feedInfo.autoEnabled)}
             onExecuteTrade={handleExecuteDebateTrade} onOpenHistory={openDebateHistory} onOpenChat={() => openTerminal('chat')}
+            chatVisible={activeTab === 'terminal' && terminalTab === 'chat'}
+            marketOpen={feedInfo.marketOpen}
             historyVisible={activeTab === 'terminal' && terminalTab === 'history' && historyView === 'debates'}
             onTradeChanged={(msg) => { if (msg) showToast(msg, 'success'); syncTradingState(); }} />
         </section>

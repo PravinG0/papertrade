@@ -352,6 +352,14 @@ async def test_qa21_qa22_qa23_and_http_endpoints():
         assert lj["history_omitted"] is True
         assert lj["all_trades"] == [] and lj["statistics"]["total_trades"] == 2
         assert lj["wallet"]["margin_model"] == "simplified_premium_reserve"
+        full = await client.get("/api/trading/state", headers={"Authorization": f"Bearer {token}"})
+        assert full.status_code == 200
+        fj = full.json()
+        assert lj["wallet"] == fj["wallet"]
+        assert lj["statistics"] == fj["statistics"]
+        assert lj["positions"] == fj["positions"]
+        assert lj["orders"] == fj["orders"]
+        assert lj["closed_positions"] == [] and lj["recent_closed_positions"] == []
 
         # Filtered & paginated history (QA-21)
         hist = await client.get("/api/trading/history?limit=1&offset=0", headers={"Authorization": f"Bearer {token}"})

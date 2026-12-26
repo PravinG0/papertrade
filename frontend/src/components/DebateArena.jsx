@@ -1,3 +1,4 @@
+import { usePageVisible, schedulerPollInterval } from '../utils/pollingPolicy';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
@@ -288,8 +289,17 @@ export default function DebateArena({
   onOpenHistory = () => {},
   onOpenChat = () => {},
   historyVisible = false,
+  chatVisible = true,
+  marketOpen = false,
 }) {
   const { isAuthenticated } = useAuth();
+  const pageVisible = usePageVisible();
+  const viewVisible = pageVisible && (chatVisible || historyVisible);
+  const historyVisibleRef = useRef(historyVisible && pageVisible);
+  historyVisibleRef.current = historyVisible && pageVisible;
+  const chatVisibleRef = useRef(chatVisible && pageVisible);
+  chatVisibleRef.current = chatVisible && pageVisible;
+  const schedulerBusyRef = useRef(false);
   const [currentSymbol, setCurrentSymbol] = useState(selectedIndex || 'NIFTY');
   const [latestDebate, setDebate] = useState(null);
   const [archivedDebate, setArchivedDebate] = useState(null);
@@ -336,8 +346,8 @@ export default function DebateArena({
   }, []);
 
   useEffect(() => {
-    if (isAuthenticated) loadShadowAndRisk();
-  }, [isAuthenticated, debate?.id, loadShadowAndRisk]);
+    if (isAuthenticated && chatVisible && pageVisible) loadShadowAndRisk();
+  }, [isAuthenticated, chatVisible, pageVisible, debate?.id, loadShadowAndRisk]);
 
   const handleSaveRisk = async (patch) => {
     if (!isAuthenticated) return;
@@ -400,13 +410,15 @@ export default function DebateArena({
   }, []);
 
   useEffect(() => {
+    if (!pageVisible || !chatVisible) return;
     setDebate(null);
     fetchLatest(currentSymbol);
-    fetchHistoryList();
-  }, [currentSymbol, fetchLatest, fetchHistoryList, isAuthenticated]);
+  }, [currentSymbol, fetchLatest, isAuthenticated, pageVisible, chatVisible]);
 
   // Sync scheduler status from backend
   const checkSchedulerStatus = useCallback(async () => {
+    if (schedulerBusyRef.current) return null;
+    schedulerBusyRef.current = true;
     try {
       const res = await getSchedulerStatus();
       if (res.data) {
@@ -429,44 +441,39 @@ export default function DebateArena({
         // Refresh the debate view + history whenever the scheduler produced a NEW session
         // (also covers the very first run, which the old run-count check skipped)
         if (lastSessionRef.current !== undefined && s.last_session_id && s.last_session_id !== lastSessionRef.current) {
-          fetchLatest(s.symbol || currentSymbol);
-          fetchHistoryList();
+          if (chatVisibleRef.current) fetchLatest(s.symbol || symbolRef.current);
+          if (historyVisibleRef.current) fetchHistoryList();
         }
         lastSessionRef.current = s.last_session_id || null;
         return s;
       }
     } catch (err) {
       console.warn('Could not fetch scheduler status:', err);
-    }
+    } finally { schedulerBusyRef.current = false; }
     return null;
-  }, [currentSymbol, fetchLatest, fetchHistoryList]);
+  }, [fetchLatest, fetchHistoryList]);
 
-  // Initial scheduler query on mount
+  // Query on entering the relevant view, then check at a modest rate only
+  // while visible. This detects scheduler changes from another device.
   useEffect(() => {
-    checkSchedulerStatus();
-  }, [checkSchedulerStatus]);
+    if (viewVisible) checkSchedulerStatus();
+  }, [viewVisible, checkSchedulerStatus, isAuthenticated]);
 
-  // Periodic polling for scheduler heartbeat when active
   useEffect(() => {
-    if (!schedulerRunning) return;
-    const pollInterval = setInterval(() => {
-      checkSchedulerStatus();
-    }, 3500);
-    return () => clearInterval(pollInterval);
-  }, [schedulerRunning, checkSchedulerStatus]);
+    const interval = schedulerPollInterval(viewVisible, schedulerRunning, marketOpen, marketHoursOnly);
+    if (!interval) return;
+    const timer = setInterval(checkSchedulerStatus, interval);
+    return () => clearInterval(timer);
+  }, [viewVisible, schedulerRunning, marketOpen, marketHoursOnly, checkSchedulerStatus]);
 
-  useEffect(() => { if (historyVisible) fetchHistoryList(); }, [historyVisible, fetchHistoryList]);
-
-  // Keep history/outcomes fresh while the scheduler is on or the history panel is open
+  // History is fetched when opened or on a new session, not every 10 seconds.
   useEffect(() => {
-    if (!schedulerRunning && !historyVisible) return;
-    const t = setInterval(fetchHistoryList, 10000);
-    return () => clearInterval(t);
-  }, [schedulerRunning, historyVisible, fetchHistoryList]);
+    if (historyVisible && pageVisible) fetchHistoryList();
+  }, [historyVisible, pageVisible, fetchHistoryList, isAuthenticated]);
 
   // 1-second Countdown Ticker
   useEffect(() => {
-    if (!schedulerRunning || !nextRunTime) {
+    if (!viewVisible || !schedulerRunning || !nextRunTime) {
       setCountdownText('--:--');
       return;
     }
@@ -477,7 +484,6 @@ export default function DebateArena({
       const diffSec = Math.floor((targetMs - nowMs) / 1000);
 
       if (diffSec <= 0) {
-        if (diffSec < -15) checkSchedulerStatus();
         setCountdownText(schedulerInfo.is_debating ? 'Debating...' : 'Starting...');
         return;
       }
@@ -490,7 +496,7 @@ export default function DebateArena({
     updateTicker();
     const ticker = setInterval(updateTicker, 1000);
     return () => clearInterval(ticker);
-  }, [schedulerRunning, nextRunTime, schedulerInfo.is_debating]);
+  }, [viewVisible, schedulerRunning, nextRunTime, schedulerInfo.is_debating]);
 
   // Toggle Auto-Debate ON/OFF
   const handleToggleScheduler = async () => {
@@ -608,7 +614,7 @@ export default function DebateArena({
       }, { signal: controller.signal });
       if (res.data) {
         if (request === latestRequestRef.current && symbol === symbolRef.current) setDebate(res.data);
-        await fetchHistoryList();
+        if (historyVisibleRef.current) await fetchHistoryList();
       }
     } catch (err) {
       if (err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') return;
@@ -643,7 +649,7 @@ export default function DebateArena({
         onTradeChanged(
           `Judge trade executed: ${res.data.symbol} @ ${res.data.entry_price} (SL ${res.data.stop_loss} / TGT ${res.data.target})`
         );
-        await fetchHistoryList();
+        if (historyVisibleRef.current) await fetchHistoryList();
       }
     } catch (err) {
       const msg = err?.response?.data?.detail || err.message || 'Trade execution failed';

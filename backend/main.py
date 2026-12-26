@@ -33,6 +33,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import TimeoutError as DatabasePoolTimeout
 
 from angel_service import angel_service
 from auth import auth_router, decode_access_token, get_current_user, get_optional_user
@@ -223,23 +224,42 @@ async def _periodic_mtm_loop() -> None:
             await asyncio.sleep(2.0)
 
 
+def _warmup_exchange_open(now: datetime, bounds) -> bool:
+    return bool(bounds and bounds[0] <= now.time() < bounds[1])
+
+
 async def _historical_warmup_loop():
     await asyncio.sleep(8.0)
+    restored = False
     while True:
+        now = datetime.now(ZoneInfo('Asia/Kolkata'))
+        nse_open = _warmup_exchange_open(now, get_session_bounds(now))
+        mcx_open = settings.MCX_RESEARCH_ENABLED and _warmup_exchange_open(now, configured_mcx_bounds(now))
         try:
             if settings.CLOUD_PRODUCTION and angel_service.is_configured():
-                await angel_service.warmup_historical("NIFTY")
-                if settings.MCX_RESEARCH_ENABLED:
+                # Keep last-known completed history available on a closed-day
+                # cold start, but do not continuously backfill the broker or
+                # rewrite historical blobs outside the applicable exchange session.
+                if not restored and not nse_open:
+                    await angel_service.refresh_market_cache("NIFTY", persist=False)
+                if nse_open:
+                    await angel_service.warmup_historical("NIFTY")
+                if settings.MCX_RESEARCH_ENABLED and (mcx_open or not restored):
                     await angel_service.ensure_contracts()
-                    _, future, _, _, _=select_contracts(scrip_master.mcx_contracts(),datetime.now(ZoneInfo('Asia/Kolkata')).date())
-                    requested=[c for ts,c in angel_service._requested_futures.values() if time.time()-ts<600 and c.expiry>=datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()]
+                    _, future, _, _, _=select_contracts(scrip_master.mcx_contracts(), now.date())
+                    requested=[c for ts,c in angel_service._requested_futures.values() if time.time()-ts<600 and c.expiry>=now.date().isoformat()]
                     targets={c.symbol:c for c in ([future] if future else [])+requested}
-                    for c in targets.values(): await angel_service.warmup_historical('CRUDEOIL',c)
+                    for c in targets.values():
+                        if mcx_open:
+                            await angel_service.warmup_historical('CRUDEOIL',c)
+                        else:
+                            await angel_service.refresh_market_cache('CRUDEOIL',c,persist=False)
+                restored = True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.debug("Historical warmup cycle skipped: %s", exc)
-        await asyncio.sleep(15.0 if _is_market_open() else 60.0)
+        await asyncio.sleep(15.0 if nse_open or mcx_open else 60.0)
 
 
 @asynccontextmanager
@@ -316,6 +336,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.exception_handler(DatabasePoolTimeout)
+async def database_pool_timeout_handler(request: Request, exc: DatabasePoolTimeout):
+    # A saturated pool is a temporary capacity failure, not a corrupted
+    # trade or successful response. Avoid repeated multi-line tracebacks.
+    logger.warning("Database connections busy on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=503,
+                        content={"detail": "Database temporarily busy; retry shortly."},
+                        headers={"Retry-After": "10"})
+
 
 # ── Global 500 Handler (preserves CORS headers so browsers see real errors) ──
 @app.exception_handler(Exception)

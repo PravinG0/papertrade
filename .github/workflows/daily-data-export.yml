@@ -13,6 +13,9 @@ permissions:
 
 jobs:
   export:
+    # Full trading histories are sensitive even after direct user IDs are
+    # removed. Never automatically publish fresh exports into a public repo.
+    if: ${{ github.event.repository.private == true }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
