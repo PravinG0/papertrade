@@ -272,8 +272,8 @@ export const runDebate = async (symbol = 'NIFTY', onProgress = null, options = {
 export const getLatestDebate = (symbol = null) =>
   api.get('/debate/latest', { params: symbol ? { symbol } : {} });
 
-export const getDebateHistory = (limit = 20) =>
-  api.get('/debate/history', { params: { limit } });
+export const getDebateHistory = (limit = 20, offset = 0) =>
+  api.get('/debate/history', { params: { limit, offset } });
 
 export const executeDebateVerdict = (debateId, payload = {}) =>
   api.post(`/debate/${debateId}/execute`, payload);

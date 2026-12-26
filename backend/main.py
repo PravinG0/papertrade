@@ -121,11 +121,12 @@ async def _on_paper_trading_change(user_id: Optional[int] = None) -> None:
     """Callback triggered whenever paper_engine creates, fills, updates, or exits trades."""
     if user_id is not None and user_id in ws_manager.active_connections.values():
         try:
-            state = await paper_engine.get_state(user_id=user_id)
+            # Invalidate account data instead of loading and broadcasting complete history.
+            # Clients refresh through their authenticated REST endpoint and coalesce events.
             await ws_manager.broadcast({
                 "type": "ORDER_UPDATE",
                 "user_id": user_id,
-                "trading_state": state,
+                "refresh": True,
             })
         except Exception as exc:
             logger.debug("Failed to broadcast trading state update: %s", exc)
@@ -1080,12 +1081,6 @@ async def place_paper_order(order: OrderCreateRequest, current_user: Optional[Us
     )
     if result.get("status") == "REJECTED":
         raise HTTPException(status_code=400, detail=result.get("reject_reason", "Order rejected."))
-    if ws_manager.active_connections:
-        asyncio.create_task(ws_manager.broadcast({
-            "type": "ORDER_UPDATE",
-            "user_id": user_id,
-            "trading_state": await paper_engine.get_state(user_id=user_id),
-        }))
     return result
 
 
@@ -1129,12 +1124,6 @@ async def exit_paper_position(
     result = await paper_engine.exit_position(pos_id, exit_price=price, user_id=user_id)
     if result.get("status") == "ERROR":
         raise HTTPException(status_code=404, detail=result.get("message"))
-    if ws_manager.active_connections:
-        asyncio.create_task(ws_manager.broadcast({
-            "type": "ORDER_UPDATE",
-            "user_id": user_id,
-            "trading_state": await paper_engine.get_state(user_id=user_id),
-        }))
     return result
 
 
@@ -1166,12 +1155,6 @@ async def exit_all_paper_positions(current_user: Optional[UserModel] = Depends(g
             results.append(await paper_engine.exit_position(pid, exit_price=prices[pid], user_id=user_id))
         else:
             results.append({'status':'ERROR','position_id':pid,'message':'Fresh executable quote unavailable; remains open.'})
-    if ws_manager.active_connections:
-        asyncio.create_task(ws_manager.broadcast({
-            "type": "ORDER_UPDATE",
-            "user_id": user_id,
-            "trading_state": await paper_engine.get_state(user_id=user_id),
-        }))
     closed=sum(r.get('status')=='SUCCESS' for r in results)
     if closed != len(results):
         raise HTTPException(503, f"Closed {closed}/{len(results)} positions; remaining positions need fresh quotes.")
@@ -1583,11 +1566,12 @@ async def get_latest_debate_endpoint(
 @app.get("/api/debate/history")
 async def get_debate_history_endpoint(
     limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: Optional[UserModel] = Depends(get_current_user),
 ):
     """Historical AI debates; executed ones include their trade outcome (SL / target / P&L)."""
     return await debate_engine.get_history_with_outcomes(
-        limit=limit, user_id=current_user.id if current_user else None
+        limit=limit, offset=offset, user_id=current_user.id if current_user else None
     )
 
 

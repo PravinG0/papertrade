@@ -32,10 +32,20 @@ class RollingQuota:
         self.limits=limits; self.storage=storage; self.clock=clock
         self.state={}; self.lock=asyncio.Lock()
 
+    def prune_expired(self, data, now):
+        # Old attempts in inactive buckets otherwise remain serialized indefinitely
+        # and are transferred with every reservation. Expire only timestamps that
+        # are outside ALL configured rolling windows, retaining cooldown/counters.
+        for bucket, windows in self.limits.items():
+            row = data.get(bucket)
+            if row is not None:
+                cutoff = now - max(w for w, _ in windows)
+                row['attempts'] = [t for t in row.get('attempts', []) if t > cutoff]
+
     def reserve(self, data, bucket, now, priority=False):
         windows=self.limits[bucket]
+        self.prune_expired(data, now)
         row=data.setdefault(bucket, {'attempts': [], 'cooldown':0, 'denied':0, 'rate_errors':0})
-        row['attempts']=[t for t in row['attempts'] if t>now-max(w for w,_ in windows)]
         wait=max(0., row['cooldown']-now)
         for window,limit in windows:
             # Preserve 20% of minute/hour quote capacity for open positions.
@@ -65,6 +75,7 @@ class RollingQuota:
 
     async def penalize(self,bucket,seconds):
         def apply(data):
+            self.prune_expired(data, self.clock())
             row=data.setdefault(bucket,{'attempts':[],'cooldown':0,'denied':0,'rate_errors':0})
             row['cooldown']=max(row['cooldown'],self.clock()+seconds); row['rate_errors']+=1
         async with self.lock:

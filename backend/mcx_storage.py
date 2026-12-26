@@ -43,7 +43,7 @@ async def edit(key, default):
             row = await db.get(AppKVModel, key)
             data = json.loads(row.value) if row and row.value else default()
             yield data
-            value = json.dumps(data, allow_nan=False)
+            value = json.dumps(data, allow_nan=False, separators=(",", ":"))
             is_new = row is None
             if is_new:
                 db.add(AppKVModel(key=key,value=value))

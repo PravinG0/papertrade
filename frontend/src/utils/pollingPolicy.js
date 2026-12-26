@@ -31,3 +31,14 @@ export function shouldRefreshOptionChain(visible, marketOpen, replayActive, full
   if (replayActive || !fullyStreaming) return elapsedMs >= 15000;
   return Boolean(snapshotNeeded && elapsedMs >= 120000);
 }
+
+// MCX market status must still be checked occasionally outside a session so
+// a newly opened exchange session is detected without a manual page reload.
+export function mcxPollInterval(visible, marketOpen, fullyStreaming, kind) {
+  if (!visible) return 0;
+  if (!marketOpen) return kind === 'market' || kind === 'debate' ? 60000 : 0;
+  if (kind === 'market') return fullyStreaming ? 60000 : 15000;
+  if (kind === 'wallet') return 15000;
+  if (kind === 'candles') return 60000;
+  return 5000;
+}

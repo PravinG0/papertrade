@@ -22,7 +22,8 @@ import { usePageVisible, shouldRefreshOptionChain } from '../utils/pollingPolicy
 export default function OptionChain({
   selectedIndex = 'NIFTY',
   onSelectIndex = () => {},
-  spotPrice = 0,
+  spotPrice = null,
+  spotSource = 'stale',
   marketOpen = true,
   viewActive = true,
   replayActive = false,
@@ -380,7 +381,7 @@ export default function OptionChain({
           <div className="hidden sm:flex items-center gap-1.5 bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 text-xs font-mono">
             <span className="text-slate-500 font-bold">SPOT:</span>
             <span className="text-cyan-400 font-bold num-tabular">
-              ₹{Number(spotPrice || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+              {Number.isFinite(spotPrice) && spotPrice > 0 ? `₹${spotPrice.toLocaleString('en-IN', { minimumFractionDigits: 2 })}${spotSource === 'live' ? '' : spotSource === 'simulated' ? ' (simulated)' : ' (last known)'}` : 'Unavailable'}
             </span>
           </div>
 
@@ -483,9 +484,9 @@ export default function OptionChain({
               chain.map((row) => {
                 const strike = row.strike;
                 const isAtm = row.is_atm || strike === calculatedAtm;
-                const currentSpot = spotPrice || (calculatedAtm ?? strike);
-                const isCeItm = strike < currentSpot;
-                const isPeItm = strike > currentSpot;
+                const currentSpot = Number.isFinite(spotPrice) && spotPrice > 0 ? spotPrice : null;
+                const isCeItm = currentSpot !== null && strike < currentSpot;
+                const isPeItm = currentSpot !== null && strike > currentSpot;
 
                 const ce = row.ce || {};
                 const pe = row.pe || {};

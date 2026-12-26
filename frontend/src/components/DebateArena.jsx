@@ -308,6 +308,8 @@ export default function DebateArena({
   const [jobStage, setJobStage] = useState('');
   const [jobDetails, setJobDetails] = useState(null);
   const [history, setHistory] = useState([]);
+  const [moreHistory,setMoreHistory] = useState(false);
+  const historyOffset = useRef(0);
   const [historyError, setHistoryError] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [executing, setExecuting] = useState(false);
@@ -393,15 +395,19 @@ export default function DebateArena({
     }
   }, []);
 
-  const fetchHistoryList = useCallback(async () => {
+  const fetchHistoryList = useCallback(async (append = false) => {
     if (historyBusyRef.current) return;
     historyBusyRef.current = true;
     setHistoryLoading(true);
     try {
-      const res = await getDebateHistory(100);
+      const next = append === true;
+      const offset = next ? historyOffset.current : 0;
+      const res = await getDebateHistory(25, offset);
       setHistoryError(null);
       if (Array.isArray(res.data)) {
-        setHistory(res.data);
+        historyOffset.current = offset + res.data.length;
+        setMoreHistory(res.data.length === 25);
+        setHistory(prev => next ? [...prev, ...res.data.filter(item => !prev.some(old => old.id === item.id))] : res.data);
       }
     } catch (err) {
       setHistoryError('Unable to load debate history. Please retry.');
@@ -1022,6 +1028,7 @@ export default function DebateArena({
               })}
             </div>
           )}
+          {moreHistory && <button type="button" disabled={historyLoading} onClick={() => fetchHistoryList(true)} className="mt-2 text-xs font-semibold text-cyan-700 disabled:opacity-50">{historyLoading ? 'Loading…' : 'Load older debates'}</button>}
         </div>, document.getElementById('terminal-debate-history'))}
 
       {archivedDebate && <div className="flex items-center justify-between gap-3 p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs"><span>Viewing archived debate · {archivedDebate.symbol} · {archivedDebate.timestamp} (read-only)</span><button className="font-bold underline" onClick={() => setArchivedDebate(null)}>Return to latest</button></div>}

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { shouldPollMarket, shouldPollReplay, schedulerPollInterval, shouldRefreshOptionChain } from '../src/utils/pollingPolicy.js';
+import { shouldPollMarket, shouldPollReplay, schedulerPollInterval, shouldRefreshOptionChain, mcxPollInterval } from '../src/utils/pollingPolicy.js';
 
 test('REST market fallback never polls when closed or hidden', () => {
   assert.equal(shouldPollMarket(true, false, 0, 30000), false);
@@ -35,4 +35,14 @@ test('option chain uses slow REST fallback and conservative metadata refresh', (
   assert.equal(shouldRefreshOptionChain(true, true, false, true, true, 119999), false);
   assert.equal(shouldRefreshOptionChain(true, true, false, true, true, 120000), true);
   assert.equal(shouldRefreshOptionChain(true, false, true, false, false, 15000), true);
+});
+
+test('MCX polling pauses hidden views and limits off-hours refresh', () => {
+  assert.equal(mcxPollInterval(false, true, false, 'market'), 0);
+  assert.equal(mcxPollInterval(true, false, false, 'wallet'), 0);
+  assert.equal(mcxPollInterval(true, false, false, 'candles'), 0);
+  assert.equal(mcxPollInterval(true, false, false, 'market'), 60000);
+  assert.equal(mcxPollInterval(true, false, false, 'debate'), 60000);
+  assert.equal(mcxPollInterval(true, true, true, 'market'), 60000);
+  assert.equal(mcxPollInterval(true, true, false, 'market'), 15000);
 });

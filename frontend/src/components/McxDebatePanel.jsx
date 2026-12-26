@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import api from '../api';
+import { usePageVisible, mcxPollInterval } from '../utils/pollingPolicy';
 
 const dateLabel = (t) =>
   t ? new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) + ' IST' : '—';
@@ -451,7 +452,8 @@ function DebateResult({ result }) {
   );
 }
 
-export default function McxDebatePanel({ future, expiry }) {
+export default function McxDebatePanel({ future, expiry, marketOpen = false }) {
+  const pageVisible = usePageVisible();
   const [status, setStatus] = useState(null);
   const [interval, setIntervalValue] = useState(10);
   const [lots, setLots] = useState(1);
@@ -481,6 +483,7 @@ export default function McxDebatePanel({ future, expiry }) {
   }, [loadHistory]);
 
   useEffect(() => {
+    if (!pageVisible) return;
     let alive = true;
     let timer;
     async function poll() {
@@ -493,7 +496,7 @@ export default function McxDebatePanel({ future, expiry }) {
       } catch (e) {
         if (alive && !busy) setErr(errorText(e));
       } finally {
-        if (alive) timer = setTimeout(poll, 5000);
+        if (alive) timer = setTimeout(poll, mcxPollInterval(true,marketOpen,false,'debate'));
       }
     }
     poll();
@@ -501,7 +504,7 @@ export default function McxDebatePanel({ future, expiry }) {
       alive = false;
       clearTimeout(timer);
     };
-  }, [busy]);
+  }, [busy, pageVisible, marketOpen]);
 
   useEffect(() => {
     if (status) {

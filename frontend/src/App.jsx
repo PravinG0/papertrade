@@ -57,7 +57,7 @@ export default function App() {
   const openDebateHistory = () => { setHistoryView('debates'); openTerminal('history'); };
   const [rightBottomTab, setRightBottomTab] = useState('positions'); // 'positions' | 'orders'
   const [selectedIndex, setSelectedIndex] = useState('NIFTY');
-  const [spotPrice, setSpotPrice] = useState(23500);
+  const [spotPrice, setSpotPrice] = useState(null);
 
   // Market indices
   const [indices, setIndices] = useState({});
@@ -194,7 +194,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (indices[selectedIndex]?.ltp) setSpotPrice(indices[selectedIndex].ltp);
+    setSpotPrice(indices[selectedIndex]?.ltp > 0 ? indices[selectedIndex].ltp : null);
   }, [selectedIndex, indices]);
 
   // Sync portfolio and trading state
@@ -202,8 +202,12 @@ export default function App() {
   const tradingToken = useRef(token);
   tradingToken.current = token;
   const syncTradingState = useCallback(async ({ lightweight = false } = {}) => {
-    if (!token || tradingSyncRequest.current?.token === token) return;
-    const request = { token };
+    if (!token) return;
+    if (tradingSyncRequest.current?.token === token) {
+      if (!lightweight) tradingSyncRequest.current.fullRefresh = true;
+      return;
+    }
+    const request = { token, lightweight, fullRefresh: false };
     tradingSyncRequest.current = request;
     try {
       const res = await getTradingState(lightweight);
@@ -229,7 +233,10 @@ export default function App() {
     } catch (e) {
       // Keep existing state on error
     } finally {
-      if (tradingSyncRequest.current === request) tradingSyncRequest.current = null;
+      if (tradingSyncRequest.current === request) {
+        tradingSyncRequest.current = null;
+        if (request.fullRefresh && tradingToken.current === token) void syncTradingState();
+      }
     }
   }, [token]);
 
@@ -267,6 +274,7 @@ export default function App() {
 
     let ws = null;
     let reconnectTimer = null;
+    let orderRefreshTimer = null;
     let isMounted = true;
 
     function connectWs() {
@@ -344,6 +352,10 @@ export default function App() {
                 (curUser && curUser.id === data.user_id) ||
                 (!curUser && !data.user_id);
               if (matchesUser) {
+                if (data.refresh) {
+                  clearTimeout(orderRefreshTimer);
+                  orderRefreshTimer = setTimeout(() => syncTradingState(), 200);
+                }
                 if (data.trading_state?.portfolio) setPortfolio(data.trading_state.portfolio);
                 if (Array.isArray(data.trading_state?.positions)) setPositions(data.trading_state.positions);
                 if (Array.isArray(data.trading_state?.recent_closed_positions)) setClosedPositions(data.trading_state.recent_closed_positions);
@@ -381,6 +393,7 @@ export default function App() {
       lastMarketTick.current = 0;
       setMarketSender(null); receiveMarketQuotes([]);
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearTimeout(orderRefreshTimer);
       if (ws) {
         // Disarm handlers so aborted connections don't log error in Firefox
         ws.onerror = null;
@@ -394,7 +407,7 @@ export default function App() {
         }
       }
     };
-  }, [authLoading, token]);
+  }, [authLoading, token, syncTradingState]);
 
   // Load one snapshot, then refresh only lightweight status while visible.
   // Status remains available off-hours to discover reopening and server mode changes.
@@ -677,6 +690,7 @@ export default function App() {
                   setSelectedContract(null);
                 }}
                 spotPrice={spotPrice}
+                spotSource={feedInfo.source}
                 marketOpen={feedInfo.marketOpen}
                 viewActive={activeTab === 'terminal' && terminalTab === 'trade'}
                 replayActive={replayActive}

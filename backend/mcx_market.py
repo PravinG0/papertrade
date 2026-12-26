@@ -26,7 +26,19 @@ def mcx_session_bounds(now, *, opening='09:00', closing='23:55', valid_until='20
     st, et = time.fromisoformat(opening), time.fromisoformat(closing)
     if st >= et:
         raise ValueError('Invalid MCX session bounds')
-    return session_bounds(day, parse_holidays(holidays), parse_special_sessions(special_sessions), st, et)
+    # MCX/TRD/719/2026 (22 Dec 2026); preserve operator overrides and the
+    # fail-closed verified season window. No unannounced Muhurat session assumed.
+    closed = parse_holidays(holidays)
+    special = parse_special_sessions(special_sessions)
+    if day.year == 2027 and day not in special:
+        closed |= parse_holidays('2027-01-26,2027-03-26,2027-10-29')
+        if day == date(2027, 1, 1):
+            et = min(et, time(17, 0))
+        elif day in parse_holidays('2027-03-10,2027-03-22,2027-04-14,2027-04-15,2027-04-19,2027-05-17,2027-06-16'):
+            st = max(st, time(17, 0))
+        if st >= et:
+            return None
+    return session_bounds(day, closed, special, st, et)
 
 
 def configured_mcx_bounds(now):

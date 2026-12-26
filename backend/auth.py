@@ -437,14 +437,14 @@ async def google_auth(req: GoogleLoginRequest, session: AsyncSession = Depends(g
                 f"https://oauth2.googleapis.com/tokeninfo?id_token={credential}"
             )
         except Exception as exc:
-            logger.error("Failed to reach Google tokeninfo endpoint: %s", exc)
+            logger.error("Failed to reach Google tokeninfo endpoint: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Unable to verify token with Google.",
             )
 
     if resp.status_code != 200:
-        logger.warning("Google token verification failed with status %s: %s", resp.status_code, resp.text)
+        logger.warning("Google token verification failed with status %s", resp.status_code)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid Google credential token.",
@@ -481,18 +481,24 @@ async def google_auth(req: GoogleLoginRequest, session: AsyncSession = Depends(g
     sub = token_data.get("sub", "").strip()
     picture = token_data.get("picture", "").strip() or None
 
-    # Query DB: find user by google_id == sub or email == email
-    stmt = select(UserModel).where(
-        (UserModel.google_id == sub) | (UserModel.email == email)
-    )
+    if not sub:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Google credential is missing its account identifier.")
+
+    # A verified Google email is NOT proof of ownership of a password-created
+    # account with an unverified email. Authenticate existing Google accounts by
+    # their stable subject only, never silently link on email (account preclaim).
+    stmt = select(UserModel).where(UserModel.google_id == sub)
     user = (await session.execute(stmt)).scalars().first()
+    if user is None:
+        email_owner = (await session.execute(select(UserModel.id).where(UserModel.email == email))).scalar_one_or_none()
+        if email_owner is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="This email has an existing account. Please use its original sign-in method; automatic Google linking is disabled for security.")
 
     if user:
-        # If user exists: update google_id and avatar_url if missing
+        # Existing subject match: avatar changes do not affect authentication.
         updated = False
-        if not user.google_id:
-            user.google_id = sub
-            updated = True
         if picture and not user.avatar_url:
             user.avatar_url = picture
             updated = True
@@ -541,15 +547,11 @@ async def google_auth(req: GoogleLoginRequest, session: AsyncSession = Depends(g
             await session.flush()
         except IntegrityError:
             await session.rollback()
-            stmt = select(UserModel).where(
-                (UserModel.google_id == sub) | (UserModel.email == email)
-            )
+            stmt = select(UserModel).where(UserModel.google_id == sub)
             user = (await session.execute(stmt)).scalars().first()
             if not user:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Failed to register user account.",
-                )
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                    detail="Account creation conflicted with an existing account. Use the original sign-in method.")
 
     # Ensure PortfolioModel exists for user with ₹10,00,000 initial capital
     port_stmt = select(PortfolioModel).where(PortfolioModel.user_id == user.id)

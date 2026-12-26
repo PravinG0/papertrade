@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import String, cast, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -981,7 +981,15 @@ class PaperEngine:
         underlying: Optional[str] = None,
         search: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        """Return closed trades journal from DB, supporting optional server-side filters and pagination."""
+        """Return closed trades journal, pushing safe filters/paging into SQL.
+
+        Legacy rows may carry explicit UTC offsets rather than naive IST timestamps.
+        For a date-filtered query, bound the SQL candidate range generously, then
+        apply the existing exact IST conversion before pagination. Unfiltered
+        history requests and status/search filters page directly in the database.
+        """
+        q = (search or "").strip().lower()
+        st = (status_filter or "").strip().upper()
         async with async_session_factory() as session:
             stmt = select(PaperTradeModel).where(
                 PaperTradeModel.status == "CLOSED",
@@ -989,13 +997,41 @@ class PaperEngine:
             )
             if underlying:
                 stmt = stmt.where(PaperTradeModel.underlying == normalize_index_symbol(underlying))
-            stmt = stmt.order_by(PaperTradeModel.closed_at.desc())
+            if st in ("STOP_LOSS_HIT", "TARGET_HIT"):
+                stmt = stmt.where(PaperTradeModel.exit_reason == st)
+            elif st == "CLOSED":
+                stmt = stmt.where(or_(PaperTradeModel.exit_reason.is_(None),
+                    PaperTradeModel.exit_reason.not_in(("STOP_LOSS_HIT", "TARGET_HIT"))))
+            elif st and st != "ALL":
+                return []
+            # Filter symbol/strike candidates in SQL. Keep exact legacy float
+            # formatting checks in Python (Postgres may omit a whole float's .0).
+            if q:
+                strike_text = cast(PaperTradeModel.strike, String)
+                stmt = stmt.where(or_(func.lower(PaperTradeModel.symbol).contains(q, autoescape=True),
+                    strike_text.contains(q, autoescape=True),
+                    (strike_text + '.0').contains(q, autoescape=True)))
+            # Restrict candidate date range without dropping offset timestamps.
+            for value, is_start in ((from_date, True), (to_date, False)):
+                if value:
+                    try:
+                        day = datetime.fromisoformat(value[:10]).date()
+                    except ValueError:
+                        continue
+                    bound = (day + timedelta(days=-2 if is_start else 2)).isoformat()
+                    date_prefix = func.substr(PaperTradeModel.closed_at, 1, 10)
+                    stmt = stmt.where(date_prefix >= bound if is_start else date_prefix <= bound)
+            stmt = stmt.order_by(PaperTradeModel.closed_at.desc(), PaperTradeModel.id.desc())
+            needs_exact_filter = bool(from_date or to_date or q)
+            if not needs_exact_filter:
+                if offset > 0:
+                    stmt = stmt.offset(offset)
+                if limit is not None and limit >= 0:
+                    stmt = stmt.limit(limit)
             res = await session.execute(stmt)
             items = [t.to_dict() for t in res.scalars().all()]
 
-        if any(v is not None and v != "" for v in (from_date, to_date, status_filter, search)):
-            q = (search or "").strip().lower()
-            st = (status_filter or "").strip().upper()
+        if needs_exact_filter:
             filtered = []
             for t in items:
                 dt = self._ist_date_str(t.get("closed_at") or t.get("exit_time") or "")
@@ -1003,16 +1039,12 @@ class PaperEngine:
                     continue
                 if to_date and (not dt or dt > to_date[:10]):
                     continue
-                if st and st != "ALL" and (t.get("trade_status") or t.get("status") or "").upper() != st:
-                    continue
                 if q and q not in (t.get("symbol") or "").lower() and q not in str(t.get("strike") or ""):
                     continue
                 filtered.append(t)
-            items = filtered
-        if offset > 0:
-            items = items[offset:]
-        if limit is not None and limit >= 0:
-            items = items[:limit]
+            items = filtered[offset:] if offset > 0 else filtered
+            if limit is not None and limit >= 0:
+                items = items[:limit]
         return items
 
     @staticmethod
@@ -1084,6 +1116,18 @@ class PaperEngine:
                 daily.append(t)
         return daily
 
+    @staticmethod
+    def _queue_price_exit(exits, pos_id, pos, ltp):
+        """Preserve the same immediate SL-before-target rules for a fresh price."""
+        side = pos["side"]
+        sl = pos.get("stop_loss")
+        if sl is not None and sl > 0 and ((side == "BUY" and ltp <= sl) or (side == "SELL" and ltp >= sl)):
+            exits.append((pos_id, round(ltp, 2), "STOP_LOSS_HIT", pos.get("user_id")))
+            return
+        tgt = pos.get("target")
+        if tgt is not None and tgt > 0 and ((side == "BUY" and ltp >= tgt) or (side == "SELL" and ltp <= tgt)):
+            exits.append((pos_id, round(ltp, 2), "TARGET_HIT", pos.get("user_id")))
+
     async def update_market_prices(self, quotes: dict[str, float], *, replay_owner: Optional[int] = None, replay: bool = False) -> None:
         """Update active positions MTM and execute pending SL / Target triggers."""
         async with self._lock:
@@ -1093,6 +1137,11 @@ class PaperEngine:
             exited_positions: list[tuple[str, float, str, Optional[int]]] = []
             now_time = self._now_ist()
 
+            # Resolve executable quotes first, then synchronize one batch per account.
+            # SL/target values are read fresh on every valid tick, as before; no
+            # trigger or quote-source rules change. One transaction per account
+            # replaces one row lock and connection acquisition per position.
+            live_updates: dict[Optional[int], list[tuple[str, dict, float]]] = {}
             # 1. Update Positions MTM and check SL/Target
             for pos_id, pos in list(self.active_positions.items()):
                 if replay and (replay_owner is None or pos.get("user_id") != replay_owner):
@@ -1122,35 +1171,32 @@ class PaperEngine:
                     pos["pnl"] = unrealized
 
                     if not replay:
-                        # Durable last observed price and fresh DB SL/target sync (prevents stale worker trigger).
-                        async with async_session_factory() as session:
-                            await self._lock_portfolio(session, pos.get("user_id"))
-                            row = (await session.execute(select(PaperTradeModel).where(
-                                PaperTradeModel.id == pos_id).execution_options(populate_existing=True))).scalars().first()
-                            if row is None or row.user_id != pos.get("user_id") or row.status != "ACTIVE":
-                                self.active_positions.pop(pos_id, None)
-                                continue
-                            pos["stop_loss"] = round(row.stop_loss, 2) if row.stop_loss is not None else None
-                            pos["target"] = round(row.target, 2) if row.target is not None else None
-                            if row.current_ltp != pos["current_ltp"]:
-                                row.current_ltp = pos["current_ltp"]
-                                row.pnl = unrealized
-                                await session.commit()
-                    # Check Stop Loss trigger
-                    sl = pos.get("stop_loss")
-                    if sl is not None and sl > 0:
-                        if (side == "BUY" and ltp <= sl) or (side == "SELL" and ltp >= sl):
-                            exited_positions.append((pos_id, round(ltp, 2), "STOP_LOSS_HIT", pos.get("user_id")))
-                            continue
-
-                    # Check Target trigger
-                    tgt = pos.get("target")
-                    if tgt is not None and tgt > 0:
-                        if (side == "BUY" and ltp >= tgt) or (side == "SELL" and ltp <= tgt):
-                            exited_positions.append((pos_id, round(ltp, 2), "TARGET_HIT", pos.get("user_id")))
-                            continue
+                        live_updates.setdefault(pos.get("user_id"), []).append((pos_id, pos, ltp))
+                    else:
+                        self._queue_price_exit(exited_positions, pos_id, pos, ltp)
                 elif not replay:
                     pos["quote_stale"] = True
+
+            for uid, updates in live_updates.items():
+                async with async_session_factory() as session:
+                    await self._lock_portfolio(session, uid)
+                    records = (await session.execute(select(PaperTradeModel).where(
+                        PaperTradeModel.id.in_([pos_id for pos_id, _, _ in updates]),
+                        self._owner(PaperTradeModel, uid),
+                        PaperTradeModel.status == "ACTIVE").execution_options(populate_existing=True))).scalars().all()
+                    rows = {row.id: row for row in records}
+                    for pos_id, pos, ltp in updates:
+                        row = rows.get(pos_id)
+                        if row is None:
+                            self.active_positions.pop(pos_id, None)
+                            continue
+                        pos["stop_loss"] = round(row.stop_loss, 2) if row.stop_loss is not None else None
+                        pos["target"] = round(row.target, 2) if row.target is not None else None
+                        if row.current_ltp != pos["current_ltp"]:
+                            row.current_ltp = pos["current_ltp"]
+                            row.pnl = pos["unrealized_pnl"]
+                        self._queue_price_exit(exited_positions, pos_id, pos, ltp)
+                    await session.commit()
 
             # Use the same transactional settlement for SL, target and manual exits.
             for pos_id, exit_p, reason, uid in exited_positions:

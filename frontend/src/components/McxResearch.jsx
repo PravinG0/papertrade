@@ -3,6 +3,7 @@ import { createChart, CandlestickSeries, LineSeries } from 'lightweight-charts';
 import api from '../api';
 import {useMarketQuotes,overlayQuote,hasStreamQuote,stampQuote} from '../utils/marketStream';
 import McxDebatePanel, { McxHistory } from './McxDebatePanel';
+import { usePageVisible, mcxPollInterval } from '../utils/pollingPolicy';
 
 const FRAMES = ['1m', '5m', '15m', '1h', '1d'];
 const price = n => n == null || !Number.isFinite(Number(n)) ? '—' : Number(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -57,9 +58,12 @@ export default function McxResearch({ signedIn, userId }) {
   const [future, setFuture] = useState('');
   const [expiry, setExpiry] = useState('');
   const [frame, setFrame] = useState('5m');
+  const pageVisible = usePageVisible();
   const [baseMarket, setMarket] = useState(null);
+  const sessionRef=useRef('UNKNOWN');
+  const marketOpen=baseMarket?.session_status==='OPEN';
   const contracts=[baseMarket?.future,...(baseMarket?.options||[])].filter(Boolean);
-  const quotes=useMarketQuotes(contracts,signedIn&&baseMarket?.session_status==='OPEN');
+  const quotes=useMarketQuotes(contracts,signedIn&&pageVisible&&marketOpen);
   const streaming=contracts.length>0&&contracts.every(c=>hasStreamQuote(c,quotes));
   const streamRef=useRef(false);streamRef.current=streaming;
   const market=baseMarket?.session_status==='OPEN'?{...baseMarket,future:overlayQuote(baseMarket.future,quotes),options:baseMarket.options.map(c=>overlayQuote(c,quotes))}:baseMarket;
@@ -100,7 +104,7 @@ export default function McxResearch({ signedIn, userId }) {
     if (!signedIn) return;
     try { const r = await api.get('/mcx/paper/state'); setMcxPaper(r.data); } catch { /* ignore */ }
   };
-  useEffect(() => { if (!signedIn) return; let active=true,timer; async function refresh(){try{const r=await api.get('/mcx/paper/state');if(active)setMcxPaper(r.data);}catch{}finally{if(active)timer=setTimeout(refresh,10000);}}refresh();return()=>{active=false;clearTimeout(timer);}; }, [signedIn]);
+  useEffect(() => { if (!signedIn || !pageVisible) return; let active=true,timer; async function refresh(){try{const r=await api.get('/mcx/paper/state');if(active)setMcxPaper(r.data);}catch{}finally{if(active && marketOpen)timer=setTimeout(refresh,mcxPollInterval(true,true,false,'wallet'));}}refresh();return()=>{active=false;clearTimeout(timer);}; }, [signedIn,pageVisible,marketOpen]);
 
   const handleMcxBuy = async (sym) => {
     if (buyBusy.current) return;
@@ -132,24 +136,25 @@ export default function McxResearch({ signedIn, userId }) {
     } catch (e) { setOrderMsg(errorText(e)); }
   };
   useEffect(() => {
-    if (!signedIn) return;
+    if (!signedIn || !pageVisible) return;
     setMarket(null); setMarketError('');
+    sessionRef.current='UNKNOWN';
     let disposed = false, timer, controller;
     async function load() {
       controller = new AbortController();
       try {
         const r = await api.get('/mcx/market', { params: { ...(future ? { future } : {}), ...(expiry ? { expiry } : {}) }, signal: controller.signal, timeout: 35000 });
-        if (!disposed) { setMarket({...r.data,future:stampQuote(r.data.future),options:(r.data.options||[]).map(c=>stampQuote(c))}); setMarketError(''); }
-      } catch (e) { if (!disposed) { setMarket(null); setMarketError(errorText(e)); } }
-      finally { if (!disposed) timer = setTimeout(load, streamRef.current ? 20000 : 5000); }
+        if (!disposed) { sessionRef.current=r.data.session_status || 'UNKNOWN'; setMarket({...r.data,future:stampQuote(r.data.future),options:(r.data.options||[]).map(c=>stampQuote(c))}); setMarketError(''); }
+      } catch (e) { if (!disposed) { sessionRef.current='UNKNOWN'; setMarket(null); setMarketError(errorText(e)); } }
+      finally { if (!disposed) timer = setTimeout(load, mcxPollInterval(true,sessionRef.current==='OPEN',streamRef.current,'market')); }
     }
     load();
     return () => { disposed = true; clearTimeout(timer); controller?.abort(); };
-  }, [signedIn, future, expiry]);
+  }, [signedIn, pageVisible, future, expiry]);
   const contract = market?.future?.symbol || '';
   useEffect(() => {
     setMeta(null); setChartError('');
-    if (!signedIn || !contract) return;
+    if (!signedIn || !contract || !pageVisible || tab !== 'trade') return;
     let disposed = false, timer, controller;
     async function load() {
       controller = new AbortController();
@@ -157,11 +162,11 @@ export default function McxResearch({ signedIn, userId }) {
         const r = await api.get('/mcx/candles', { params: { future: contract, interval: frame }, signal: controller.signal, timeout: 60000 });
         if (!disposed) { setMeta(r.data); setChartError(''); }
       } catch (e) { if (!disposed) { setMeta(null); setChartError(errorText(e)); } }
-      finally { if (!disposed) timer = setTimeout(load, 60000); }
+      finally { if (!disposed && marketOpen) timer = setTimeout(load, mcxPollInterval(true,true,false,'candles')); }
     }
     load();
     return () => { disposed = true; clearTimeout(timer); controller?.abort(); };
-  }, [signedIn, contract, frame]);
+  }, [signedIn, contract, frame, pageVisible, tab, marketOpen]);
   if (!signedIn) return <div className="rounded-xl border bg-white p-5 text-ink">Sign in to view the MCX research market.</div>;
   const q = market?.future;
   return <section className="max-w-7xl mx-auto space-y-4 text-ink">
@@ -183,7 +188,7 @@ export default function McxResearch({ signedIn, userId }) {
       </div>}
     </header>
     <nav className="grid grid-cols-3 gap-2 rounded-xl bg-white border border-slate-200 p-2" aria-label="MCX terminal tabs">{[['trade','Option Buy/Sell'],['chat','Chat'],['history','History']].map(([key,label])=><button key={key} onClick={()=>setTab(key)} aria-pressed={tab===key} className={`rounded-lg px-2 py-3 text-xs sm:text-sm font-semibold ${tab===key?'bg-cyan-700 text-white':'text-ink bg-[#eef1f6]'}`}>{label}</button>)}</nav>
-    {tab==='chat' && <McxDebatePanel future={contract} expiry={market?.selected_expiry}/>}
+    {tab==='chat' && <McxDebatePanel future={contract} expiry={market?.selected_expiry} marketOpen={marketOpen}/>}
     {tab==='history' && <McxHistory paper={mcxPaper}/>}
     <div hidden={tab!=='trade'} className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
     <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-4 space-y-3">

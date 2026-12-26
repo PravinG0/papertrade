@@ -233,18 +233,30 @@ class DebateEngine:
             if strict:
                 raise RuntimeError("Debate result could not be persisted") from exc
 
-    async def get_history_with_outcomes(self, limit: int = 30, user_id: Optional[int] = None) -> list[dict[str, Any]]:
+    async def get_history_with_outcomes(self, limit: int = 30, user_id: Optional[int] = None, offset: int = 0) -> list[dict[str, Any]]:
         """Debate history; executed trades carry their live/closed outcome (SL/target/exit P&L)."""
         if user_id is None:
             return []  # sign in to keep a personal debate history
-        sessions = [x for x in self._history if x.user_id == user_id][:limit]
+        async with async_session_factory() as session:
+            records = (await session.execute(select(DebateRecordModel.payload)
+                .where(DebateRecordModel.user_id == user_id)
+                .order_by(DebateRecordModel.created_at.desc(), DebateRecordModel.id.desc())
+                .offset(max(0, offset)).limit(max(1, min(limit, 100))))).scalars().all()
+        sessions = []
+        for payload in records:
+            try:
+                item = DebateSession.model_validate(json.loads(payload))
+                if item.user_id == user_id:
+                    sessions.append(item)
+            except (ValueError, TypeError):
+                logger.warning("Skipped unreadable debate history entry")
         pos_ids = [x.position_id for x in sessions if x.position_id]
         closed: dict[str, PaperTradeModel] = {}
         if pos_ids:
             try:
                 async with async_session_factory() as session:
                     rows = (
-                        await session.execute(select(PaperTradeModel).where(PaperTradeModel.id.in_(pos_ids)))
+                        await session.execute(select(PaperTradeModel).where(PaperTradeModel.id.in_(pos_ids), PaperTradeModel.user_id == user_id))
                     ).scalars().all()
                 closed = {r.id: r for r in rows}
             except Exception as exc:
@@ -256,7 +268,7 @@ class DebateEngine:
             outcome = None
             if x.position_id and (x.user_id == user_id):
                 live = paper_engine.active_positions.get(x.position_id)
-                if live:
+                if live and live.get("user_id") == user_id:
                     outcome = {
                         "status": "OPEN",
                         "entry_price": live.get("entry_price"),
