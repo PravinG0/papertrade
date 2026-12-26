@@ -239,9 +239,8 @@ async def get_current_user(
 
 async def get_optional_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-    session: AsyncSession = Depends(get_session),
 ) -> Optional[UserModel]:
-    """Soft dependency: returns UserModel if valid Bearer token provided, else None."""
+    """Soft dependency: returns a detached UserModel, releasing DB before the endpoint runs."""
     if not credentials or not credentials.credentials:
         return None
 
@@ -255,10 +254,16 @@ async def get_optional_user(
         raise HTTPException(status_code=401, detail="Invalid or expired session.")
 
     try:
-        stmt = select(UserModel).where(UserModel.id == user_id)
-        user = (await session.execute(stmt)).scalars().first()
-        if user is None:
-            raise HTTPException(status_code=401, detail="Account not found.")
+        # A yielded request-wide session keeps its transaction and connection
+        # checked out while slow broker/market calls run. Return a detached
+        # identity and release the connection before the endpoint starts.
+        from database import async_session_factory
+        async with async_session_factory() as session:
+            stmt = select(UserModel).where(UserModel.id == user_id)
+            user = (await session.execute(stmt)).scalars().first()
+            if user is None:
+                raise HTTPException(status_code=401, detail="Account not found.")
+            session.expunge(user)
         return user
     except HTTPException:
         raise
