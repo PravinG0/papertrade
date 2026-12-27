@@ -335,6 +335,7 @@ export default function DebateArena({
   const [schedulerInfo, setSchedulerInfo] = useState({});
   const [retryCooldownSec, setRetryCooldownSec] = useState(0);
   const [shadowSummary, setShadowSummary] = useState(null);
+  const [walletLoadState, setWalletLoadState] = useState("idle");
   const [riskConfig, setRiskConfig] = useState(null);
   const [riskSaving, setRiskSaving] = useState(false);
   const [smallEntryPending, setSmallEntryPending] = useState(false);
@@ -352,13 +353,15 @@ export default function DebateArena({
 
 
   const loadShadowAndRisk = useCallback(async () => {
-    try {
-      const [sRes, rRes] = await Promise.all([api.get('/shadow/summary'), api.get('/risk/settings')]);
-      setShadowSummary(sRes.data || null);
-      setRiskConfig(rRes.data || null);
-    } catch {
-      // ignore if guest or offline
+    setWalletLoadState('loading');
+    const [summary, risk] = await Promise.allSettled([api.get('/shadow/summary'), api.get('/risk/settings')]);
+    if (summary.status === 'fulfilled') {
+      setShadowSummary(summary.value.data || null);
+      setWalletLoadState(summary.value.data?.small_capital ? 'ready' : 'unavailable');
+    } else {
+      setWalletLoadState('unavailable');
     }
+    if (risk.status === 'fulfilled') setRiskConfig(risk.value.data || null);
   }, []);
 
   useEffect(() => {
@@ -971,6 +974,68 @@ export default function DebateArena({
         </div>
       </div>
 
+      {/* Visible even before the first debate; use existing wallet summary request. */}
+      {isAuthenticated && (
+        <section aria-label="Isolated paper wallet" className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="rounded-xl bg-cyan-50 p-2 text-cyan-700"><Shield size={20} /></span>
+              <div>
+                <h3 className="font-bold text-ink text-base">₹5,000 Paper Wallet</h3>
+                <p className="text-xs text-slate-600">NIFTY practice only · Separate from the main wallet</p>
+              </div>
+            </div>
+            <span className="rounded-full bg-cyan-50 px-2.5 py-1 text-[11px] font-bold text-cyan-800">Manual confirmation only</span>
+          </div>
+          {walletLoadState === 'loading' && shadowSummary?.small_capital && <p role="status" className="text-xs text-slate-600">Refreshing wallet · showing last known values</p>}
+          {walletLoadState === 'unavailable' && (
+            <p role="status" className="rounded-lg bg-amber-50 p-2 text-xs text-amber-900">Wallet status unavailable. Displayed balances, if any, are last known. <button type="button" onClick={loadShadowAndRisk} className="font-bold underline">Refresh wallet</button></p>
+          )}
+          {shadowSummary?.small_capital ? (() => {
+            const w = shadowSummary.small_capital;
+            const money = value => value == null || !Number.isFinite(Number(value)) ? '—' : `₹${Number(value).toLocaleString('en-IN', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+            const metrics = [
+              ['Available cash', money(w.available_cash), 'text-ink'],
+              ['Starting capital', money(w.initial_capital), 'text-ink'],
+              ['Ending capital', money(w.ending_capital), 'text-ink'],
+              ['Net P&L', money(w.net_pnl), Number(w.net_pnl) < 0 ? 'text-rose-700' : Number(w.net_pnl) > 0 ? 'text-emerald-700' : 'text-ink'],
+            ];
+            return <>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                {metrics.map(([label,value,color]) => <div key={label} className="rounded-xl bg-slate-50 border border-slate-200 p-3 min-w-0">
+                  <p className="text-xs text-slate-600">{label}</p>
+                  <p className={`mt-1 font-bold font-mono text-sm sm:text-base break-words ${color}`}>{value}</p>
+                </div>)}
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-700">
+                <span>Open <strong>{w.open_count ?? '—'}</strong></span>
+                <span>Closed <strong>{w.closed_count ?? '—'}</strong></span>
+                <span>Win rate <strong>{w.win_rate == null ? '—' : w.win_rate + '%'}</strong></span>
+              </div>
+              <details className="border-t border-slate-200 pt-3 text-xs text-slate-700">
+                <summary className="cursor-pointer font-semibold text-ink">Recent paper decisions &amp; trades</summary>
+                <div className="mt-2 space-y-2">
+                  {!(shadowSummary.small_capital_recent_decisions || []).length && <p>No recorded decisions.</p>}
+                  {(shadowSummary.small_capital_recent_decisions || []).slice(0,5).map((d,i) => <div key={d.debate_id || i} className="rounded-lg border border-slate-200 p-2">
+                    <strong className={d.eligible ? 'text-emerald-700' : 'text-amber-800'}>{d.eligible ? 'Eligible' : 'Not eligible'}</strong> · {d.timestamp || '—'}
+                    {(d.reasons || []).map((r,j) => <p key={j}>{r}</p>)}
+                    {(d.warnings || []).map((r,j) => <p key={j} className="text-amber-800">Warning: {r}</p>)}
+                  </div>)}
+                  {!(shadowSummary.small_capital_recent_trades || []).length && <p>No paper trades yet.</p>}
+                  {(shadowSummary.small_capital_recent_trades || []).slice(0,5).map((t,i) => <div key={t.id || i} className="rounded-lg border border-slate-200 p-2">{t.symbol || 'Paper trade'} · {t.status || '—'} · Net P&amp;L {money(t.net_pnl ?? t.realized_pnl)}</div>)}
+                </div>
+              </details>
+            </>;
+          })() : walletLoadState !== 'unavailable' && <p role="status" className="text-xs text-slate-600">Loading paper wallet…</p>}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 border-t border-slate-200 pt-3 text-xs text-slate-700">
+            <div><strong className="text-ink">₹1,500</strong> max position cost</div>
+            <div><strong className="text-ink">3</strong> trades/day maximum</div>
+            <div><strong className="text-ink">₹700</strong> daily emergency risk limit</div>
+          </div>
+          <p className="text-[11px] text-slate-600">Risk limits are planned safeguards, not guaranteed loss caps. Paper only; no real orders.</p>
+        </section>
+      )}
+
       {loading && jobStage && (
         <div role="status" className="status-progress-readable border rounded-xl p-3 text-xs font-mono flex items-center gap-2">
           <Loader2 size={14} className="animate-spin text-cyan-700 shrink-0" />
@@ -1119,36 +1184,21 @@ export default function DebateArena({
               <ul className="mt-2 list-disc pl-5">{(snapshot.data_quality.warnings || []).map((warning,i) => <li key={i}>{warning}</li>)}</ul>
             </div>
           )}
-          {debate.quantitative_validation && (
-            <details open className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4 text-ink shadow-sm">
-              <summary className="cursor-pointer text-sm font-bold text-ink">Quantitative validation · {debate.quantitative_validation.eligible ? 'Direction & option checks passed' : 'NO TRADE / blocked'}</summary>
-              <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-300">
-                <span>AI proposal: <strong className="text-ink">{debate.original_judge_verdict || judge.verdict}</strong></span>
-                <span>· Final decision: <strong className="text-ink">{judge.verdict}</strong></span>
-                <span>· Regime: <strong className="text-ink">{snapshot.market_regime || 'UNKNOWN'}</strong></span>
-                <span>· {snapshot.spot_fresh ? 'Fresh exchange spot' : 'Spot freshness unverified'}</span>
-              </div>
-              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
-                {['1d','1h','15m','5m','1m'].map(frame => {
-                  const f = snapshot.timeframes?.[frame];
-                  return <div key={frame} className="min-w-0 rounded-lg border border-slate-200 p-2 text-xs" title={f?.reason || 'Completed candle analysis'}>
-                    <div className="font-semibold text-slate-300">{frame}</div>
-                    <div className={'mt-1 break-words font-bold ' + (f?.direction === 'BULLISH' ? 'text-emerald-700' : f?.direction === 'BEARISH' ? 'text-rose-700' : 'text-slate-300')}>{f?.direction || 'UNKNOWN'}</div>
-                    <div className="mt-1 text-slate-400">{f?.count ?? 0} bars</div>
-                  </div>;
-                })}
-              </div>
-              {!!debate.quantitative_validation.reasons?.length && <ul className="mt-3 space-y-1 text-xs font-medium text-amber-800">{debate.quantitative_validation.reasons.map((r,i) => <li key={i}>• {r}</li>)}</ul>}
-              {debate.quantitative_validation.option && <div className="mt-3 text-xs text-slate-300">One-lot preview · Spread {debate.quantitative_validation.option.metrics?.spread_pct ?? 'N/A'}% · Net reward/risk {debate.quantitative_validation.option.metrics?.net_rr ?? 'N/A'} · Model delta {debate.quantitative_validation.option.greeks_estimate?.delta ?? 'N/A'}</div>}
-              {debate.execution_validation && <div className="mt-2 text-xs text-slate-300">Execution recheck · {debate.execution_validation.eligible ? 'Passed' : 'Blocked'} · Net reward/risk {debate.execution_validation.metrics?.net_rr ?? 'N/A'}</div>}
-              {debate.quantitative_validation.small_capital && (() => {
+              {debate.quantitative_validation?.small_capital && (() => {
                 const result = debate.quantitative_validation.small_capital;
-                return <div className="mt-3 rounded-lg border border-slate-200 p-3 text-xs space-y-1">
-                  <strong className="text-ink">₹5,000 isolated paper strategy · {result.eligible ? 'Eligible' : 'Not eligible'}</strong>
+                return <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm text-sm text-slate-700 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-base font-bold text-ink">Judge decision &amp; paper risk check</h3>
+                    <span className={`px-2 py-1 rounded-full text-xs font-bold ${result.eligible ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>{result.eligible ? 'Snapshot checks passed' : 'No paper entry'}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3"><p className="text-xs text-slate-600">AI opportunity</p><p className="font-bold text-ink">{result.judge_verdict || '—'} · {result.confidence ?? '—'}/10</p></div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3"><p className="text-xs text-slate-600">Paper entry</p><p className="font-bold text-ink">{enteredCurrentSmallTrade ? 'Recorded' : smallEntryEligible ? 'Awaiting confirmation' : result.eligible ? 'Fresh live debate required' : 'Blocked'}</p></div>
+                  </div>
                   {result.contract && <p>{result.contract.symbol || result.contract.strike} {result.contract.option_type} · Total ₹{result.estimated_total_cost ?? '—'} · Planned net risk ₹{result.net_risk ?? '—'} · Planned net reward ₹{result.net_reward ?? '—'}</p>}
                   {(result.reasons || []).map((r,i) => <p key={i} className="text-amber-800">{r}</p>)}
                   {(result.warnings || []).map((r,i) => <p key={i} className="text-slate-600">Warning: {r}</p>)}
-                  <p>Revised Judge: <strong>{result.judge_verdict || '—'}</strong> · {result.research_direction || '—'} · Confidence {result.confidence ?? '—'}/10</p>
+                  <p>Research direction: <strong>{result.research_direction || "—"}</strong></p>
                   {result.reasoning && <p className="whitespace-pre-line">{result.reasoning}</p>}
                   <p>No real orders or primary wallet changes.</p>
                   {smallEntryEligible && (
@@ -1163,19 +1213,47 @@ export default function DebateArena({
                 </div>;
               })()}
               {Array.isArray(snapshot?.affordable_contracts) && (
-                <div className="mt-3 text-xs space-y-1">
-                  <strong className="text-ink">Affordable option candidates</strong>
+                <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm text-xs text-slate-700 space-y-2">
+                  <h3 className="font-bold text-ink text-base">Affordable option candidates</h3><p>One lot, including estimated charges. Quotes are from this debate snapshot, not a live order preview.</p>
                   {snapshot.affordable_contracts.length === 0 && <p>No validated affordable candidates in this snapshot.</p>}
-                  {snapshot.affordable_contracts.map((c,i) => <p key={c.symbol || i}>{c.symbol || c.strike} · {c.option_type} · {c.expiry} · Lot {c.lot_size} · Estimated cost ₹{c.estimated_total_cost}</p>)}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {snapshot.affordable_contracts.map((c,i) => <div key={c.symbol || i} className="rounded-xl border border-slate-200 bg-slate-50 p-3 min-w-0">
+                      <div className="flex flex-wrap justify-between gap-1"><strong className="text-ink break-all">{c.symbol || c.strike}</strong><span className={c.option_type === 'CE' ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>{c.option_type}</span></div>
+                      <p className="mt-1 text-slate-600">Expiry {c.expiry || '—'} · Lot {c.lot_size ?? '—'}</p>
+                      <p className="mt-1 font-bold text-ink">Estimated cost ₹{c.estimated_total_cost ?? '—'}</p>
+                    </div>)}
+                  </div>
                 </div>
               )}
-              <p className="mt-3 text-xs text-slate-400">Rule-based validation is not a probability or guarantee of profit. Old debates remain unchanged.</p>
+              <p className="text-xs text-slate-600">Rule-based validation is not a probability or guarantee of profit. Old debates remain unchanged.</p>
+          {debate.quantitative_validation && (
+            <details open className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4 text-ink shadow-sm">
+              <summary className="cursor-pointer text-sm font-bold text-ink">Main wallet validation · {debate.quantitative_validation.eligible ? 'Direction & option checks passed' : 'NO TRADE / blocked'}</summary>
+              <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-600">
+                <span>AI proposal: <strong className="text-ink">{debate.original_judge_verdict || judge.verdict}</strong></span>
+                <span>· Final decision: <strong className="text-ink">{judge.verdict}</strong></span>
+                <span>· Regime: <strong className="text-ink">{snapshot.market_regime || 'UNKNOWN'}</strong></span>
+                <span>· {snapshot.spot_fresh ? 'Fresh exchange spot' : 'Spot freshness unverified'}</span>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
+                {['1d','1h','15m','5m','1m'].map(frame => {
+                  const f = snapshot.timeframes?.[frame];
+                  return <div key={frame} className="min-w-0 rounded-lg border border-slate-200 p-2 text-xs" title={f?.reason || 'Completed candle analysis'}>
+                    <div className="font-semibold text-slate-600">{frame}</div>
+                    <div className={'mt-1 break-words font-bold ' + (f?.direction === 'BULLISH' ? 'text-emerald-700' : f?.direction === 'BEARISH' ? 'text-rose-700' : 'text-slate-600')}>{f?.direction || 'UNKNOWN'}</div>
+                    <div className="mt-1 text-slate-400">{f?.count ?? 0} bars</div>
+                  </div>;
+                })}
+              </div>
+              {!!debate.quantitative_validation.reasons?.length && <ul className="mt-3 space-y-1 text-xs font-medium text-amber-800">{debate.quantitative_validation.reasons.map((r,i) => <li key={i}>• {r}</li>)}</ul>}
+              {debate.quantitative_validation.option && <div className="mt-3 text-xs text-slate-600">One-lot preview · Spread {debate.quantitative_validation.option.metrics?.spread_pct ?? 'N/A'}% · Net reward/risk {debate.quantitative_validation.option.metrics?.net_rr ?? 'N/A'} · Model delta {debate.quantitative_validation.option.greeks_estimate?.delta ?? 'N/A'}</div>}
+              {debate.execution_validation && <div className="mt-2 text-xs text-slate-600">Execution recheck · {debate.execution_validation.eligible ? 'Passed' : 'Blocked'} · Net reward/risk {debate.execution_validation.metrics?.net_rr ?? 'N/A'}</div>}
             </details>
           )}
           {isAuthenticated && riskConfig && (
             <details className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4 text-ink shadow-sm">
               <summary className="cursor-pointer select-none text-sm font-bold text-ink">
-                Dynamic Risk Limits · {riskConfig.no_count_limit ? 'No daily count limit (risk limits active)' : `Max ${riskConfig.max_daily_trades} auto trades/day`}
+                Main wallet risk settings · {riskConfig.no_count_limit ? 'No daily count limit (risk limits active)' : `Max ${riskConfig.max_daily_trades} auto trades/day`}
               </summary>
               <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <label className="space-y-1">
@@ -1205,17 +1283,6 @@ export default function DebateArena({
                     onChange={(e) => handleSaveRisk({ no_count_limit: e.target.checked })} />
                   <span className="text-ink font-semibold">Experiment: No Count Limit</span>
                 </label>
-              </div>
-            </details>
-          )}
-          {isAuthenticated && shadowSummary?.small_capital && (
-            <details open className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 text-ink shadow-sm">
-              <summary className="font-bold text-sm cursor-pointer">₹5,000 isolated paper strategy · not the main wallet</summary>
-              <div className="mt-2 text-xs space-y-2">
-                <p>Initial ₹{shadowSummary.small_capital.initial_capital ?? 5000} · Available ₹{shadowSummary.small_capital.available_cash ?? '—'} · Ending ₹{shadowSummary.small_capital.ending_capital ?? '—'}</p>
-                <p>Net P&amp;L ₹{shadowSummary.small_capital.net_pnl ?? '—'} · Closed {shadowSummary.small_capital.closed_count ?? 0} · Open {shadowSummary.small_capital.open_count ?? 0} · Win rate {shadowSummary.small_capital.win_rate ?? 0}%</p>
-                {(shadowSummary.small_capital_recent_decisions || []).slice(0,5).map((d,i) => <p key={d.debate_id || i}>{d.timestamp || ''} · {d.eligible ? 'Eligible' : 'Rejected'} · {(d.reasons || []).join('; ')} {(d.warnings || []).join('; ')}</p>)}
-                {(shadowSummary.small_capital_recent_trades || []).slice(0,5).map((t,i) => <p key={t.id || i}>{t.symbol || 'Paper trade'} · {t.status || ''} · Net P&amp;L ₹{t.net_pnl ?? t.realized_pnl ?? '—'}</p>)}
               </div>
             </details>
           )}
@@ -1427,10 +1494,10 @@ export default function DebateArena({
                       <span className="text-2xl">⚖️</span>
                       <div>
                         <div className="flex items-center gap-1.5">
-                          <h3 className="font-black text-ink text-base">Judge & Risk Manager</h3>
+                          <h3 className="font-black text-ink text-base">Judge &amp; Main Wallet Risk Manager</h3>
                           {sourceBadge(judge.analysis_source)}
                         </div>
-                        <p className="text-[11px] text-amber-400 font-medium">Chief Risk Officer Final Verdict</p>
+                        <p className="text-[11px] text-amber-400 font-medium">Main wallet final verdict</p>
                       </div>
                     </div>
                     <div className="p-2 rounded-lg bg-amber-950/60 border border-amber-800/50">

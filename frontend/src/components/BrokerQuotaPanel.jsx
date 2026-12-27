@@ -58,8 +58,8 @@ export default function BrokerQuotaPanel({ symbol = "NIFTY", brokerStream, marke
 
   return (
     <details className="mb-3 rounded-xl bg-white border border-slate-200 p-3" onToggle={e => setOpen(e.currentTarget.open)}>
-      <summary className="cursor-pointer text-sm font-semibold text-ink">Angel One &amp; Gemini API usage &amp; cooldowns {warnings.length > 0 && <span className="text-amber-700">· {warnings.length} health warning(s)</span>}</summary>
-      {warnings.length > 0 && <div role="status" className="mt-2 text-xs text-amber-800"><strong>Market data monitor (warning only)</strong> · {warnings.join(" · ")}. Existing execution validity checks still apply.</div>}
+      <summary className="cursor-pointer text-sm font-semibold text-ink">Market Data Health &amp; API Usage <span className={`ml-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${warnings.length ? 'bg-amber-50 text-amber-800' : marketOpen === false ? 'bg-slate-100 text-slate-700' : 'bg-cyan-50 text-cyan-800'}`}>{warnings.length ? `${warnings.length} warning(s)` : marketOpen === false ? 'Market closed' : open ? 'No current warnings' : 'Tap to inspect'}</span></summary>
+      {warnings.length > 0 && <div role="status" className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><strong>Market data monitor · Warning only</strong><ul className="list-disc pl-4 mt-1 space-y-0.5">{warnings.map((warning,i) => <li key={i}>{warning}</li>)}</ul><p className="mt-2">Monitoring does not block trades. Existing execution validity checks still apply.</p></div>}
       {open && (
         <div className="pt-3 space-y-4 text-xs readiness-readable">
           <div>

@@ -379,8 +379,16 @@ export default function DailyReportModal({ isOpen, onClose }) {
               {analysis.observed_review && (
                 <div className="p-4 rounded-xl border border-slate-700 bg-slate-900 text-xs text-slate-200 space-y-2">
                   <h4 className="font-bold text-sm">Recorded trade outcomes (net of charges)</h4>
-                  <p>Closed: {analysis.observed_review.closed_count} · Break-even: {analysis.observed_review.break_even} · Open: {analysis.observed_review.open_count} · Linked to AI: {analysis.observed_review.ai_linked_closed}</p>
-                  <p>Realized net ₹{Number(analysis.observed_review.net_realized_pnl).toFixed(2)} · Charges ₹{Number(analysis.observed_review.total_charges).toFixed(2)}</p>
+                  <p className="text-slate-300">Actual recorded results, separate from AI commentary.</p>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {[
+                      ['Closed trades', analysis.observed_review.closed_count], ['Open trades', analysis.observed_review.open_count],
+                      ['Break-even', analysis.observed_review.break_even], ['AI-linked closed', analysis.observed_review.ai_linked_closed],
+                      ['Net realized P&L', analysis.observed_review.net_realized_pnl == null ? '—' : `₹${Number(analysis.observed_review.net_realized_pnl).toFixed(2)}`],
+                      ['Charges', analysis.observed_review.total_charges == null ? '—' : `₹${Number(analysis.observed_review.total_charges).toFixed(2)}`],
+                    ].map(([label,value]) => <div key={label} className="rounded-lg border border-slate-700 bg-slate-800 p-2"><p className="text-slate-300">{label}</p><p className="mt-1 font-bold text-slate-100">{value ?? '—'}</p></div>)}
+                  </div>
+                  <h5 className="font-semibold">Exit reasons</h5>
                   {Object.entries(analysis.observed_review.by_exit_reason || {}).map(([reason, row]) => <p key={reason}>{reason}: {row.count} trades · ₹{Number(row.net_pnl).toFixed(2)}</p>)}
                   <p className="text-slate-400">{analysis.observed_review.note}</p>
                 </div>
@@ -741,7 +749,7 @@ export default function DailyReportModal({ isOpen, onClose }) {
         <div className="p-3 bg-[#f4f6fa] border-t border-slate-800 flex items-center justify-between text-xs text-slate-400 shrink-0">
           <div className="flex items-center gap-2">
             <ShieldAlert size={14} className="text-cyan-400" />
-            <span>AI Risk Audit: Clamped ₹700 Max SL &amp; ₹1000 Max Target Institutional Rules</span>
+            <span>Main wallet report · Isolated ₹5,000 paper wallet performance is in Terminal → Chat.</span>
           </div>
           <button
             onClick={onClose}
