@@ -386,7 +386,7 @@ export default function DailyReportModal({ isOpen, onClose }) {
                       ['Break-even', analysis.observed_review.break_even], ['AI-linked closed', analysis.observed_review.ai_linked_closed],
                       ['Net realized P&L', analysis.observed_review.net_realized_pnl == null ? '—' : `₹${Number(analysis.observed_review.net_realized_pnl).toFixed(2)}`],
                       ['Charges', analysis.observed_review.total_charges == null ? '—' : `₹${Number(analysis.observed_review.total_charges).toFixed(2)}`],
-                    ].map(([label,value]) => <div key={label} className="rounded-lg border border-slate-700 bg-slate-800 p-2"><p className="text-slate-300">{label}</p><p className="mt-1 font-bold text-slate-100">{value ?? '—'}</p></div>)}
+                    ].map(([label,value]) => <div key={label} className="rounded-lg border border-[#dbe3ee] bg-[#f8fafc] p-2"><p className="text-[#475569]">{label}</p><p className="mt-1 font-bold text-ink">{value ?? '—'}</p></div>)}
                   </div>
                   <h5 className="font-semibold">Exit reasons</h5>
                   {Object.entries(analysis.observed_review.by_exit_reason || {}).map(([reason, row]) => <p key={reason}>{reason}: {row.count} trades · ₹{Number(row.net_pnl).toFixed(2)}</p>)}

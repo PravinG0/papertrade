@@ -976,7 +976,7 @@ export default function DebateArena({
 
       {/* Visible even before the first debate; use existing wallet summary request. */}
       {isAuthenticated && (
-        <section aria-label="Isolated paper wallet" className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-sm space-y-3">
+        <section aria-label="Isolated paper wallet" className="rounded-2xl border border-[#dbe3ee] bg-white p-4 sm:p-5 shadow-sm space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="rounded-xl bg-cyan-50 p-2 text-cyan-700"><Shield size={20} /></span>
@@ -1002,7 +1002,7 @@ export default function DebateArena({
             ];
             return <>
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-                {metrics.map(([label,value,color]) => <div key={label} className="rounded-xl bg-slate-50 border border-slate-200 p-3 min-w-0">
+                {metrics.map(([label,value,color]) => <div key={label} className="rounded-xl bg-[#f8fafc] border border-[#dbe3ee] p-3 min-w-0">
                   <p className="text-xs text-slate-600">{label}</p>
                   <p className={`mt-1 font-bold font-mono text-sm sm:text-base break-words ${color}`}>{value}</p>
                 </div>)}
@@ -1012,22 +1012,22 @@ export default function DebateArena({
                 <span>Closed <strong>{w.closed_count ?? '—'}</strong></span>
                 <span>Win rate <strong>{w.win_rate == null ? '—' : w.win_rate + '%'}</strong></span>
               </div>
-              <details className="border-t border-slate-200 pt-3 text-xs text-slate-700">
+              <details className="border-t border-[#dbe3ee] pt-3 text-xs text-slate-700">
                 <summary className="cursor-pointer font-semibold text-ink">Recent paper decisions &amp; trades</summary>
                 <div className="mt-2 space-y-2">
                   {!(shadowSummary.small_capital_recent_decisions || []).length && <p>No recorded decisions.</p>}
-                  {(shadowSummary.small_capital_recent_decisions || []).slice(0,5).map((d,i) => <div key={d.debate_id || i} className="rounded-lg border border-slate-200 p-2">
+                  {(shadowSummary.small_capital_recent_decisions || []).slice(0,5).map((d,i) => <div key={d.debate_id || i} className="rounded-lg border border-[#dbe3ee] p-2">
                     <strong className={d.eligible ? 'text-emerald-700' : 'text-amber-800'}>{d.eligible ? 'Eligible' : 'Not eligible'}</strong> · {d.timestamp || '—'}
                     {(d.reasons || []).map((r,j) => <p key={j}>{r}</p>)}
                     {(d.warnings || []).map((r,j) => <p key={j} className="text-amber-800">Warning: {r}</p>)}
                   </div>)}
                   {!(shadowSummary.small_capital_recent_trades || []).length && <p>No paper trades yet.</p>}
-                  {(shadowSummary.small_capital_recent_trades || []).slice(0,5).map((t,i) => <div key={t.id || i} className="rounded-lg border border-slate-200 p-2">{t.symbol || 'Paper trade'} · {t.status || '—'} · Net P&amp;L {money(t.net_pnl ?? t.realized_pnl)}</div>)}
+                  {(shadowSummary.small_capital_recent_trades || []).slice(0,5).map((t,i) => <div key={t.id || i} className="rounded-lg border border-[#dbe3ee] p-2">{t.symbol || 'Paper trade'} · {t.status || '—'} · Net P&amp;L {money(t.net_pnl ?? t.realized_pnl)}</div>)}
                 </div>
               </details>
             </>;
           })() : walletLoadState !== 'unavailable' && <p role="status" className="text-xs text-slate-600">Loading paper wallet…</p>}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 border-t border-slate-200 pt-3 text-xs text-slate-700">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 border-t border-[#dbe3ee] pt-3 text-xs text-slate-700">
             <div><strong className="text-ink">₹1,500</strong> max position cost</div>
             <div><strong className="text-ink">3</strong> trades/day maximum</div>
             <div><strong className="text-ink">₹700</strong> daily emergency risk limit</div>
@@ -1186,14 +1186,14 @@ export default function DebateArena({
           )}
               {debate.quantitative_validation?.small_capital && (() => {
                 const result = debate.quantitative_validation.small_capital;
-                return <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm text-sm text-slate-700 space-y-2">
+                return <div className="rounded-2xl bg-white border border-[#dbe3ee] p-4 sm:p-5 shadow-sm text-sm text-slate-700 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-base font-bold text-ink">Judge decision &amp; paper risk check</h3>
                     <span className={`px-2 py-1 rounded-full text-xs font-bold ${result.eligible ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>{result.eligible ? 'Snapshot checks passed' : 'No paper entry'}</span>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3"><p className="text-xs text-slate-600">AI opportunity</p><p className="font-bold text-ink">{result.judge_verdict || '—'} · {result.confidence ?? '—'}/10</p></div>
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3"><p className="text-xs text-slate-600">Paper entry</p><p className="font-bold text-ink">{enteredCurrentSmallTrade ? 'Recorded' : smallEntryEligible ? 'Awaiting confirmation' : result.eligible ? 'Fresh live debate required' : 'Blocked'}</p></div>
+                    <div className="rounded-xl border border-[#dbe3ee] bg-[#f8fafc] p-3"><p className="text-xs text-slate-600">AI opportunity</p><p className="font-bold text-ink">{result.judge_verdict || '—'} · {result.confidence ?? '—'}/10</p></div>
+                    <div className="rounded-xl border border-[#dbe3ee] bg-[#f8fafc] p-3"><p className="text-xs text-slate-600">Paper entry</p><p className="font-bold text-ink">{enteredCurrentSmallTrade ? 'Recorded' : smallEntryEligible ? 'Awaiting confirmation' : result.eligible ? 'Fresh live debate required' : 'Blocked'}</p></div>
                   </div>
                   {result.contract && <p>{result.contract.symbol || result.contract.strike} {result.contract.option_type} · Total ₹{result.estimated_total_cost ?? '—'} · Planned net risk ₹{result.net_risk ?? '—'} · Planned net reward ₹{result.net_reward ?? '—'}</p>}
                   {(result.reasons || []).map((r,i) => <p key={i} className="text-amber-800">{r}</p>)}
@@ -1213,11 +1213,11 @@ export default function DebateArena({
                 </div>;
               })()}
               {Array.isArray(snapshot?.affordable_contracts) && (
-                <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm text-xs text-slate-700 space-y-2">
+                <div className="rounded-2xl bg-white border border-[#dbe3ee] p-4 sm:p-5 shadow-sm text-xs text-slate-700 space-y-2">
                   <h3 className="font-bold text-ink text-base">Affordable option candidates</h3><p>One lot, including estimated charges. Quotes are from this debate snapshot, not a live order preview.</p>
                   {snapshot.affordable_contracts.length === 0 && <p>No validated affordable candidates in this snapshot.</p>}
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                    {snapshot.affordable_contracts.map((c,i) => <div key={c.symbol || i} className="rounded-xl border border-slate-200 bg-slate-50 p-3 min-w-0">
+                    {snapshot.affordable_contracts.map((c,i) => <div key={c.symbol || i} className="rounded-xl border border-[#dbe3ee] bg-[#f8fafc] p-3 min-w-0">
                       <div className="flex flex-wrap justify-between gap-1"><strong className="text-ink break-all">{c.symbol || c.strike}</strong><span className={c.option_type === 'CE' ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>{c.option_type}</span></div>
                       <p className="mt-1 text-slate-600">Expiry {c.expiry || '—'} · Lot {c.lot_size ?? '—'}</p>
                       <p className="mt-1 font-bold text-ink">Estimated cost ₹{c.estimated_total_cost ?? '—'}</p>
