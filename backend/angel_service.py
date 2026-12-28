@@ -25,7 +25,8 @@ import httpx
 
 from config import INDEX_CONFIG, get_session_bounds, is_trading_day, normalize_index_symbol, settings
 from broker_stream import BrokerStream
-from api_quota import broker_quota, retry_after
+from api_quota import (broker_quota, retry_after, QuotaExceeded,
+                       response_classification, safe_request_id, DENIAL_CLASSES)
 from config import ACTIVE_INDEX_SYMBOLS
 from mcx_market import configured_mcx_bounds
 from greeks import BlackScholesEngine, calculate_max_pain, calculate_pcr
@@ -97,7 +98,7 @@ class AngelService:
         self._last_candle_ts: float = 0.0
         self._candle_min_interval: float = 2.0
         self._candle_cooldown_until: float = 0.0
-        self._historical_rejections = 0
+        self._candle_cooldown_reason = "rate_limit"
         # Exact MCX 1m slots only; transient local empty-result cooldown.
         self._mcx_minute_retry_after: dict[tuple[str,int],float] = {}
         self._candle_inflight: dict[str, asyncio.Task] = {}
@@ -165,10 +166,45 @@ class AngelService:
                   'historical' if 'getCandleData' in url else 'quote')
         await self.quota.acquire(bucket, priority=priority)
         client = await self.get_http_client()
-        response = await client.post(url, json=json, headers=headers)
-        if response.status_code in (403, 429):
-            await self.quota.penalize(bucket, retry_after(response.headers))
+        started = time.time()
+        if bucket == "quote":
+            self._rest_requests += 1
+        try:
+            response = await client.post(url, json=json, headers=headers)
+        except Exception:
+            logger.warning("ANGEL_REST_ATTEMPT category=%s request_at=%.6f status=network_error classification=transport_error",
+                           bucket, started)
+            raise
+        classification, code = response_classification(response)
+        retry = retry_after(response.headers, default=0)
+        has_retry = bool(response.headers.get("Retry-After") or response.headers.get("retry-after"))
+        logger.info("ANGEL_REST_ATTEMPT category=%s request_at=%.6f status=%d classification=%s broker_code=%s retry_after_seconds=%s request_id_prefix=%s",
+                    bucket, started, response.status_code, classification, code or "-",
+                    str(round(retry, 1)) if has_retry and retry else "-", safe_request_id(response.headers) or "-")
+        if bucket != "historical" and classification in DENIAL_CLASSES:
+            until, _ = await self.quota.penalize(bucket, retry_after(response.headers),
+                                                  reason=classification, adaptive=True)
+            if bucket == "quote":
+                self._quote_cooldown_until=max(self._quote_cooldown_until,until)
         return response
+
+    def _historical_cooldown_code(self):
+        return "BROKER_FORBIDDEN_COOLDOWN" if self._candle_cooldown_reason.startswith("forbidden_") else "RATE_LIMIT_COOLDOWN"
+
+    def _historical_cooldown_message(self):
+        return (f"Angel One historical API hold ({self._candle_cooldown_reason}; "
+                f"{max(0,math.ceil(self._candle_cooldown_until-time.time()))}s remaining).")
+
+    async def _hold_historical(self, response, classification):
+        # Mirror locally before durable write. If persistence fails the local
+        # hold still prevents a retry storm and quota acquisition fails closed.
+        minimum=max(retry_after(response.headers),300. if classification.startswith("forbidden_") else 15.)
+        self._candle_cooldown_until=max(self._candle_cooldown_until,time.time()+minimum)
+        self._candle_cooldown_reason=classification
+        until, reason=await self.quota.penalize("historical",minimum,reason=classification,adaptive=True)
+        if until >= self._candle_cooldown_until:
+            self._candle_cooldown_reason=reason
+        self._candle_cooldown_until=max(self._candle_cooldown_until,until)
 
     async def quota_status(self):
         if settings.CLOUD_PRODUCTION:
@@ -234,7 +270,7 @@ class AngelService:
                 )
 
                 if resp.status_code != 200:
-                    logger.warning("Angel One login returned HTTP %s: %s", resp.status_code, resp.text[:150])
+                    logger.warning("Angel One login returned HTTP %s", resp.status_code)
                     return False
 
                 data = resp.json()
@@ -248,7 +284,7 @@ class AngelService:
                     logger.info("Angel One SmartAPI login successful")
                     return True
                 else:
-                    logger.warning("Angel One login failed: %s - %s", data.get("errorcode"), data.get("message"))
+                    logger.warning("Angel One login failed: classification=%s code=%s", *response_classification(resp))
                     return False
             except Exception as exc:
                 logger.error("Exception during Angel One authentication (%s)", type(exc).__name__)
@@ -292,7 +328,6 @@ class AngelService:
             headers["Authorization"] = f"Bearer {self._jwt_token}"
             try:
                 client = await self.get_http_client()
-                self._rest_requests += 1
                 resp = await self._broker_post(
                     "https://apiconnect.angelone.in/rest/secure/angelbroking/market/v1/quote/",
                     json={"mode": "FULL", "exchangeTokens": exchange_tokens},
@@ -305,13 +340,13 @@ class AngelService:
                     if resp.status_code == 401:
                         self._token_expiry_epoch = 0.0
                     if resp.status_code in (403, 429):
-                        self._quote_cooldown_until = time.time() + self._parse_retry_after(resp, 15.0)
+                        self._quote_cooldown_until = max(self._quote_cooldown_until, time.time() + self._parse_retry_after(resp, 15.0))
                     return {}
                 data = resp.json()
                 if data.get("status") is not True:
-                    code = str(data.get("errorcode") or "")
-                    logger.warning("Quote API error %s: %s", code, data.get("message"))
-                    if code in ("AG8001", "AG8002", "AG8003") or "invalid token" in str(data.get("message") or "").lower():  # token invalid / expired
+                    classification, broker_code = response_classification(resp)
+                    logger.warning("Quote API rejected: classification=%s code=%s", classification, broker_code)
+                    if classification == "auth_expired":  # token invalid / expired
                         self._token_expiry_epoch = 0.0
                         self._jwt_token = None
                     return {}
@@ -337,7 +372,7 @@ class AngelService:
                 return out
             except Exception as exc:
                 self._last_quote_ts = time.time()
-                logger.warning("Quote fetch failed: %s", exc)
+                logger.warning("Quote fetch failed: %s", type(exc).__name__)
                 return {}
 
     @classmethod
@@ -923,8 +958,8 @@ class AngelService:
         cooldown_rem = self._candle_cooldown_until - time.time()
         if cooldown_rem > 0:
             return _stale_or_unavailable(
-                f"Angel One historical API cooldown active ({int(math.ceil(cooldown_rem))}s remaining).",
-                error_code="RATE_LIMIT_COOLDOWN",
+                self._historical_cooldown_message(),
+                error_code=self._historical_cooldown_code(),
             )
 
         now_dt = datetime.now(tz=IST)
@@ -1021,6 +1056,18 @@ class AngelService:
             elif targeted_from is not None:
                 incremental_from = targeted_from.strftime("%Y-%m-%d %H:%M")
 
+        # After a restart a known durable historical hold must not cause an
+        # otherwise unnecessary login. Other live-data paths have their own
+        # independent auth/quote budgets; this is not a global login denial.
+        if not self._jwt_token or time.time() >= self._token_expiry_epoch:
+            try:
+                hold=await self.quota.active_hold("historical")
+            except Exception:
+                return _stale_or_unavailable("Historical quota state unavailable; not requesting broker data.", "QuotaExceeded")
+            if hold:
+                delay,self._candle_cooldown_reason=hold
+                self._candle_cooldown_until=max(self._candle_cooldown_until,time.time()+delay)
+                return _stale_or_unavailable(self._historical_cooldown_message(),self._historical_cooldown_code())
         if not await self.authenticate():
             return _stale_or_unavailable("Angel One authentication failed; unable to fetch historical candles.", error_code="AUTH_FAILED")
 
@@ -1043,12 +1090,12 @@ class AngelService:
             try:
                 async with self._candle_lock:
                     if time.time() < self._candle_cooldown_until:
-                        return _stale_or_unavailable('Historical broker cooldown active', 'RATE_LIMIT_COOLDOWN')
+                        return _stale_or_unavailable(self._historical_cooldown_message(), self._historical_cooldown_code())
                     wait = self._candle_min_interval - (time.time() - self._last_candle_ts)
                     if wait > 0:
                         await asyncio.sleep(wait)
                     if time.time() < self._candle_cooldown_until:
-                        return _stale_or_unavailable('Historical broker cooldown active', 'RATE_LIMIT_COOLDOWN')
+                        return _stale_or_unavailable(self._historical_cooldown_message(), self._historical_cooldown_code())
                     self._last_candle_ts = time.time()
                     requested_at=time.time()
                     resp = await self._broker_post(
@@ -1065,11 +1112,9 @@ class AngelService:
                             from_date, to_date, len(target_slots) if targeted_gap or precise_mcx else "unknown",
                             len(prev_entry[1]) if prev_entry else 0, resp.status_code, requested_at,
                         )
-                    if resp.status_code in (403,429):
-                        self._historical_rejections+=1
-                        delay=max(self._parse_retry_after(resp,default_sec=12.0 if resp.status_code==429 else 8.0),
-                                  min(300., 15.*2**min(self._historical_rejections-1,5))+random.uniform(0,.5))
-                        self._candle_cooldown_until=max(self._candle_cooldown_until,time.time()+delay)
+                    classification, broker_code=response_classification(resp)
+                    if classification in DENIAL_CLASSES:
+                        await self._hold_historical(resp,classification)
 
                 if resp.status_code == 401:
                     last_code = "HTTP_401"
@@ -1081,17 +1126,10 @@ class AngelService:
                         continue
                     break
 
-                if resp.status_code in (429, 403):
-                    retry_after = max(self._parse_retry_after(resp, default_sec=12.0 if resp.status_code == 429 else 8.0), self._candle_cooldown_until-time.time())
-                    last_code = f"HTTP_{resp.status_code}"
-                    last_reason = f"Angel One historical API rejected (HTTP {resp.status_code}); cooldown {int(retry_after)}s."
-                    body_snippet = "broker response withheld (may contain credentials)"
-                    logger.warning(
-                        "Historical candles HTTP %s for %s (attempt %d/%d, ct=%s): %s",
-                        resp.status_code, sym_norm, attempt + 1, max_attempts,
-                        resp.headers.get("content-type", ""), body_snippet,
-                    )
-                    self._candle_cooldown_until = max(self._candle_cooldown_until, time.time() + retry_after)
+                if classification in DENIAL_CLASSES:
+                    last_code = f"HTTP_{resp.status_code}" if resp.status_code in (403,429) else self._historical_cooldown_code()
+                    last_reason = (f"Angel One historical API rejected (HTTP {resp.status_code}; "
+                                   f"{classification}; code={broker_code or '-'}). {self._historical_cooldown_message()}")
                     self._last_candle_error=last_reason
                     break
 
@@ -1112,38 +1150,12 @@ class AngelService:
 
                 data = resp.json()
                 if data.get("status") is not True:
-                    err_code = str(data.get("errorcode") or "").strip().upper()
-                    err_msg = str(data.get("message") or "Unknown broker error").strip()
-                    last_code = err_code or "BROKER_ERROR"
-                    last_reason = f"Angel One historical error ({last_code}): {err_msg}"
-                    logger.warning("SmartAPI historical rejected for %s: code=%s msg=%s", sym_norm, last_code, err_msg)
-
-                    msg_lower = err_msg.lower()
-                    if (
-                        err_code in ("AG8001", "AG8002", "AG8003")
-                        or "invalid token" in msg_lower
-                        or ("token" in msg_lower and "expired" in msg_lower)
-                    ):
+                    last_code = broker_code or "BROKER_ERROR"
+                    last_reason = f"Angel One historical error ({last_code}; {classification})."
+                    if classification == "auth_expired":
                         self._token_expiry_epoch = 0.0
                         self._jwt_token = None
                         if await self.authenticate(force_refresh=True) and attempt < max_attempts - 1:
-                            continue
-                        break
-
-                    precise_throttle = (self._nifty_underlying(sym_norm,contract) or precise_mcx) and (
-                        err_code == "AB1021" or "too many request" in msg_lower)
-                    if err_code in ("AB1004", "AB1010", "AG8004") or "rate" in msg_lower or "exceed" in msg_lower or precise_throttle:
-                        if self._nifty_underlying(sym_norm,contract) or precise_mcx:
-                            self._historical_rejections+=1
-                            delay=max(self._parse_retry_after(resp, default_sec=15.0),
-                                      min(300.,15.*2**min(self._historical_rejections-1,5))+random.uniform(0,.5))
-                            self._candle_cooldown_until=max(self._candle_cooldown_until,time.time()+delay)
-                            last_code='RATE_LIMIT_COOLDOWN'
-                            self._last_candle_error=last_reason
-                            break
-                        self._candle_cooldown_until = max(self._candle_cooldown_until, time.time() + 10.0)
-                        if attempt < max_attempts - 1:
-                            await asyncio.sleep((0.5 * (2 ** attempt)) + random.uniform(0.05, 0.25))
                             continue
                     break
 
@@ -1155,7 +1167,6 @@ class AngelService:
                         "MCX" if precise_mcx else "NIFTY", angel_interval, requested_at, len(raw_rows) if isinstance(raw_rows, list) else "unknown",
                         len(parsed),
                     )
-                if parsed: self._historical_rejections=0
                 if not parsed and incremental_from is not None and not targeted_gap:
                     # Incremental tail returned empty; fall back to full range once
                     incremental_from = None
@@ -1275,17 +1286,28 @@ class AngelService:
                     "reason": stale_note,
                 }
 
+            except QuotaExceeded as exc:
+                if exc.reason in DENIAL_CLASSES:
+                    self._candle_cooldown_until=max(self._candle_cooldown_until,time.time()+exc.delay)
+                    self._candle_cooldown_reason=exc.reason
+                    last_code=self._historical_cooldown_code()
+                    last_reason=self._historical_cooldown_message()
+                else:
+                    last_code="QuotaExceeded"
+                    last_reason="Historical request budget exhausted; waiting for rolling quota."
+                self._last_candle_error=last_reason
+                break
             except (httpx.TimeoutException, httpx.RequestError) as exc:
                 last_code = type(exc).__name__
                 last_reason = f"Network timeout/error fetching historical candles for {sym_norm}: {type(exc).__name__}"
-                logger.warning("Historical candles network error for %s (attempt %d/%d): %s", sym_norm, attempt + 1, max_attempts, exc)
+                logger.warning("Historical candles network error for %s (attempt %d/%d): %s", sym_norm, attempt + 1, max_attempts, type(exc).__name__)
                 if attempt < max_attempts - 1:
                     await asyncio.sleep((0.4 * (2 ** attempt)) + random.uniform(0.05, 0.25))
                     continue
             except Exception as exc:
                 last_code = type(exc).__name__
-                last_reason = f"Unexpected error fetching historical candles for {sym_norm}: {exc}"
-                logger.warning("Error fetching historical candles for %s: %s", sym_norm, exc)
+                last_reason = f"Unexpected error fetching historical candles for {sym_norm}: {type(exc).__name__}"
+                logger.warning("Error fetching historical candles for %s: %s", sym_norm, type(exc).__name__)
                 break
 
         return _stale_or_unavailable(last_reason, error_code=last_code)
@@ -2023,7 +2045,7 @@ class AngelService:
             finally:
                 if self._candle_inflight.get(key) is task: self._candle_inflight.pop(key,None)
             results[frame]=f"{meta.get('source')}:{len(meta.get('candles') or [])}"
-            if meta.get('error_code') in ('HTTP_403','HTTP_429','RATE_LIMIT_COOLDOWN','QuotaExceeded'):
+            if meta.get('error_code') in ('HTTP_403','HTTP_429','RATE_LIMIT_COOLDOWN','BROKER_FORBIDDEN_COOLDOWN','QuotaExceeded'):
                 self._last_candle_error=meta.get('reason') or meta.get('error_code'); break
             if meta.get('source')=='live': self._last_candle_error=None
             elif meta.get('error_code'): self._last_candle_error=meta.get('error_code')

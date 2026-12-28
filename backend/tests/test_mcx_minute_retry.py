@@ -35,6 +35,7 @@ def svc(monkeypatch):
         def now(cls,tz=None): return NOW if tz else NOW.replace(tzinfo=None)
     monkeypatch.setattr(mod,'datetime',Frozen)
     service=AngelService(); service.stream.enabled=False
+    service.quota.storage=None  # isolate durable broker mock from real DB
     monkeypatch.setattr(service,'is_configured',lambda:True)
     monkeypatch.setattr(service,'authenticate',AsyncMock(return_value=True))
     monkeypatch.setattr(completed_cache,'load_series',AsyncMock(return_value=None))
@@ -162,7 +163,7 @@ async def test_contract_separation_and_global_403_cooldown(svc,monkeypatch):
     svc._completed_candles[nifty]=(NOW.timestamp(),frames(get_session_bounds)['1m'][:-1])
     blocked=await svc._fetch_candles_singleflight('NIFTY',{'exchange':'NSE','token':'99926000'},
                     '1m','ONE_MINUTE','5d',nifty,None)
-    assert blocked['error_code']=='RATE_LIMIT_COOLDOWN'
+    assert blocked['error_code']=='BROKER_FORBIDDEN_COOLDOWN'
     assert post.await_count==2
 
 

@@ -35,6 +35,7 @@ def service(monkeypatch):
         def now(cls,tz=None): return NOW if tz else NOW.replace(tzinfo=None)
     monkeypatch.setattr(mod,'datetime',Frozen)
     svc=AngelService()
+    svc.quota.storage=None  # isolate durable broker mock from real DB
     svc.stream.enabled=False
     monkeypatch.setattr(svc,'is_configured',lambda:True)
     monkeypatch.setattr(svc,'authenticate',AsyncMock(return_value=True))
@@ -206,6 +207,6 @@ async def test_mcx_rejection_honors_shared_broker_cooldown(service,monkeypatch):
     first=await service._fetch_candles_singleflight(*args)
     assert first['error_code']=='HTTP_403'
     second=await service._fetch_candles_singleflight(*args)
-    assert second['error_code']=='RATE_LIMIT_COOLDOWN'
+    assert second['error_code']=='BROKER_FORBIDDEN_COOLDOWN'
     assert post.await_count==1
     assert service._completed_candles[key][1]==rows

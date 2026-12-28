@@ -88,6 +88,7 @@ async def test_real_recovery_respects_broker_cooldown(monkeypatch, http_status, 
     import angel_service as mod
     monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
     svc=AngelService()
+    svc.quota.storage=None  # isolate durable broker mock from real DB
     monkeypatch.setattr(svc,'is_configured',lambda: True)
     svc._jwt_token='test-only'
     svc.stream.enabled=False
