@@ -282,7 +282,7 @@ def test_gap_diagnostics_and_readiness_states(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_targeted_gap_recovery_requests_only_missing_window(monkeypatch):
+async def test_targeted_gap_recovery_requests_only_missing_window(monkeypatch, caplog):
     from angel_service import AngelService
     from quant_engine import expected_starts
     from config import get_session_bounds
@@ -346,13 +346,20 @@ async def test_targeted_gap_recovery_requests_only_missing_window(monkeypatch):
             return now if tz else now.replace(tzinfo=None)
     monkeypatch.setattr(as_mod, 'datetime', FrozenDT)
 
-    meta = await svc._fetch_candles_singleflight('NIFTY', {'exchange': 'NSE', 'token': '99926000'}, '1m', 'ONE_MINUTE', '5d', key_1m, None)
+    with caplog.at_level('INFO', logger='angel_service'):
+        meta = await svc._fetch_candles_singleflight('NIFTY', {'exchange': 'NSE', 'token': '99926000'}, '1m', 'ONE_MINUTE', '5d', key_1m, None)
     assert meta['source'] == 'live'
     assert len(captured_payloads) == 1
     from_dt = datetime.strptime(captured_payloads[0]['fromdate'], '%Y-%m-%d %H:%M').replace(tzinfo=IST)
     # Must request targeted recent gap window (~10m before gap), NOT 5 full days
     assert (now - from_dt) < timedelta(hours=1)
     assert len(svc._completed_candles[key_1m][1]) == 200
+    assert 'NIFTY_HISTORICAL_REQUEST timeframe=ONE_MINUTE mode=missing_or_unconfirmed' in caplog.text
+    assert 'target_slots=2 cached_rows=198 http_status=200' in caplog.text
+    assert 'received_rows=4 valid_rows=4' in caplog.text
+    assert 'accepted_slots=2 new_slots=2 confirmed_existing_slots=0' in caplog.text
+    assert 'NIFTY_HISTORICAL_CHECKPOINT' in caplog.text
+    assert 'saved_series_rows=200' in caplog.text
 
 
 @pytest.mark.asyncio

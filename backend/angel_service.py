@@ -993,6 +993,14 @@ class AngelService:
                         json=payload,
                         headers=headers,
                     )
+                    if precise_nifty:
+                        logger.info(
+                            "NIFTY_HISTORICAL_REQUEST timeframe=%s mode=%s from_ist=%s to_ist=%s "
+                            "target_slots=%s cached_rows=%d http_status=%d request_at=%.6f",
+                            angel_interval, "missing_or_unconfirmed" if targeted_gap else "cold_seed",
+                            from_date, to_date, len(target_slots) if targeted_gap else "unknown",
+                            len(prev_entry[1]) if prev_entry else 0, resp.status_code, requested_at,
+                        )
                     if resp.status_code in (403,429):
                         self._historical_rejections+=1
                         delay=max(self._parse_retry_after(resp,default_sec=12.0 if resp.status_code==429 else 8.0),
@@ -1076,6 +1084,13 @@ class AngelService:
                     break
 
                 parsed = self._parse_and_validate_candles(data.get("data"), one_day=one_day, angel_interval=angel_interval)
+                if precise_nifty:
+                    raw_rows = data.get("data")
+                    logger.info(
+                        "NIFTY_HISTORICAL_RESPONSE timeframe=%s request_at=%.6f received_rows=%s valid_rows=%d",
+                        angel_interval, requested_at, len(raw_rows) if isinstance(raw_rows, list) else "unknown",
+                        len(parsed),
+                    )
                 if parsed: self._historical_rejections=0
                 if not parsed and incremental_from is not None and not targeted_gap:
                     # Incremental tail returned empty; fall back to full range once
@@ -1106,12 +1121,24 @@ class AngelService:
                         incoming=[r for r in incoming if candle_slot(r,angel_interval) not in confirmed
                                   and (not targeted_gap or candle_slot(r,angel_interval) in target_slots)]
                         if targeted_gap and not incoming:
+                            logger.info(
+                                "NIFTY_HISTORICAL_MERGE timeframe=%s request_at=%.6f accepted_slots=0 new_slots=0 confirmed_existing_slots=0",
+                                angel_interval, requested_at,
+                            )
                             return _stale_or_unavailable('No new requested confirmed candles returned; retaining cached history.', 'COMPLETED_BAR_PENDING')
                     candles=merge_series(old[1] if old else [],incoming,angel_interval)
                     if not candles: return _stale_or_unavailable('No completed broker candles', 'COMPLETED_BAR_PENDING')
                     snapshot = (requested_at,candles)
                     changed = old is None or old[1] != candles
                     self._completed_candles[cache_key]=snapshot
+                    if precise_nifty:
+                        existing_slots = {candle_slot(r, angel_interval) for r in old[1]} if old else set()
+                        accepted_slots = {candle_slot(r, angel_interval) for r in incoming}
+                        logger.info(
+                            "NIFTY_HISTORICAL_MERGE timeframe=%s request_at=%.6f accepted_slots=%d new_slots=%d confirmed_existing_slots=%d",
+                            angel_interval, requested_at, len(accepted_slots),
+                            len(accepted_slots - existing_slots), len(accepted_slots & existing_slots),
+                        )
                     self._series_broker_fetched[cache_key]=requested_at
                     self.stream.reconcile_completed(spec['exchange'],spec['token'],angel_interval,incoming)
                     # Canonical series are live in memory; only durable recovery
@@ -1126,6 +1153,11 @@ class AngelService:
                             try:
                                 await save_series(cache_key,candles,requested_at,angel_interval,broker_fetched=requested_at)
                                 self._series_persisted[cache_key]=requested_at
+                                if precise_nifty:
+                                    logger.info(
+                                        "NIFTY_HISTORICAL_CHECKPOINT timeframe=%s request_at=%.6f saved_series_rows=%d",
+                                        angel_interval, requested_at, len(candles),
+                                    )
                                 if self._completed_candles.get(cache_key) is snapshot:
                                     self._series_dirty.discard(cache_key)
                             except Exception:
