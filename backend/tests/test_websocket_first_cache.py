@@ -353,3 +353,56 @@ async def test_targeted_gap_recovery_requests_only_missing_window(monkeypatch):
     # Must request targeted recent gap window (~10m before gap), NOT 5 full days
     assert (now - from_dt) < timedelta(hours=1)
     assert len(svc._completed_candles[key_1m][1]) == 200
+
+
+@pytest.mark.asyncio
+async def test_shutdown_checkpoint_saves_completed_observations_without_rest_or_watch(monkeypatch):
+    import completed_cache
+    from unittest.mock import Mock
+    monkeypatch.setattr(settings, 'WS_CANDLE_ANALYSIS_ENABLED', True)
+    monkeypatch.setattr(settings, 'CLOUD_PRODUCTION', True)
+    svc=AngelService()
+    svc.stream.enabled=False
+    svc._fetch_candles_singleflight=AsyncMock(side_effect=AssertionError('No REST during shutdown'))
+    load=AsyncMock(side_effect=AssertionError('No restore during shutdown'))
+    save=AsyncMock()
+    monkeypatch.setattr(completed_cache,'load_series',load)
+    monkeypatch.setattr(completed_cache,'save_series',save)
+    now=datetime.now(IST)
+    keys=svc._market_keys('NIFTY');ex,tok,_=svc._market_identity('NIFTY')
+    minute=expected_starts(now-timedelta(seconds=2),'1m',get_session_bounds,2)[0]
+    observed=bar(minute,provenance='websocket_observed')
+    svc.stream.completed_observations.closed[(ex,tok)]=[observed]
+    svc._series_persisted[keys['1m']]=now.timestamp()
+    await svc.refresh_market_cache('NIFTY',restore=False,persist=True)
+    save.assert_not_awaited()
+    assert keys['1m'] in svc._series_dirty
+    # A checkpoint immediately following the previous update cannot be skipped
+    # by the 1-second read-side throttle or the 5-minute DB-write throttle.
+    watch=Mock(side_effect=AssertionError('Must not reconnect on shutdown'))
+    monkeypatch.setattr(svc.stream,'watch',watch)
+    await svc.checkpoint_nifty_before_shutdown()
+    save.assert_awaited_once()
+    assert save.call_args.args[0]==keys['1m']
+    assert save.call_args.args[1]==[observed]
+    assert keys['1m'] not in svc._series_dirty
+    assert svc._analysis_rows('NIFTY',execution_only=True)['1m']==[]
+    load.assert_not_awaited();svc._fetch_candles_singleflight.assert_not_awaited();watch.assert_not_called()
+    await svc.checkpoint_nifty_before_shutdown()
+    save.assert_awaited_once()  # a clean repeat does not write again
+
+
+@pytest.mark.asyncio
+async def test_shutdown_checkpoint_failed_save_keeps_dirty_flag(monkeypatch):
+    import completed_cache
+    monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
+    svc=AngelService()
+    svc.stream.enabled=False
+    key=svc._market_keys('NIFTY')['1m']
+    now=datetime.now(IST)
+    minute=expected_starts(now-timedelta(seconds=2),'1m',get_session_bounds,2)[0]
+    svc._completed_candles[key]=(now.timestamp(),[bar(minute)])
+    svc._series_dirty.add(key)
+    monkeypatch.setattr(completed_cache,'save_series',AsyncMock(side_effect=RuntimeError('offline')))
+    await svc.checkpoint_nifty_before_shutdown()
+    assert key in svc._series_dirty and key not in svc._series_saving

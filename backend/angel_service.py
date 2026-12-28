@@ -1798,7 +1798,7 @@ class AngelService:
             last_candle_ist=datetime.fromtimestamp(rows[-1]['time'],IST).strftime('%Y-%m-%d %H:%M IST') if rows else None,
             cached_age_seconds=None,error=None,error_code=None,reason=None)
 
-    async def refresh_market_cache(self,symbol,contract=None,*,restore=True,persist=True):
+    async def refresh_market_cache(self,symbol,contract=None,*,restore=True,persist=True,force_checkpoint=False):
         """No broker REST. Restore persistent history once; merge complete observed bars."""
         from completed_cache import load_series, save_series, completed, merge_series, aggregate_candles, FRAME_INTERVALS
         self._ensure_loop()
@@ -1808,11 +1808,14 @@ class AngelService:
         if contract is not None and not restore:
             self._requested_futures[contract.symbol]=(now.timestamp(),contract)
             if len(self._requested_futures)>4: self._requested_futures.pop(min(self._requested_futures,key=lambda k:self._requested_futures[k][0]),None)
-        self.stream.completed_observations.track((ex,tok))
-        self.stream.watch([(ex,tok)],persistent=contract is None)
-        if not restore and self._series_lock.locked(): return
+        # Shutdown checkpoints only use already-received observations. Do not
+        # create/reconnect a stream or perform broker REST during shutdown.
+        if not force_checkpoint:
+            self.stream.completed_observations.track((ex,tok))
+            self.stream.watch([(ex,tok)],persistent=contract is None)
+        if not restore and not force_checkpoint and self._series_lock.locked(): return
         async with self._series_lock:
-            if not restore and now.timestamp()-self._series_updated.get((ex,tok),0)<1: return
+            if not restore and not force_checkpoint and now.timestamp()-self._series_updated.get((ex,tok),0)<1: return
             for f,key in keys.items():
                 if restore and key not in self._series_restored:
                     try:
@@ -1846,7 +1849,8 @@ class AngelService:
             pending = []
             if persist:
                 for f,key in keys.items():
-                    if key in self._series_dirty and key not in self._series_saving and now.timestamp()-self._series_persisted.get(key,0)>=300:
+                    if (key in self._series_dirty and key not in self._series_saving
+                            and (force_checkpoint or now.timestamp()-self._series_persisted.get(key,0)>=300)):
                         pending.append((f,key,self._completed_candles[key]))
                         self._series_saving.add(key)
         try:
@@ -1862,6 +1866,13 @@ class AngelService:
         finally:
             for _,key,_ in pending:
                 self._series_saving.discard(key)
+
+    async def checkpoint_nifty_before_shutdown(self):
+        """Persist dirty, completed observations once before closing the stream.
+        No new authentication, broker requests, or restored-data reads.
+        Fail closed on persistence errors; never manufacture missing bars.
+        """
+        await self.refresh_market_cache('NIFTY',restore=False,persist=True,force_checkpoint=True)
 
     @staticmethod
     def _nifty_underlying(symbol,contract=None):

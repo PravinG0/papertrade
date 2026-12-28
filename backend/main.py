@@ -322,6 +322,15 @@ async def lifespan(app: FastAPI):
         await get_scheduler().shutdown()
     except Exception as exc:
         logger.warning("Error stopping scheduler on shutdown: %s", exc)
+    # The warmup tasks are now stopped; the broker stream still exists. Flush
+    # completed NIFTY observations once, bypassing only our 5-minute DB throttle.
+    if settings.CLOUD_PRODUCTION and angel_service.is_configured():
+        try:
+            await asyncio.wait_for(angel_service.checkpoint_nifty_before_shutdown(), timeout=12.0)
+        except asyncio.TimeoutError:
+            logger.warning("Final NIFTY candle checkpoint timed out; missing slots remain for recovery.")
+        except Exception:
+            logger.warning("Final NIFTY candle checkpoint failed; missing slots remain for recovery.")
     await angel_service.close()
     await replay_engine.stop_replay()
     logger.info("TradeLab Backend shutdown complete.")
