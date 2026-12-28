@@ -881,9 +881,6 @@ class AngelService:
                 error_code="RATE_LIMIT_COOLDOWN",
             )
 
-        if not await self.authenticate():
-            return _stale_or_unavailable("Angel One authentication failed; unable to fetch historical candles.", error_code="AUTH_FAILED")
-
         now_dt = datetime.now(tz=IST)
         days = 5
         if one_day:
@@ -919,30 +916,21 @@ class AngelService:
         prev_entry = prev_entry or self._last_valid_candles.get(cache_key)
         incremental_from: Optional[str] = None
         targeted_gap = False
-        if use_completed and self._canonical_key(cache_key) and self._nifty_underlying(sym_norm,contract) and prev_entry:
-            from quant_engine import candle_diagnostics
-            from completed_cache import FRAME_INTERVALS, MINUTES
-            frame=next((f for f,i in FRAME_INTERVALS.items() if i==angel_interval),None)
-            confirmed=[r for r in prev_entry[1] if 'websocket' not in r.get('provenance','')]
-            if frame and len(confirmed)>=50:
-                diag=candle_diagnostics(confirmed,now_dt-timedelta(seconds=2),frame,bounds_fn)
-                missing=diag.get('missing_keys') or []
-                if missing and diag['coverage']>=int(.85*diag['expected']):
-                    def gap_start(value):
-                        if angel_interval=='ONE_DAY':
-                            span=bounds_fn(value)
-                            return datetime.combine(value,span[0],IST)
-                        return datetime.fromtimestamp(value,IST)
-                    first,last=gap_start(missing[0]),gap_start(missing[-1])
-                    incremental_from=first.strftime("%Y-%m-%d %H:%M")
-                    if angel_interval=='ONE_DAY':
-                        last_bound=bounds_fn(last.date())[1]
-                        gap_end=datetime.combine(last.date(),last_bound,IST)
-                    else:
-                        gap_end=last+timedelta(minutes=MINUTES[angel_interval])
-                    to_date=min(now_dt,gap_end).strftime("%Y-%m-%d %H:%M")
-                    targeted_gap=True
-        if not targeted_gap and prev_entry and len(prev_entry[1]) >= 20 and angel_interval != "ONE_DAY" and not one_day:
+        target_slots = set()
+        precise_nifty = bool(use_completed and self._canonical_key(cache_key) and self._nifty_underlying(sym_norm,contract))
+        if precise_nifty:
+            from completed_cache import missing_confirmation_window
+            plan=missing_confirmation_window(prev_entry[1] if prev_entry else [],now_dt,angel_interval,bounds_fn)
+            if not plan['seed']:
+                target_slots=plan['slots']
+                if not target_slots:
+                    # No missing confirmed slots. Do not even authenticate for a
+                    # needless broker historical request.
+                    return self._cache_meta(prev_entry[1])
+                incremental_from=plan['from'].strftime("%Y-%m-%d %H:%M")
+                to_date=plan['to'].strftime("%Y-%m-%d %H:%M")
+                targeted_gap=True
+        if not precise_nifty and prev_entry and len(prev_entry[1]) >= 20 and angel_interval != "ONE_DAY" and not one_day:
             last_candle_dt = datetime.fromtimestamp(prev_entry[1][-1]["time"], tz=IST)
             overlap_dt = last_candle_dt - timedelta(hours=2)
             enough_history=True
@@ -969,6 +957,9 @@ class AngelService:
                 incremental_from = overlap_dt.strftime("%Y-%m-%d %H:%M")
             elif targeted_from is not None:
                 incremental_from = targeted_from.strftime("%Y-%m-%d %H:%M")
+
+        if not await self.authenticate():
+            return _stale_or_unavailable("Angel One authentication failed; unable to fetch historical candles.", error_code="AUTH_FAILED")
 
         from_date = incremental_from or full_from_date
         last_reason = f"Historical candle data for {sym_norm} is unavailable."
@@ -1103,6 +1094,19 @@ class AngelService:
                     from completed_cache import completed, save, current, merge_series, save_series
                     incoming=completed(parsed,datetime.fromtimestamp(requested_at,IST),angel_interval,bounds_fn)
                     old=self._completed_candles.get(cache_key)
+                    if precise_nifty:
+                        from completed_cache import candle_slot
+                        old=old or prev_entry
+                        # Ignore incidental adjacent bars returned by the broker.
+                        # Also protect confirmed rows that arrived from another
+                        # cache/aggregation path while the request was running.
+                        confirmed={candle_slot(r,angel_interval) for r in completed(
+                            old[1] if old else [],datetime.fromtimestamp(requested_at,IST),angel_interval,bounds_fn)
+                            if 'websocket' not in r.get('provenance','')}
+                        incoming=[r for r in incoming if candle_slot(r,angel_interval) not in confirmed
+                                  and (not targeted_gap or candle_slot(r,angel_interval) in target_slots)]
+                        if targeted_gap and not incoming:
+                            return _stale_or_unavailable('No new requested confirmed candles returned; retaining cached history.', 'COMPLETED_BAR_PENDING')
                     candles=merge_series(old[1] if old else [],incoming,angel_interval)
                     if not candles: return _stale_or_unavailable('No completed broker candles', 'COMPLETED_BAR_PENDING')
                     snapshot = (requested_at,candles)

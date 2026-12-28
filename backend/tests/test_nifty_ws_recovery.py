@@ -143,3 +143,89 @@ def test_nifty_premarket_warmup_honors_calendar_and_mcx_window():
     sunday=monday-timedelta(days=1)
     assert not _nse_history_backfill_window(sunday,get_session_bounds(sunday))
     assert not _nse_history_backfill_window(monday,None)  # holidays/calendar unavailable
+
+
+def test_precise_gap_planner_targets_disjoint_gaps_one_at_a_time_and_low_coverage():
+    from completed_cache import missing_confirmation_window
+    now=datetime(2026,11,30,14,15,5,tzinfo=IST)
+    rows=raw_frames(now-timedelta(seconds=2))['15m']
+    # Split two gaps by confirmed rows; use only 60/200 valid slots.
+    sparse=rows[60:120]
+    plan=missing_confirmation_window(sparse,now,'FIFTEEN_MINUTE',get_session_bounds)
+    assert not plan['seed']
+    assert plan['slots']=={r['time'] for r in rows[:60]}
+    assert not plan['slots'].intersection(r['time'] for r in sparse)
+    first=missing_confirmation_window(sparse+rows[:60],now,'FIFTEEN_MINUTE',get_session_bounds)
+    assert first['slots']=={r['time'] for r in rows[120:]}
+    ws=[{**r,'provenance':'aggregated_websocket'} for r in rows]
+    observed=missing_confirmation_window(ws,now,'FIFTEEN_MINUTE',get_session_bounds)
+    assert not observed['seed'] and len(observed['slots'])==200
+    assert missing_confirmation_window([],now,'FIFTEEN_MINUTE',get_session_bounds)['seed']
+    assert missing_confirmation_window(rows,now,'FIFTEEN_MINUTE',get_session_bounds)['slots']==set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('empty',[False,True])
+async def test_precise_gap_fetch_never_overwrites_confirmed_or_expands_empty(monkeypatch,empty):
+    import angel_service as mod
+    import completed_cache
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    svc=AngelService()
+    monkeypatch.setattr(svc,'is_configured',lambda: True)
+    svc._jwt_token='test-only'
+    svc.stream.enabled=False
+    monkeypatch.setattr(svc,'authenticate',AsyncMock(return_value=True))
+    monkeypatch.setattr(completed_cache,'save_series',AsyncMock())
+    now=datetime(2026,11,30,14,15,5,tzinfo=IST)
+    class Frozen(datetime):
+        @classmethod
+        def now(cls,tz=None): return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(mod,'datetime',Frozen)
+    rows=raw_frames(now-timedelta(seconds=2))['1m']
+    key=svc._market_keys('NIFTY')['1m']
+    # First gap is one absent slot, then confirmed slot, then another gap.
+    original=[r for i,r in enumerate(rows) if i not in (194,196)]
+    svc._completed_candles[key]=(now.timestamp(),original)
+    class FakeResponse:
+        status_code=200
+        headers={'content-type':'application/json'}
+        def json(self):
+            # Deliberately include the confirmed neighbor and the second gap
+            # even though they are not part of the requested run.
+            data=[] if empty else [[datetime.fromtimestamp(rows[i]['time'],IST).isoformat(),
+                      110,111,109,110,20] for i in (194,195,196)]
+            return {'status':True,'data':data}
+    post=AsyncMock(return_value=FakeResponse())
+    monkeypatch.setattr(svc,'_broker_post',post)
+    result=await svc._fetch_candles_singleflight('NIFTY',{'exchange':'NSE','token':'99926000'},'1m','ONE_MINUTE','5d',key,None)
+    assert post.await_count==1
+    payload=post.call_args.kwargs['json']
+    assert payload['fromdate']==datetime.fromtimestamp(rows[194]['time'],IST).strftime('%Y-%m-%d %H:%M')
+    assert payload['todate']==datetime.fromtimestamp(rows[195]['time'],IST).strftime('%Y-%m-%d %H:%M')
+    indexed={r['time']:r for r in svc._completed_candles[key][1]}
+    assert indexed[rows[195]['time']]==rows[195]
+    assert rows[196]['time'] not in indexed
+    if empty:
+        assert result['error_code']=='EMPTY_CANDLES'
+        assert rows[194]['time'] not in indexed
+    else:
+        assert indexed[rows[194]['time']]['close']==110
+
+
+@pytest.mark.asyncio
+async def test_nifty_checkpoint_preserves_confirmed_cross_worker_candles(monkeypatch):
+    from contextlib import asynccontextmanager
+    from completed_cache import save_series
+    import mcx_storage
+    now=datetime(2026,11,30,14,15,5,tzinfo=IST)
+    rows=raw_frames(now-timedelta(seconds=2))['1m'][-2:]
+    observed={**rows[1],'provenance':'websocket_observed'}
+    state={'rows':[rows[0],observed],'fetched':now.timestamp()}
+    @asynccontextmanager
+    async def edit(key,default):
+        yield state
+    monkeypatch.setattr(mcx_storage,'edit',edit)
+    newer=[{**r,'open':110.,'high':111.,'low':109.,'close':110.} for r in rows]
+    key=AngelService()._market_keys('NIFTY')['1m']
+    await save_series(key,newer,now.timestamp()+10,'ONE_MINUTE')
+    assert state['rows']==[rows[0],newer[1]]

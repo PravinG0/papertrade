@@ -148,6 +148,56 @@ def merge_series(existing, incoming, interval):
         if k not in out or rank(row)>=rank(out[k]): out[k]=row.copy()
     return [out[k] for k in sorted(out)][-FRAME_LIMITS.get(interval,8000):]
 
+def candle_slot(row, interval):
+    """Use exchange-local date for daily rows, integer start for intraday."""
+    return datetime.fromtimestamp(row['time'], IST).date() if interval == 'ONE_DAY' else row['time']
+
+
+def missing_confirmation_window(rows, now, interval, bounds):
+    """Return a single contiguous missing/unconfirmed run in the required 200 slots.
+
+    'seed' is true only when no internally valid completed evidence exists.
+    Valid WS observations count as existing history, not as REST confirmation.
+    Never combine disjoint gaps across a confirmed slot into one broad request.
+    The enclosing caller may query up to the end of the last requested candle;
+    returned bars must still be filtered to the exact slot keys.
+    """
+    from quant_engine import candle_diagnostics, expected_starts
+    frame=next((f for f,i in FRAME_INTERVALS.items() if i==interval),None)
+    if frame is None:
+        raise ValueError('Unsupported canonical interval')
+    acceptable=(None,'rest','broker_history','aggregated_rest','websocket_observed','aggregated_websocket')
+    rows=[r for r in rows if isinstance(r,dict) and r.get('provenance') in acceptable]
+    valid=completed(rows,now,interval,bounds)
+    cutoff=now-timedelta(seconds=2)
+    expected=expected_starts(cutoff,frame,bounds,200)
+    # Preserve the old bounded seed behavior only for a completely empty valid
+    # cache; otherwise diagnose the exact missing or WS-unconfirmed slots.
+    if not valid:
+        return {'seed':True,'slots':set(),'from':None,'to':None}
+    confirmed=[r for r in rows if 'websocket' not in r.get('provenance','')]
+    # completed() excludes malformed, off-grid, incomplete or future bars.
+    valid_confirmed={candle_slot(r,interval) for r in valid if 'websocket' not in r.get('provenance','')}
+    diag=candle_diagnostics(confirmed,cutoff,frame,bounds)
+    missing=set(diag['missing_keys']) | (set(expected)-valid_confirmed)
+    run=[]
+    for slot in expected:
+        if slot in missing:
+            run.append(slot)
+        elif run:
+            break
+    if not run:
+        return {'seed':False,'slots':set(),'from':None,'to':None}
+    def start(slot):
+        if interval == 'ONE_DAY':
+            return datetime.combine(slot,bounds(slot)[0],IST)
+        return datetime.fromtimestamp(slot,IST)
+    first,last=start(run[0]),start(run[-1])
+    session_end=datetime.combine(last.date(),bounds(last.date())[1],IST)
+    end=session_end if interval == 'ONE_DAY' else min(last+timedelta(minutes=MINUTES[interval]),session_end)
+    return {'seed':False,'slots':set(run),'from':first,'to':min(end,now)}
+
+
 def series_storage_key(key):
     # app_kv.key is VARCHAR(64); raw MCX contract keys can exceed that length.
     return 'market-candles-v623:'+hashlib.sha256(key.encode()).hexdigest()[:40]
@@ -161,6 +211,16 @@ async def save_series(key,rows,fetched,interval,broker_fetched=None):
     from mcx_storage import edit
     async with edit(series_storage_key(key),dict) as data:
         data['series_key']=key
-        data['rows']=merge_series(data.get('rows',[]),rows,interval)
+        existing=data.get('rows',[])
+        from config import INDEX_CONFIG, get_session_bounds
+        nifty=INDEX_CONFIG['NIFTY']
+        if key.startswith(f"{nifty['exchange']}_{nifty['token']}_"):
+            # Never let a delayed checkpoint overwrite valid confirmed history
+            # already committed by another worker. A broker row may still
+            # replace an observed WebSocket candle in the same slot.
+            valid=completed(existing,datetime.fromtimestamp(data.get('fetched') or fetched,IST),interval,get_session_bounds)
+            confirmed={candle_slot(r,interval) for r in valid if 'websocket' not in r.get('provenance','')}
+            rows=[r for r in rows if candle_slot(r,interval) not in confirmed]
+        data['rows']=merge_series(existing,rows,interval)
         data['fetched']=max(fetched,data.get('fetched',0))
         if broker_fetched is not None: data['broker_fetched']=max(broker_fetched,data.get('broker_fetched',0))
