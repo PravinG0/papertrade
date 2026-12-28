@@ -10,7 +10,7 @@ import logging
 import math
 import uuid
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from collections import Counter
 from adaptive_memory import number, parse_time, prompt_with_memory
 from mcx_market import (IST, configured_mcx_bounds, historical_mcx_bounds, select_contracts,
@@ -310,6 +310,82 @@ def configured_exact_mapping(future, expiry):
         return False
 
 
+def _calendar_window_verified(now):
+    from config import settings
+    try:
+        return date.fromisoformat(settings.MCX_SESSION_VALID_FROM)<=now.astimezone(IST).date()<=date.fromisoformat(settings.MCX_SESSION_VALID_UNTIL)
+    except (ValueError,TypeError):
+        return False
+
+
+def _expiry_day_or_later(cfg, now):
+    """Entries are disabled from the option expiry date, not the FUT expiry."""
+    try:
+        return date.fromisoformat(cfg.get('expiry') or '')<=now.astimezone(IST).date()
+    except (ValueError,TypeError):
+        return False
+
+
+def _rollover_identity(cfg):
+    return (cfg.get('generation'),cfg.get('future'),cfg.get('expiry'))
+
+
+def _explicit_rollover_candidate(contracts, cfg, now):
+    """Nearest real unexpired option series AND explicit verified mapping.
+    Never infer or skip a missing nearer mapping to a farther configured pair.
+    """
+    today=now.astimezone(IST).date().isoformat()
+    if not configured_exact_mapping(cfg.get('future'),cfg.get('expiry')):
+        raise ValueError('MCX rollover waiting: previous selected pair is not operator-verified.')
+    valid=[c for c in contracts if c.name=='CRUDEOIL' and c.exchange=='MCX']
+    options=[c for c in valid if c.option_type in ('CE','PE') and c.expiry>today]
+    if not options:
+        raise ValueError('MCX rollover waiting: next option series unavailable in today’s contract master.')
+    expiry=min(c.expiry for c in options)
+    pair=next((p for p in verified_mapping_pairs() if p['expiry']==expiry),None)
+    if not pair or not configured_exact_mapping(pair['future'],expiry):
+        raise ValueError(f'MCX rollover waiting: no operator-verified exact futures mapping for next option expiry {expiry}.')
+    futures=[c for c in valid if c.option_type=='FUT' and c.expiry>=expiry]
+    matches=[c for c in futures if c.symbol==pair['future']]
+    if len(matches)!=1:
+        raise ValueError('MCX rollover waiting: mapped future missing, expired or ambiguous in today’s contract master.')
+    fut=matches[0]
+    nearest=min(c.expiry for c in futures)
+    # Validate the operator-provided exact mapping against live listed months,
+    # never use the nearest expiry as permission to infer an unverified pair.
+    if fut.expiry<=expiry or fut.expiry!=nearest or fut.expiry<=today:
+        raise ValueError('MCX rollover waiting: mapped future does not match the next option series.')
+    series=[c for c in options if c.expiry==expiry]
+    if (fut.lot_size!=100 or not math.isfinite(fut.tick_size) or fut.tick_size<=0
+            or {c.option_type for c in series} != {'CE','PE'}
+            or any(c.lot_size!=fut.lot_size or not math.isfinite(c.tick_size) or c.tick_size<=0 or c.strike<=0 for c in series)):
+        raise ValueError('MCX rollover waiting: actual standard CRUDEOIL lots, ticks or listed option sides are not verified.')
+    return {'future':fut.symbol,'expiry':expiry,'future_expiry':fut.expiry,'lot_size':fut.lot_size}
+
+
+async def _rollover_preflight(cfg, now):
+    """Fetch only when due for rollover; no debate, quote, broker order or fill."""
+    from angel_service import angel_service as service
+    from scrip_master import scrip_master
+    if not mcx_operator_ready() or not session_active(now) or near_close(now):
+        raise ValueError('MCX rollover waiting: operator verification or active calendar entry window unavailable.')
+    # ensure_loaded can return a stale fallback. That is insufficient to roll.
+    if not await asyncio.wait_for(service.ensure_contracts(),timeout=15) or getattr(scrip_master,'_loaded_on',None)!=now.astimezone(IST).date():
+        raise ValueError('MCX rollover waiting: current-day Angel One contract master unavailable.')
+    return _explicit_rollover_candidate(scrip_master.mcx_contracts(),cfg,now)
+
+
+def _rollover_hold_reason(data, cfg, now):
+    if data.get('positions') or data.get('pending_orders') or data.get('pending_position'):
+        return 'MCX rollover waiting: resolve any open or pending paper position first.'
+    if not small_mcx_active(data) or cfg.get('lots')!=1 or not 1<=int(cfg.get('max_trades') or 0)<=MCX_SMALL_DAILY_ENTRIES:
+        return 'MCX rollover waiting: valid ₹5,000 paper profile and one-lot risk settings required.'
+    if not mcx_operator_ready() or not session_active(now) or near_close(now):
+        return 'MCX rollover waiting: operator verification or active calendar entry window unavailable.'
+    return None
+
+
+
 def default_config():
     return {'enabled':False,'auto_execute':False,'interval':10,'lots':1,'max_trades':5,'future':None,'expiry':None,
         'generation':uuid.uuid4().hex,'next_run':None,'lease_until':None,'last_error':None}
@@ -320,7 +396,12 @@ async def status(uid):
     data=await read(ledger_key(uid,'paper'),_empty_mcx_ledger)
     cfg=data.get('ai_config') or {**default_config(),'generation':'not-configured'}
     history=data.get('debates',[])
-    return {**cfg,'execution_available':bool(mcx_operator_ready() and small_mcx_active(data) and configured_exact_mapping(cfg.get('future'),cfg.get('expiry'))),
+    now=datetime.now(IST)
+    calendar_valid=_calendar_window_verified(now)
+    wait=cfg.get('rollover_wait_reason')
+    if cfg.get('enabled') and not calendar_valid:
+        wait='MCX scheduling waiting: verified calendar validity ended or has not started.'
+    return {**cfg,'rollover_wait_reason':wait,'calendar_valid':calendar_valid,'execution_available':bool(calendar_valid and not _expiry_day_or_later(cfg,now) and mcx_operator_ready() and small_mcx_active(data) and configured_exact_mapping(cfg.get('future'),cfg.get('expiry'))),
         'wallet_profile':data.get('wallet_profile'), 'operator_verification':mcx_operator_ready(),
         'verified_mapping_pairs':verified_mapping_pairs() if mcx_operator_ready() else [],
         'open_position_count':len(data.get('positions',[])), 'closed_trade_count':len(data.get('trades',[])),
@@ -363,21 +444,62 @@ async def configure(uid, payload):
             if cfg['lots']!=1: raise ValueError('MCX ₹5,000 profile requires exactly one broker lot.')
             if not 1<=cfg['max_trades']<=MCX_SMALL_DAILY_ENTRIES:
                 raise ValueError('MCX ₹5,000 profile maximum three actual entries per day.')
+        if cfg['auto_execute'] and not _calendar_window_verified(datetime.now(IST)):
+            raise ValueError('MCX automatic execution waits for the operator-verified calendar validity window.')
+        if cfg['auto_execute'] and _expiry_day_or_later(cfg,datetime.now(IST)):
+            raise ValueError('MCX automatic execution requires an option series after today; expiry-day entries are disabled.')
         if cfg['auto_execute'] and (not cfg['enabled'] or not configured_exact_mapping(cfg['future'],cfg['expiry'])):
             raise ValueError('MCX automatic execution requires enabled scheduling and exact operator-verified future/expiry mapping.')
-        cfg.update(generation=uuid.uuid4().hex,next_run=datetime.now(IST).isoformat(),last_error=None)
+        cfg.update(generation=uuid.uuid4().hex,next_run=datetime.now(IST).isoformat(),last_error=None,rollover_wait_reason=None)
         # Keep an in-flight lease; its generation will no longer authorize a fill.
     return await status(uid)
 
 
 async def claim(uid, scheduled):
     now=datetime.now(IST)
-    async with edit(ledger_key(uid,'paper'),_empty_mcx_ledger) as data:
+    key=ledger_key(uid,'paper')
+    candidate=None; preflight_identity=None; wait_reason=None
+    if scheduled:
+        snapshot=await read(key,_empty_mcx_ledger)
+        old=snapshot.get('ai_config') or {}
+        lease=parse_time(old.get('lease_until')); due=parse_time(old.get('next_run'))
+        if (old.get('enabled') and session_active(now) and not (lease and lease>now)
+                and not (due and due>now) and _expiry_day_or_later(old,now)):
+            preflight_identity=_rollover_identity(old)
+            wait_reason=_rollover_hold_reason(snapshot,old,now)
+            if not wait_reason:
+                try:
+                    candidate=await _rollover_preflight(old,now)
+                except (ValueError,TypeError,RuntimeError,asyncio.TimeoutError) as exc:
+                    wait_reason=str(exc) if isinstance(exc,ValueError) else 'MCX rollover waiting: contract-master verification unavailable.'
+    # Contract-master requests are outside the DB lock; all state is rechecked
+    # atomically against the captured generation before a rollover/lease.
+    now=datetime.now(IST)
+    async with edit(key,_empty_mcx_ledger) as data:
         cfg=data.setdefault('ai_config',default_config())
         lease=parse_time(cfg.get('lease_until'))
         if lease and lease>now: return None
         due=parse_time(cfg.get('next_run'))
         if scheduled and (not cfg['enabled'] or not session_active(now) or (due and due>now)): return None
+        if scheduled and _expiry_day_or_later(cfg,now):
+            reason=_rollover_hold_reason(data,cfg,now)
+            if not reason and _rollover_identity(cfg)!=preflight_identity:
+                reason='MCX rollover waiting: scheduled selection changed; verify the updated pair at the next run.'
+            if not reason:
+                reason=wait_reason
+            if not reason and not candidate:
+                reason='MCX rollover waiting: next verified option/future pair unavailable.'
+            if not reason:
+                if candidate['expiry']<=now.date().isoformat() or not configured_exact_mapping(candidate['future'],candidate['expiry']):
+                    reason='MCX rollover waiting: verified mapping or option expiry changed before wallet lock.'
+            if reason:
+                cfg.update(rollover_wait_reason=reason,last_error=reason,
+                    next_run=(now+timedelta(minutes=cfg['interval'])).isoformat())
+                return None
+            previous={'future':cfg['future'],'expiry':cfg['expiry']}
+            cfg.update(future=candidate['future'],expiry=candidate['expiry'],generation=uuid.uuid4().hex,
+                last_rollover={'from':previous,'to':candidate,'timestamp':now.isoformat()},
+                rollover_wait_reason=None,last_error=None)
         token=uuid.uuid4().hex
         cfg.update(lease_until=(now+timedelta(minutes=5)).isoformat(),lease_token=token)
         if scheduled: cfg['next_run']=(now+timedelta(minutes=cfg['interval'],seconds=90)).isoformat()
@@ -403,7 +525,7 @@ async def execution_candidate(result,lots):
     if not any(o.get('symbol')==c.symbol and o.get('token')==c.token for o in result['market_snapshot']['options']): raise ValueError('Option was not in observed debate snapshot')
     if c.expiry<=now.date().isoformat(): raise ValueError('MCX expiry-day auto-entry disabled')
     fut=next((f for f in contracts if f.symbol==result['future'] and f.option_type=='FUT'),None)
-    if not fut: raise ValueError('Exact futures contract unavailable')
+    if not fut or fut.expiry<=now.date().isoformat() or fut.expiry<c.expiry: raise ValueError('Exact unexpired futures contract unavailable')
     snapshot=result['market_snapshot']
     if snapshot.get('candle_provenance')=='mixed_observed_websocket':
         quality=snapshot.get('data_quality') or {}
@@ -449,7 +571,9 @@ async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
         timings={}
         started=time.monotonic()
         with debate_context(timings):
-            result=await asyncio.wait_for(build_debate(uid,future or cfg['future'],expiry or cfg['expiry']),DEBATE_TIMEOUT_SECONDS)
+            selected_future=cfg['future'] if scheduled else future or cfg['future']
+            selected_expiry=cfg['expiry'] if scheduled else expiry or cfg['expiry']
+            result=await asyncio.wait_for(build_debate(uid,selected_future,selected_expiry),DEBATE_TIMEOUT_SECONDS)
         result['timings']={**timings,'analysis_total_sec':round(time.monotonic()-started,3)}
         result['execution']={'status':'NOT_EXECUTED'}
         if is_analysis_only(result.get('market_snapshot', {})):
@@ -477,6 +601,9 @@ async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
                     def auto_guard(data):
                         now=datetime.now(IST)
                         if not small_mcx_active(data): raise ValueError('MCX automatic execution requires activated ₹5,000 paper wallet.')
+                        live=data.get('ai_config') or {}
+                        if (result['future'],result['expiry'])!=(live.get('future'),live.get('expiry')) or _expiry_day_or_later(live,now):
+                            raise ValueError('MCX configured pair changed or option series reached expiry day.')
                         if not mcx_operator_ready() or not configured_exact_mapping(result['future'],result['expiry']):
                             raise ValueError('MCX commodity verification or exact configured mapping missing.')
                         stamps=[parse_time(validation.get(k)) for k in ('quote_exchange_timestamp','futures_exchange_timestamp')]

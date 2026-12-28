@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import api from '../api';
+import { todayIST } from '../utils/tradeDates';
 import { usePageVisible, mcxPollInterval } from '../utils/pollingPolicy';
 
 const dateLabel = (t) =>
@@ -554,7 +555,8 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false, res
 
   const profileActive = status?.wallet_profile?.id === 'small_capital_5000';
   const exactMapping = (status?.verified_mapping_pairs || []).some(p => p.future === future && p.expiry === expiry);
-  const canAuto = Boolean(profileActive && status?.operator_verification && exactMapping);
+  const expiryEligible = Boolean(expiry && expiry > todayIST());
+  const canAuto = Boolean(profileActive && status?.operator_verification && status?.calendar_valid !== false && exactMapping && expiryEligible);
   const leaseActive = status?.lease_until && new Date(status.lease_until).getTime() > Date.now();
   const canReset = Boolean(status && !profileActive && !status.enabled && !status.auto_execute &&
     !leaseActive && status.open_position_count === 0 && !resetBlocked && resetConfirmed);
@@ -640,7 +642,7 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false, res
             </button>
           </div>
         )}
-        {profileActive && !canAuto && <p className="text-amber-800 text-xs">Auto-execution blocked until the exact selected future/expiry mapping, commodity specifications, calendar and paper-only operator verification are available.</p>}
+        {profileActive && !canAuto && <p className="text-amber-800 text-xs">Auto-execution blocked until the selected future and unexpired option series are exactly mapped, commodity specifications and calendar are verified, and paper-only operator verification is available.</p>}
       </section>
 
       {/* Auto-Debate Control Strip (matches NIFTY 50) */}
@@ -715,7 +717,7 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false, res
             {status?.enabled && (
               <button
                 type="button"
-                disabled={busy || !future || !expiry}
+                disabled={busy || !future || !expiry || (auto && !canAuto)}
                 onClick={() => configure(true)}
                 className="px-3 py-1.5 rounded-lg bg-cyan-700 text-white text-xs font-semibold disabled:opacity-50"
               >
@@ -735,6 +737,13 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false, res
           </div>
         </div>
 
+        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
+          <p className="font-semibold">Scheduled MCX expiry rollover</p>
+          <p>On the selected option expiry day, the scheduler rolls to the next exact operator-verified listed option/future pair if available. Manual selections stay unchanged; paper-wallet risk limits remain in force.</p>
+          {status?.last_rollover && <p className="text-emerald-700">Last rollover: {status.last_rollover.from?.future} / {status.last_rollover.from?.expiry} → {status.last_rollover.to?.future} / {status.last_rollover.to?.expiry} · {dateLabel(status.last_rollover.timestamp)}</p>}
+          {status?.rollover_wait_reason && <p role="alert" className="text-amber-800 font-semibold">{status.rollover_wait_reason} Your schedule preference is retained; no trade is forced.</p>}
+          {status?.last_rollover && status?.enabled && (future !== status.future || expiry !== status.expiry) && <p className="text-amber-800">The scheduled pair has changed. Select it in the contract controls before updating the schedule; manual selection is independent.</p>}
+        </div>
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
           <span>
             Contract: <strong className="text-ink">{status?.future || future || '—'}</strong> · Expiry:{' '}
