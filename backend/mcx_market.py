@@ -26,10 +26,23 @@ def mcx_session_bounds(now, *, opening='09:00', closing='23:55', valid_until='20
     st, et = time.fromisoformat(opening), time.fromisoformat(closing)
     if st >= et:
         raise ValueError('Invalid MCX session bounds')
-    # MCX/TRD/719/2026 (22 Dec 2026); preserve operator overrides and the
-    # fail-closed verified season window. No unannounced Muhurat session assumed.
+    # Official MCX Trading Holidays table (2026), current 2027 holiday
+    # circular MCX/TRD/719/2026 (22 Dec 2026). Apply published closures to
+    # historical as well as current verified session windows, never infer
+    # a Muhurat interval. Explicit operator special sessions supersede the
+    # built-in exceptions; explicit operator closures still take precedence.
+    # https://www.mcxindia.com/market-operations/trading-surveillance/trading-holidays
     closed = parse_holidays(holidays)
     special = parse_special_sessions(special_sessions)
+    if day.year == 2026 and day not in special:
+        closed |= parse_holidays('2026-01-26,2026-04-03,2026-10-02,2026-12-25')
+        if day == date(2026, 1, 1):
+            et = min(et, time(17, 0))
+        elif day in parse_holidays('2026-03-03,2026-03-26,2026-03-31,2026-04-14,2026-05-01,'
+                                  '2026-05-28,2026-06-26,2026-09-14,2026-10-20,2026-11-10,2026-11-24'):
+            st = max(st, time(17, 0))
+        if st >= et:
+            return None
     if day.year == 2027 and day not in special:
         closed |= parse_holidays('2027-01-26,2027-03-26,2027-10-29')
         if day == date(2027, 1, 1):
