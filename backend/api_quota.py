@@ -11,7 +11,8 @@ from email.utils import parsedate_to_datetime
 # Conservative local ceilings, not claims of broker entitlements.
 BROKER_LIMITS = {'auth': ((1, 1), (60, 12), (3600, 120)),
                  'quote': ((1, 1), (60, 55), (3600, 3300)),
-                 'historical': ((1, 2), (60, 120), (3600, 4000))}
+                 # SmartAPI published getCandleData limits: 2/s, 40/min, 2000/hour.
+                 'historical': ((1, 2), (60, 40), (3600, 2000))}
 
 class QuotaExceeded(RuntimeError):
     pass
