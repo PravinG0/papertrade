@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 from pathlib import Path
@@ -231,12 +231,21 @@ def _warmup_exchange_open(now: datetime, bounds) -> bool:
     return bool(bounds and bounds[0] <= now.time() < bounds[1])
 
 
+def _nse_history_backfill_window(now: datetime, bounds) -> bool:
+    """NIFTY only: warm completed history in the thirty minutes before open."""
+    if not bounds:
+        return False
+    start=datetime.combine(now.date(),bounds[0],tzinfo=now.tzinfo)
+    end=datetime.combine(now.date(),bounds[1],tzinfo=now.tzinfo)
+    return start-timedelta(minutes=30) <= now < end
+
+
 async def _historical_warmup_loop():
     await asyncio.sleep(8.0)
     restored = False
     while True:
         now = datetime.now(ZoneInfo('Asia/Kolkata'))
-        nse_open = _warmup_exchange_open(now, get_session_bounds(now))
+        nse_open = _nse_history_backfill_window(now, get_session_bounds(now))
         mcx_open = settings.MCX_RESEARCH_ENABLED and _warmup_exchange_open(now, configured_mcx_bounds(now))
         try:
             if settings.CLOUD_PRODUCTION and angel_service.is_configured():

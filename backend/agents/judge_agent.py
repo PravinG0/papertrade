@@ -143,6 +143,8 @@ class JudgeAgent:
         from small_capital import core_ready
         if getattr(snapshot, "data_quality", {}).get('analysis_only') and (snapshot.symbol != "NIFTY" or not core_ready(snapshot.model_dump())):
             user_prompt += "\nANALYSIS ONLY. For RECORDED_TEST, spot is the recorded candle close, not a current price; discuss historical evidence only. Do not invent unavailable indicators or treat missing evidence as confirmation. No executable trade. Judge must return NO_TRADE. Quality: " + json.dumps(snapshot.data_quality, default=str, separators=(",", ":"))
+        if getattr(snapshot, "data_quality", {}).get("websocket_research_only"):
+            user_prompt += "\nObserved WebSocket candles are valid research evidence, but not REST-confirmed: return NO_TRADE with a directional research_direction and clear reasoning; do not propose an executable contract."
         user_prompt += "\nObserved affordable one-lot contracts (no invented prices): " + json.dumps(snapshot.affordable_contracts, separators=(",", ":"))
         user_prompt += f"\nSession open: {snapshot.day_open}; session price reference: {snapshot.session_reference}. If not VWAP, do not call it true VWAP."
 

@@ -918,7 +918,31 @@ class AngelService:
         prev_entry = self._completed_candles.get(cache_key) if use_completed else None
         prev_entry = prev_entry or self._last_valid_candles.get(cache_key)
         incremental_from: Optional[str] = None
-        if prev_entry and len(prev_entry[1]) >= 20 and angel_interval != "ONE_DAY" and not one_day:
+        targeted_gap = False
+        if use_completed and self._canonical_key(cache_key) and self._nifty_underlying(sym_norm,contract) and prev_entry:
+            from quant_engine import candle_diagnostics
+            from completed_cache import FRAME_INTERVALS, MINUTES
+            frame=next((f for f,i in FRAME_INTERVALS.items() if i==angel_interval),None)
+            confirmed=[r for r in prev_entry[1] if 'websocket' not in r.get('provenance','')]
+            if frame and len(confirmed)>=50:
+                diag=candle_diagnostics(confirmed,now_dt-timedelta(seconds=2),frame,bounds_fn)
+                missing=diag.get('missing_keys') or []
+                if missing and diag['coverage']>=int(.85*diag['expected']):
+                    def gap_start(value):
+                        if angel_interval=='ONE_DAY':
+                            span=bounds_fn(value)
+                            return datetime.combine(value,span[0],IST)
+                        return datetime.fromtimestamp(value,IST)
+                    first,last=gap_start(missing[0]),gap_start(missing[-1])
+                    incremental_from=first.strftime("%Y-%m-%d %H:%M")
+                    if angel_interval=='ONE_DAY':
+                        last_bound=bounds_fn(last.date())[1]
+                        gap_end=datetime.combine(last.date(),last_bound,IST)
+                    else:
+                        gap_end=last+timedelta(minutes=MINUTES[angel_interval])
+                    to_date=min(now_dt,gap_end).strftime("%Y-%m-%d %H:%M")
+                    targeted_gap=True
+        if not targeted_gap and prev_entry and len(prev_entry[1]) >= 20 and angel_interval != "ONE_DAY" and not one_day:
             last_candle_dt = datetime.fromtimestamp(prev_entry[1][-1]["time"], tz=IST)
             overlap_dt = last_candle_dt - timedelta(hours=2)
             enough_history=True
@@ -1043,7 +1067,17 @@ class AngelService:
                             continue
                         break
 
-                    if err_code in ("AB1004", "AB1010", "AG8004") or "rate" in err_msg.lower() or "exceed" in err_msg.lower():
+                    nifty_throttle = self._nifty_underlying(sym_norm,contract) and (
+                        err_code == "AB1021" or "too many request" in msg_lower)
+                    if err_code in ("AB1004", "AB1010", "AG8004") or "rate" in msg_lower or "exceed" in msg_lower or nifty_throttle:
+                        if self._nifty_underlying(sym_norm,contract):
+                            self._historical_rejections+=1
+                            delay=max(self._parse_retry_after(resp, default_sec=15.0),
+                                      min(300.,15.*2**min(self._historical_rejections-1,5))+random.uniform(0,.5))
+                            self._candle_cooldown_until=max(self._candle_cooldown_until,time.time()+delay)
+                            last_code='RATE_LIMIT_COOLDOWN'
+                            self._last_candle_error=last_reason
+                            break
                         self._candle_cooldown_until = max(self._candle_cooldown_until, time.time() + 10.0)
                         if attempt < max_attempts - 1:
                             await asyncio.sleep((0.5 * (2 ** attempt)) + random.uniform(0.05, 0.25))
@@ -1052,7 +1086,7 @@ class AngelService:
 
                 parsed = self._parse_and_validate_candles(data.get("data"), one_day=one_day, angel_interval=angel_interval)
                 if parsed: self._historical_rejections=0
-                if not parsed and incremental_from is not None:
+                if not parsed and incremental_from is not None and not targeted_gap:
                     # Incremental tail returned empty; fall back to full range once
                     incremental_from = None
                     from_date = full_from_date
@@ -1790,7 +1824,7 @@ class AngelService:
                         self._series_broker_fetched[key]=entry.get('broker_fetched',entry['fetched']) if entry else 0
                         self._series_restored.add(key)
                     except Exception: logger.warning('Historical series restore failed')
-            allow_stream=settings.WS_CANDLE_ANALYSIS_ENABLED and not any((settings.V6_AUTO_EXECUTION_ENABLED,settings.MCX_AUTO_EXECUTION_ENABLED,settings.NSE_SHADOW_ENABLED,settings.MCX_SHADOW_ENABLED))
+            allow_stream=self._allows_observed_analysis(symbol,contract)
             def update(f, incoming):
                 key=keys[f]; old=self._completed_candles.get(key,(0,[]))
                 rows=merge_series(old[1],completed(incoming,now,FRAME_INTERVALS[f],bounds),FRAME_INTERVALS[f])
@@ -1825,9 +1859,21 @@ class AngelService:
             for _,key,_ in pending:
                 self._series_saving.discard(key)
 
-    def _analysis_rows(self,symbol,contract=None):
+    @staticmethod
+    def _nifty_underlying(symbol,contract=None):
+        return contract is None and str(symbol).upper() == 'NIFTY'
+
+    def _allows_observed_analysis(self,symbol,contract=None):
+        # NIFTY observed bars never authorize execution, irrespective of whether
+        # automatic execution capability exists. MCX retains its existing policy.
+        return bool(settings.WS_CANDLE_ANALYSIS_ENABLED and (
+            self._nifty_underlying(symbol,contract) or not any((
+                settings.V6_AUTO_EXECUTION_ENABLED,settings.MCX_AUTO_EXECUTION_ENABLED,
+                settings.NSE_SHADOW_ENABLED,settings.MCX_SHADOW_ENABLED))))
+
+    def _analysis_rows(self,symbol,contract=None,*,execution_only=False):
         rows=self._market_rows(symbol,contract)
-        if not settings.WS_CANDLE_ANALYSIS_ENABLED or any((settings.V6_AUTO_EXECUTION_ENABLED,settings.MCX_AUTO_EXECUTION_ENABLED,settings.NSE_SHADOW_ENABLED,settings.MCX_SHADOW_ENABLED)):
+        if not self._allows_observed_analysis(symbol,contract) or (execution_only and self._nifty_underlying(symbol,contract)):
             rows={f:[r for r in bars if 'websocket' not in r.get('provenance','')] for f,bars in rows.items()}
         return rows
 
@@ -1841,20 +1887,20 @@ class AngelService:
         await self.refresh_market_cache(symbol,contract,restore=False,persist=False)
         now=datetime.now(IST)-timedelta(seconds=2)
         bounds=self._market_identity(symbol,contract)[2]
-        rows=self._analysis_rows(symbol,contract)
+        rows=self._analysis_rows(symbol,contract,execution_only=True)
         for f in rows: validated_bars(rows[f],now,f,bounds)
         # Return full raw history: callers must not aggregate from the 200-row validation slice.
         return rows
 
     def analysis_readiness(self,symbol='NIFTY',contract=None):
         from analysis_readiness import assess_analysis_frames
-        _, _, quality = assess_analysis_frames(self._analysis_rows(symbol,contract),datetime.now(IST),self._market_identity(symbol,contract)[2])
+        _, _, quality = assess_analysis_frames(self._analysis_rows(symbol,contract),datetime.now(IST),self._market_identity(symbol,contract)[2],research_only_ws=self._nifty_underlying(symbol,contract))
         return quality
 
-    def historical_readiness(self,symbol='NIFTY',contract=None):
+    def historical_readiness(self,symbol='NIFTY',contract=None,*,execution_only=False):
         from quant_engine import candle_diagnostics
         ex,tok,bounds=self._market_identity(symbol,contract)
-        keys=self._market_keys(symbol,contract); data=self._analysis_rows(symbol,contract)
+        keys=self._market_keys(symbol,contract); data=self._analysis_rows(symbol,contract,execution_only=execution_only)
         now=datetime.now(IST)-timedelta(seconds=2)
         cool=max(0,self._candle_cooldown_until-time.time()); last_err=getattr(self,'_last_candle_error',None)
         out=[]
@@ -1894,14 +1940,15 @@ class AngelService:
         from completed_cache import FRAME_SPANS, FRAME_INTERVALS
         await self.refresh_market_cache(symbol,contract)
         ex,tok,_=self._market_identity(symbol,contract); keys=self._market_keys(symbol,contract)
-        readiness_map = {r['timeframe']: r for r in self.historical_readiness(symbol, contract)}
+        readiness_map = {r['timeframe']: r for r in self.historical_readiness(symbol, contract, execution_only=True)}
         results={}
         for frame in sorted(FRAME_SPANS, key=lambda f:(0 if 0 < readiness_map[f]['missing'] <= 15 else 1, self._series_backfill_attempts.get(keys[f],0))):
             row=readiness_map[frame]
             key=keys[frame]
             if row['status']=='READY': continue
             if len(results)>=2 or time.time()<self._candle_cooldown_until: break
-            if time.time()-self._series_backfill_attempts.get(key,0)<60: continue
+            interval=180 if self._nifty_underlying(symbol,contract) else 60
+            if time.time()-self._series_backfill_attempts.get(key,0)<interval: continue
             self._series_backfill_attempts[key]=time.time()
             # Serialize warmup for this exact range with any already running request.
             task=self._candle_inflight.get(key)

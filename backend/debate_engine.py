@@ -374,7 +374,7 @@ class DebateEngine:
         frame_rows = {}
         if cache_frames is not None:
             frame_rows=cache_frames
-            selected_frames, frames, quality = require_analysis_frames(frame_rows, now, get_session_bounds)
+            selected_frames, frames, quality = require_analysis_frames(frame_rows, now, get_session_bounds,research_only_ws=(sym=="NIFTY"))
             candles=selected_frames['5m']
         elif require_live:
             from completed_cache import aggregate_candles
@@ -481,7 +481,7 @@ class DebateEngine:
                 frame_rows = await bounded(lambda: angel_service.analysis_market_frames(sym), 3, name="historical_recheck_sec")
                 observed_at = datetime.now(IST)
                 spot_fresh = bool(spot_stamp and 0 <= (observed_at-spot_stamp).total_seconds() <= 30 and selected.get('source')=='live')
-                selected_frames, frames, quality = require_analysis_frames(frame_rows, observed_at, get_session_bounds)
+                selected_frames, frames, quality = require_analysis_frames(frame_rows, observed_at, get_session_bounds,research_only_ws=(sym=="NIFTY"))
                 candles = selected_frames['5m']
                 tech = _calc_indicators(candles[-200:], spot)
                 today_candles = [c for c in candles if datetime.fromtimestamp(float(c['time']), IST).date() == observed_at.date()]
@@ -544,7 +544,7 @@ class DebateEngine:
             fii_sentiment=fii,
             global_sentiment=glob,
             data_status=candle_source,
-            candle_provenance=("mixed_observed_websocket" if any("websocket" in row.get("provenance", "") for rows in frame_rows.values() for row in rows) else "broker_history" if require_live else "unknown"),
+            candle_provenance=("mixed_observed_websocket" if any("websocket" in row.get("provenance", "") for rows in (selected_frames if cache_frames is not None else frame_rows).values() for row in rows) else "broker_history" if require_live else "unknown"),
             last_candle_ist=last_candle_ist,
             candle_count=len(candles),
             data_quality=quality, timeframes=frames, market_regime=market_regime(frames), spot_fresh=spot_fresh, session_active=session_active,

@@ -41,7 +41,8 @@ def core_ready(snapshot, now=None, bounds=None):
     frames=snapshot.get('timeframes') or {}
     if not (snapshot.get('data_status') in ('live','cached') and snapshot.get('spot_fresh') is True and snapshot.get('session_active') is True):
         return False
-    if (snapshot.get('data_quality') or {}).get('mode')=='RECORDED_TEST':
+    quality=snapshot.get('data_quality') or {}
+    if quality.get('mode')=='RECORDED_TEST' or quality.get('websocket_research_only') or snapshot.get('candle_provenance')=='mixed_observed_websocket':
         return False
     def current(frame):
         f=frames.get(frame) or {}

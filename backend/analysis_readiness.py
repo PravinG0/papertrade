@@ -5,7 +5,7 @@ eligibility. The existing strict validator is always evaluated first.
 """
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from quant_engine import FRAMES, candle_diagnostics, frame_features
+from quant_engine import FRAMES, candle_diagnostics, frame_features, nifty_ws_research_only
 
 PUBLICATION_GRACE_SECONDS = {'1m': 45, '5m': 90, '15m': 90, '1h': 120, '1d': 600}
 
@@ -35,7 +35,7 @@ def analysis_frame(rows, now, frame, bounds):
         f'coverage {strict["coverage"]}/{strict["expected"]}; indicators withheld until recovery.'))
 
 
-def assess_analysis_frames(raw, now, bounds):
+def assess_analysis_frames(raw, now, bounds, *, research_only_ws=False):
     """Return selected real bars, features, and persisted quality metadata.
 
     5m is the existing primary indicator series and must remain usable; at
@@ -44,19 +44,31 @@ def assess_analysis_frames(raw, now, bounds):
     """
     selected, features, details = {}, {}, {}
     for frame in FRAMES:
-        bars, detail = analysis_frame(raw.get(frame, []), now, frame, bounds)
+        rows=raw.get(frame, [])
+        # Prefer fully validated broker history when available. Only use observed
+        # bars for research when broker-confirmed evidence cannot cover this frame.
+        bars, detail = analysis_frame(rows, now, frame, bounds)
+        if research_only_ws and any('websocket' in r.get('provenance','') for r in rows):
+            confirmed=[r for r in rows if 'websocket' not in r.get('provenance','')]
+            strict_bars, strict_detail=analysis_frame(confirmed,now,frame,bounds)
+            if strict_detail['status']=='FULL':
+                bars,detail=strict_bars,strict_detail
+            elif any('websocket' in r.get('provenance','') for r in bars):
+                detail={**detail,'reason':f'{frame}: observed WebSocket candles are research-only until Angel One historical REST confirms them.',
+                        'websocket_research_only':True}
         selected[frame], details[frame] = bars, detail
         features[frame] = (dict(frame_features(bars), quality=detail['status']) if bars else
                            {'direction': 'UNKNOWN', 'count': 0, 'quality': 'UNAVAILABLE', 'reason': detail['reason']})
     warnings = [v['reason'] for v in details.values() if v['reason']]
     usable = bool(selected['5m'] and (selected['15m'] or selected['1h']))
+    research_only=any(v.get('websocket_research_only') for v in details.values())
     quality = 'INVALID' if not usable else ('PARTIAL' if warnings else 'FULL')
     return selected, features, {'status': quality, 'frames': details, 'warnings': warnings,
-                                'analysis_only': quality != 'FULL'}
+                                'analysis_only': quality != 'FULL', 'websocket_research_only':research_only}
 
 
-def require_analysis_frames(raw, now, bounds):
-    selected, features, quality = assess_analysis_frames(raw, now, bounds)
+def require_analysis_frames(raw, now, bounds, *, research_only_ws=False):
+    selected, features, quality = assess_analysis_frames(raw, now, bounds, research_only_ws=research_only_ws)
     if quality['status'] == 'INVALID':
         raise ValueError('Market data not ready for analysis: usable 5m and at least one of 15m/1h required. ' + ' '.join(quality['warnings']))
     return selected, features, quality
@@ -65,7 +77,8 @@ def require_analysis_frames(raw, now, bounds):
 def is_analysis_only(snapshot):
     """Legacy snapshots have no policy metadata; existing rules still apply."""
     quality = snapshot.get('data_quality') if isinstance(snapshot, dict) else getattr(snapshot, 'data_quality', None)
-    return bool(quality and (quality.get('analysis_only') or quality.get('status') != 'FULL'))
+    values=snapshot if isinstance(snapshot,dict) else {'symbol':getattr(snapshot,'symbol',None),'candle_provenance':getattr(snapshot,'candle_provenance',None),'data_quality':quality}
+    return bool(nifty_ws_research_only(values) or (quality and (quality.get('analysis_only') or quality.get('status') != 'FULL')))
 
 
 def recorded_analysis_frames(raw, now, bounds):

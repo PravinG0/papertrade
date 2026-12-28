@@ -167,7 +167,7 @@ async def test_restore_legacy_cache_without_fetch(monkeypatch):
     assert all(len(rows)>=50 for rows in (await svc.ready_market_frames('NIFTY')).values())
 
 @pytest.mark.asyncio
-async def test_stream_observations_are_merged_but_disabled_for_auto_execution(monkeypatch):
+async def test_stream_observations_research_only_even_with_auto_capability(monkeypatch):
     monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
     monkeypatch.setattr(settings,'V6_AUTO_EXECUTION_ENABLED',False)
     monkeypatch.setattr(settings,'MCX_AUTO_EXECUTION_ENABLED',False)
@@ -183,7 +183,8 @@ async def test_stream_observations_are_merged_but_disabled_for_auto_execution(mo
     await svc.refresh_market_cache('NIFTY',restore=False,persist=False)
     assert svc._analysis_rows('NIFTY')['1m']==[observed]
     monkeypatch.setattr(settings,'V6_AUTO_EXECUTION_ENABLED',True)
-    assert svc._analysis_rows('NIFTY')['1m']==[]
+    assert svc._analysis_rows('NIFTY')['1m']==[observed]
+    assert svc._analysis_rows('NIFTY',execution_only=True)['1m']==[]
     assert svc._completed_candles[keys['1m']][1]==[observed]  # stored history isn't deleted
 
 def test_mcx_future_series_do_not_mix_contracts_or_nse():
