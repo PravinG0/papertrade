@@ -5,7 +5,7 @@ Covers:
 - Indian Statutory Taxes & Regulatory Charges calculation
 - Paper Portfolio, Order Book & Trailing Stop Loss
 - Multi-leg Strategy Payoff Analyzer
-- Market Replay Simulator
+- Retired replay interface regression
 - Institutional AI Multi-Agent Quantitative Engine
 """
 
@@ -180,32 +180,16 @@ async def test_paper_engine_lifecycle():
     await engine.reset_portfolio(1000000.0)
 
 
-# ── 4. Market Replay Engine Tests ────────────────────────────────────────────
+# ── 4. Retired Replay Compatibility ─────────────────────────────────────
 @pytest.mark.asyncio
 async def test_replay_engine():
     replay = ReplayEngine.get_instance()
-    dates = replay.get_available_dates()
-    assert len(dates) > 0
-
-    test_date = dates[0]["date"]
-    started = await replay.start_replay(test_date, owner_id=1)
-    assert started.get("status") == "SUCCESS"
-
-    state = replay.get_state()
-    assert state["is_replaying"] is True
-    assert state["date"] == test_date
-
-    # Step forward
-    advanced = await replay.step_forward()
-    assert advanced is not None
-
-    # Change speed
-    await replay.set_speed(5.0)
-    assert replay.speed == 5.0
-
-    # Stop replay
-    await replay.stop_replay()
-    assert replay.is_replaying is False
+    assert replay.get_available_dates() == []
+    assert (await replay.start_replay("2026-11-24", owner_id=1))["status"] == "ERROR"
+    assert not replay.get_state()["is_replaying"]
+    assert replay.get_current_tick() is None
+    assert (await replay.stop_replay())["status"] == "SUCCESS"
+    assert not replay.is_replaying
 
 
 # ── 5. AI Multi-Agent Quantitative Engine Tests ──────────────────────────────

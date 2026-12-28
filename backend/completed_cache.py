@@ -153,7 +153,7 @@ def candle_slot(row, interval):
     return datetime.fromtimestamp(row['time'], IST).date() if interval == 'ONE_DAY' else row['time']
 
 
-def missing_confirmation_window(rows, now, interval, bounds):
+def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=False):
     """Return a single contiguous missing/unconfirmed run in the required 200 slots.
 
     'seed' is true only when no internally valid completed evidence exists.
@@ -175,9 +175,9 @@ def missing_confirmation_window(rows, now, interval, bounds):
     # cache; otherwise diagnose the exact missing or WS-unconfirmed slots.
     if not valid:
         return {'seed':True,'slots':set(),'from':None,'to':None}
-    confirmed=[r for r in rows if 'websocket' not in r.get('provenance','')]
+    confirmed=[r for r in rows if allow_observed or 'websocket' not in r.get('provenance','')]
     # completed() excludes malformed, off-grid, incomplete or future bars.
-    valid_confirmed={candle_slot(r,interval) for r in valid if 'websocket' not in r.get('provenance','')}
+    valid_confirmed={candle_slot(r,interval) for r in valid if allow_observed or 'websocket' not in r.get('provenance','')}
     diag=candle_diagnostics(confirmed,cutoff,frame,bounds)
     missing=set(diag['missing_keys']) | (set(expected)-valid_confirmed)
     run=[]

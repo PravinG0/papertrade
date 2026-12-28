@@ -168,7 +168,7 @@ function MarketMatrixBar({ snapshot, isArchived = false, debateTimestamp = null 
             {statusLabel}
           </span>
           {snapshot.data_quality?.analysis_only && <span className="rounded border border-[#f59e0b] bg-[#fffbeb] px-2 py-0.5 font-mono text-[10px] font-bold text-[#92400e]">{snapshot.data_quality?.mode === "RECORDED_TEST" ? "OFF-MARKET TEST · ANALYSIS ONLY" : "PARTIAL DATA · ANALYSIS ONLY"}</span>}
-          {snapshot.candle_provenance === "mixed_observed_websocket" && <span className="text-amber-700 font-semibold">Contains observed WebSocket candles (paper analysis)</span>}
+          {snapshot.candle_provenance === "mixed_observed_websocket" && <span className="text-amber-700 font-semibold">{snapshot.data_quality?.websocket_paper_eligible ? "Observed WebSocket candles (paper-eligible, not broker-confirmed)" : "Contains observed WebSocket candles (paper analysis)"}</span>}
           <span className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${
             isArchived
               ? 'bg-amber-950 text-amber-300 border-amber-700/60'

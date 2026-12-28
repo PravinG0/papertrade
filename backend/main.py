@@ -5,7 +5,6 @@ Serves complete TradeLab API:
 - Spot indices & live/historical candlestick charts
 - Full Option Chain with Black-Scholes Greeks, PCR, and Max Pain
 - Paper Trading Execution Engine (Wallet, Orders, Positions, SL/Target)
-- Historical 1-Minute Candle Replay System
 - Analytics (Strike-wise OI, PCR, P&L Calendar Heatmap)
 """
 
@@ -338,7 +337,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="TradeLab Paper Trading API",
-    description="Professional Indian Options Paper Trading Platform & Replay Simulator",
+    description="Professional Indian Options Paper Trading Platform",
     version="2.0.0",
     lifespan=lifespan,
 )
@@ -422,16 +421,6 @@ class OrderCreateRequest(BaseModel):
 class UpdateSLRequest(BaseModel):
     stop_loss: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     target: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
-
-
-class ReplayStartRequest(BaseModel):
-    date: str = Field(description="Historical date in YYYY-MM-DD format")
-    symbol: str = Field(default="NIFTY", description="Index symbol")
-
-
-class ReplayControlRequest(BaseModel):
-    action: str = Field(description="pause | resume | speed | step_forward | step_backward | stop")
-    speed: Optional[float] = Field(default=None, description="Speed multiplier for 'speed' action")
 
 
 class StrategyLeg(BaseModel):
@@ -1311,72 +1300,12 @@ async def export_trading_history_csv(current_user: Optional[UserModel] = Depends
     )
 
 
-# ── Historical Replay Endpoints ──────────────────────────────────────────────
-@app.get("/api/replay/dates")
-async def get_replay_dates():
-    """Return available trading dates for historical playback."""
-    return replay_engine.get_available_dates()
-
-
-def _replay_guard(current_user: Optional[UserModel], starting: bool) -> int:
-    """Replay swaps the live prices for everyone, so it is restricted:
-    sign-in required, never while the market is open, and only one account at a time."""
-    if current_user is None:
-        raise HTTPException(status_code=401, detail="Sign in to use Historical Replay.")
-    if starting and (paper_engine.active_positions or paper_engine.active_orders):
-        raise HTTPException(status_code=409, detail="Close open positions and cancel pending orders before starting replay.")
-    if starting and _is_market_open() and not settings.ALLOW_OFFHOURS_TRADING:
-        raise HTTPException(
-            status_code=409,
-            detail="Historical Replay is off while the market is open (09:15-15:30 IST, Mon-Fri) because it "
-                   "replaces live prices for every user. Use it after 15:30 or on weekends.",
-        )
-    if replay_engine.is_replaying and replay_engine.owner_id != current_user.id:
-        raise HTTPException(status_code=409, detail="Another account is using Historical Replay right now.")
-    return current_user.id
-
-
-@app.post("/api/replay/start")
-async def start_historical_replay(
-    req: ReplayStartRequest, current_user: Optional[UserModel] = Depends(get_current_user)
-):
-    """Start 1-minute historical candle replay for a date."""
-    uid = _replay_guard(current_user, starting=True)
-    result = await replay_engine.start_replay(date_str=req.date, symbol=active_index_or_400(req.symbol), owner_id=uid)
-    if result.get("status") == "ERROR":
-        raise HTTPException(status_code=400, detail=result.get("message"))
-    return result
-
-
-@app.post("/api/replay/control")
-async def control_historical_replay(
-    req: ReplayControlRequest, current_user: Optional[UserModel] = Depends(get_current_user)
-):
-    """Control replay playback (pause, resume, speed, step_forward, step_backward, stop)."""
-    uid = _replay_guard(current_user, starting=False)
-    action = req.action.lower()
-    if action == "pause":
-        return await replay_engine.pause(owner_id=uid)
-    elif action in ("resume", "play", "start"):
-        return await replay_engine.resume(owner_id=uid)
-    elif action == "speed":
-        if req.speed is None:
-            raise HTTPException(status_code=400, detail="Speed parameter is required for speed control.")
-        return await replay_engine.set_speed(req.speed, owner_id=uid)
-    elif action in ("step_forward", "step", "next"):
-        return await replay_engine.step_forward(owner_id=uid)
-    elif action in ("step_backward", "prev", "back"):
-        return await replay_engine.step_backward(owner_id=uid)
-    elif action == "stop":
-        return await replay_engine.stop_replay(owner_id=uid)
-    else:
-        raise HTTPException(status_code=400, detail=f"Unknown action: {req.action}")
-
-
-@app.get("/api/replay/state")
-async def get_replay_state():
-    """Return current replay playback state and current candle tick."""
-    return replay_engine.get_state()
+# Retired replay endpoints: cached older frontend clients receive a clear
+# permanent response, without invoking authentication, playback or the broker.
+@app.get("/api/replay/{action}", include_in_schema=False)
+@app.post("/api/replay/{action}", include_in_schema=False)
+async def retired_historical_replay(action: str):
+    raise HTTPException(status_code=410, detail="Historical Replay has been removed.")
 
 
 # ── Analytics Endpoints ──────────────────────────────────────────────────────

@@ -920,7 +920,8 @@ class AngelService:
         precise_nifty = bool(use_completed and self._canonical_key(cache_key) and self._nifty_underlying(sym_norm,contract))
         if precise_nifty:
             from completed_cache import missing_confirmation_window
-            plan=missing_confirmation_window(prev_entry[1] if prev_entry else [],now_dt,angel_interval,bounds_fn)
+            plan=missing_confirmation_window(prev_entry[1] if prev_entry else [],now_dt,angel_interval,bounds_fn,
+                                             allow_observed=self._allows_nifty_paper_ws(sym_norm,contract))
             if not plan['seed']:
                 target_slots=plan['slots']
                 if not target_slots:
@@ -997,7 +998,7 @@ class AngelService:
                         logger.info(
                             "NIFTY_HISTORICAL_REQUEST timeframe=%s mode=%s from_ist=%s to_ist=%s "
                             "target_slots=%s cached_rows=%d http_status=%d request_at=%.6f",
-                            angel_interval, "missing_or_unconfirmed" if targeted_gap else "cold_seed",
+                            angel_interval, ("missing_only" if self._allows_nifty_paper_ws(sym_norm,contract) else "missing_or_unconfirmed") if targeted_gap else "cold_seed",
                             from_date, to_date, len(target_slots) if targeted_gap else "unknown",
                             len(prev_entry[1]) if prev_entry else 0, resp.status_code, requested_at,
                         )
@@ -1287,104 +1288,8 @@ class AngelService:
         return candles
 
     async def get_replay_candles(self, symbol: str, date_str: str) -> list[dict[str, Any]]:
-        """Fetch full day 1-minute candles for the replay engine (09:15 to 15:30 IST)."""
-        sym_norm = normalize_index_symbol(symbol)
-        spec = INDEX_CONFIG.get(sym_norm, INDEX_CONFIG["NIFTY"])
-
-        if await self.authenticate():
-            headers = self._base_headers()
-            headers["Authorization"] = f"Bearer {self._jwt_token}"
-
-            payload = {
-                "exchange": spec["exchange"],
-                "symboltoken": spec["token"],
-                "interval": "ONE_MINUTE",
-                "fromdate": f"{date_str} 09:15",
-                "todate": f"{date_str} 15:30",
-            }
-
-            try:
-                client = await self.get_http_client()
-                resp = await self._broker_post(
-                    "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData",
-                    json=payload,
-                    headers=headers,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    raw = data.get("data") or []
-                    if raw and len(raw) > 20:
-                        candles = []
-                        last_t = -1
-                        for row in raw:
-                            dt = datetime.fromisoformat(row[0])
-                            if dt.tzinfo is None:
-                                dt = dt.replace(tzinfo=IST)
-                            t = int(dt.timestamp())
-                            if t <= last_t:
-                                continue
-                            candles.append({
-                                "time": t,
-                                "timestamp": row[0],
-                                "open": float(row[1]),
-                                "high": float(row[2]),
-                                "low": float(row[3]),
-                                "close": float(row[4]),
-                                "volume": int(row[5]) if len(row) > 5 else 0,
-                            })
-                            last_t = t
-                        return candles
-            except Exception as exc:
-                logger.warning("Replay candles fetch error for %s on %s: %s", sym_norm, date_str, exc)
-
-        # Do not label generated prices as real historical data.
-        if self.is_configured() or not settings.ALLOW_SIMULATED_TRADING:
-            return []
-        return self._generate_simulated_day_candles(sym_norm, date_str)
-
-    def _generate_simulated_day_candles(self, symbol: str, date_str: str) -> list[dict[str, Any]]:
-        """Generate high-fidelity 375 one-minute candles for a specific market day (09:15 to 15:30)."""
-        spec = INDEX_CONFIG.get(symbol, INDEX_CONFIG["NIFTY"])
-        base_spot = spec["default_spot"]
-
-        # Parse date
-        try:
-            day_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=IST)
-        except ValueError:
-            day_dt = datetime.now(tz=IST).replace(hour=0, minute=0, second=0, microsecond=0)
-
-        start_dt = day_dt.replace(hour=9, minute=15, second=0)
-        start_ts = int(start_dt.timestamp())
-
-        candles: list[dict[str, Any]] = []
-        cur_price = base_spot
-
-        for i in range(375):
-            t = start_ts + (i * 60)
-            candle_dt = datetime.fromtimestamp(t, tz=IST)
-            ts_str = candle_dt.isoformat()
-
-            # Subtle wave + random walk
-            step_drift = math.sin(i * 0.05) * 4.0
-            noise = random.gauss(0.0, base_spot * 0.0003)
-            o = round(cur_price, 2)
-            c = round(cur_price + step_drift * 0.1 + noise, 2)
-            h = round(max(o, c) + abs(noise) * 0.5 + 1.5, 2)
-            l = round(min(o, c) - abs(noise) * 0.5 - 1.5, 2)
-            vol = int(random.randint(1500, 20000))
-
-            candles.append({
-                "time": t,
-                "timestamp": ts_str,
-                "open": o,
-                "high": h,
-                "low": l,
-                "close": c,
-                "volume": vol,
-            })
-            cur_price = c
-
-        return candles
+        """Retired playback entry point; never authenticate or request broker candles."""
+        return []
 
     # ── Expiries ─────────────────────────────────────────────────────────────
 
@@ -1910,9 +1815,12 @@ class AngelService:
     def _nifty_underlying(symbol,contract=None):
         return contract is None and str(symbol).upper() == 'NIFTY'
 
+    def _allows_nifty_paper_ws(self,symbol,contract=None):
+        return bool(self._nifty_underlying(symbol,contract) and settings.WS_CANDLE_ANALYSIS_ENABLED
+                    and settings.NIFTY_WS_PAPER_EXECUTION_ENABLED)
+
     def _allows_observed_analysis(self,symbol,contract=None):
-        # NIFTY observed bars never authorize execution, irrespective of whether
-        # automatic execution capability exists. MCX retains its existing policy.
+        # MCX retains its existing policy. NIFTY execution has its own strict gate.
         return bool(settings.WS_CANDLE_ANALYSIS_ENABLED and (
             self._nifty_underlying(symbol,contract) or not any((
                 settings.V6_AUTO_EXECUTION_ENABLED,settings.MCX_AUTO_EXECUTION_ENABLED,
@@ -1920,7 +1828,7 @@ class AngelService:
 
     def _analysis_rows(self,symbol,contract=None,*,execution_only=False):
         rows=self._market_rows(symbol,contract)
-        if not self._allows_observed_analysis(symbol,contract) or (execution_only and self._nifty_underlying(symbol,contract)):
+        if not self._allows_observed_analysis(symbol,contract) or (execution_only and self._nifty_underlying(symbol,contract) and not self._allows_nifty_paper_ws(symbol,contract)):
             rows={f:[r for r in bars if 'websocket' not in r.get('provenance','')] for f,bars in rows.items()}
         return rows
 
@@ -1941,7 +1849,8 @@ class AngelService:
 
     def analysis_readiness(self,symbol='NIFTY',contract=None):
         from analysis_readiness import assess_analysis_frames
-        _, _, quality = assess_analysis_frames(self._analysis_rows(symbol,contract),datetime.now(IST),self._market_identity(symbol,contract)[2],research_only_ws=self._nifty_underlying(symbol,contract))
+        _, _, quality = assess_analysis_frames(self._analysis_rows(symbol,contract),datetime.now(IST),self._market_identity(symbol,contract)[2],research_only_ws=self._nifty_underlying(symbol,contract) and not self._allows_nifty_paper_ws(symbol,contract),
+            paper_ws=self._allows_nifty_paper_ws(symbol,contract))
         return quality
 
     def historical_readiness(self,symbol='NIFTY',contract=None,*,execution_only=False):
@@ -1992,7 +1901,7 @@ class AngelService:
         for frame in sorted(FRAME_SPANS, key=lambda f:(0 if 0 < readiness_map[f]['missing'] <= 15 else 1, self._series_backfill_attempts.get(keys[f],0))):
             row=readiness_map[frame]
             key=keys[frame]
-            if row['status']=='READY': continue
+            if row['status']=='READY' and (not self._allows_nifty_paper_ws(symbol,contract) or not row['missing']): continue
             if len(results)>=2 or time.time()<self._candle_cooldown_until: break
             interval=180 if self._nifty_underlying(symbol,contract) else 60
             if time.time()-self._series_backfill_attempts.get(key,0)<interval: continue

@@ -1,6 +1,6 @@
 """Independent, paper-only small-capital opportunity validation."""
 from datetime import datetime
-from quant_engine import number, option_validation, expected_starts, parse_time
+from quant_engine import number, option_validation, expected_starts, parse_time, nifty_ws_research_only
 
 CAPITAL = 5000.
 POSITION_MAX = 1500.
@@ -42,7 +42,8 @@ def core_ready(snapshot, now=None, bounds=None):
     if not (snapshot.get('data_status') in ('live','cached') and snapshot.get('spot_fresh') is True and snapshot.get('session_active') is True):
         return False
     quality=snapshot.get('data_quality') or {}
-    if quality.get('mode')=='RECORDED_TEST' or quality.get('websocket_research_only') or snapshot.get('candle_provenance')=='mixed_observed_websocket':
+    if (quality.get('mode')=='RECORDED_TEST' or nifty_ws_research_only(snapshot)
+            or (snapshot.get('symbol')!='NIFTY' and snapshot.get('candle_provenance')=='mixed_observed_websocket')):
         return False
     def current(frame):
         f=frames.get(frame) or {}

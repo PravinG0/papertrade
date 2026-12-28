@@ -4,7 +4,6 @@ import {
   TrendingDown,
   RotateCcw,
   Radio,
-  PlayCircle,
   Wallet,
   Activity,
   Layers,
@@ -25,11 +24,9 @@ import { useAuth } from '../context/AuthContext';
 export default function Header({
   indices = {},
   portfolio = {},
-  replayState = {},
   feedInfo = { source: 'live', marketOpen: true },
   activeTab = 'terminal',
   setActiveTab = () => {},
-  onOpenReplay = () => {},
   onOpenCalculator = () => {},
   onOpenShortcuts = () => {},
   onOpenAuth = () => {},
@@ -39,7 +36,6 @@ export default function Header({
   const [showUserDropdown, setShowUserDropdown] = useState(false);
   const [isMuted, setIsMuted] = useState(sound.isMuted());
   const toggleSound = () => setIsMuted(sound.toggleMute());
-  const isReplay = replayState?.is_active || false;
   const walletReady = Boolean(portfolio?.loaded || portfolio?.capital != null || portfolio?.cash_balance != null);
   const initialCapital = Number(portfolio?.initial_capital ?? 1000000);
   const cash = walletReady ? Number(portfolio?.cash_balance ?? portfolio?.available_margin ?? portfolio?.capital ?? initialCapital) : null;
@@ -110,12 +106,7 @@ export default function Header({
 
           {/* Mode Pill */}
           <div className="flex items-center">
-            {isReplay ? (
-              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-950/70 border border-amber-500/50 text-amber-300 text-xs font-semibold animate-pulse">
-                <PlayCircle size={14} className="text-amber-400" />
-                <span>REPLAY MODE ({replayState.current_date || 'Historical'})</span>
-              </div>
-            ) : !feedInfo.marketOpen || feedInfo.source === 'live' ? (
+            {!feedInfo.marketOpen || feedInfo.source === 'live' ? (
               <div
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] sm:text-xs font-semibold ${
                   feedInfo.marketOpen
@@ -358,22 +349,6 @@ export default function Header({
 
         </div>
 
-        {/* Mobile / Compact Mode Replay Toggle */}
-        <div className="flex items-center gap-2">
-          {!isReplay ? (
-            <button
-              onClick={onOpenReplay}
-              className="px-2.5 py-1 rounded bg-amber-950/70 hover:bg-amber-900/80 border border-amber-600/50 text-amber-300 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-            >
-              <PlayCircle size={13} />
-              <span>Historical Replay</span>
-            </button>
-          ) : (
-            <span className="text-[11px] font-mono text-amber-400 bg-amber-950/50 px-2 py-0.5 rounded border border-amber-800">
-              Replay Active: {replayState.current_time || '09:15:00'}
-            </span>
-          )}
-        </div>
       </div>
     </header>
   );

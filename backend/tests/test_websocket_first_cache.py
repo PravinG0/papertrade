@@ -168,6 +168,7 @@ async def test_restore_legacy_cache_without_fetch(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stream_observations_research_only_even_with_auto_capability(monkeypatch):
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',False)
     monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
     monkeypatch.setattr(settings,'V6_AUTO_EXECUTION_ENABLED',False)
     monkeypatch.setattr(settings,'MCX_AUTO_EXECUTION_ENABLED',False)
@@ -354,7 +355,7 @@ async def test_targeted_gap_recovery_requests_only_missing_window(monkeypatch, c
     # Must request targeted recent gap window (~10m before gap), NOT 5 full days
     assert (now - from_dt) < timedelta(hours=1)
     assert len(svc._completed_candles[key_1m][1]) == 200
-    assert 'NIFTY_HISTORICAL_REQUEST timeframe=ONE_MINUTE mode=missing_or_unconfirmed' in caplog.text
+    assert 'NIFTY_HISTORICAL_REQUEST timeframe=ONE_MINUTE mode=missing_only' in caplog.text
     assert 'target_slots=2 cached_rows=198 http_status=200' in caplog.text
     assert 'received_rows=4 valid_rows=4' in caplog.text
     assert 'accepted_slots=2 new_slots=2 confirmed_existing_slots=0' in caplog.text
@@ -364,6 +365,7 @@ async def test_targeted_gap_recovery_requests_only_missing_window(monkeypatch, c
 
 @pytest.mark.asyncio
 async def test_shutdown_checkpoint_saves_completed_observations_without_rest_or_watch(monkeypatch):
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',False)
     import completed_cache
     from unittest.mock import Mock
     monkeypatch.setattr(settings, 'WS_CANDLE_ANALYSIS_ENABLED', True)

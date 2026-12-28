@@ -15,10 +15,6 @@ export function shouldPollMarket(visible, marketOpen, lastLiveTick, now = Date.n
   return Boolean(visible && marketOpen && (!lastLiveTick || now - lastLiveTick > 12000));
 }
 
-export function shouldPollReplay(visible, replayActive) {
-  return Boolean(visible && replayActive);
-}
-
 export function schedulerPollInterval(visible, running, marketOpen, marketHoursOnly) {
   if (!visible) return 0;
   return running && (marketOpen || !marketHoursOnly) ? 15000 : 60000;
@@ -26,9 +22,9 @@ export function schedulerPollInterval(visible, running, marketOpen, marketHoursO
 
 // The WebSocket carries open interest, prices and volume, not Greeks or
 // a recentered contract list. Permit metadata refresh at most once per 2 min.
-export function shouldRefreshOptionChain(visible, marketOpen, replayActive, fullyStreaming, snapshotNeeded, elapsedMs) {
-  if (!visible || (!marketOpen && !replayActive)) return false;
-  if (replayActive || !fullyStreaming) return elapsedMs >= 15000;
+export function shouldRefreshOptionChain(visible, marketOpen, fullyStreaming, snapshotNeeded, elapsedMs) {
+  if (!visible || !marketOpen) return false;
+  if (!fullyStreaming) return elapsedMs >= 15000;
   return Boolean(snapshotNeeded && elapsedMs >= 120000);
 }
 

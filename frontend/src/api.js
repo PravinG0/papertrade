@@ -132,17 +132,6 @@ export const generateDailyReport = (date = null) =>
 
 export const getReportDates = () => api.get('/reports/dates');
 
-// Replay Mode Endpoints
-export const getReplayDates = () => api.get('/replay/dates');
-
-export const startReplay = (date) =>
-  api.post('/replay/start', typeof date === 'object' ? date : { date });
-
-export const controlReplay = (action, speed = 1) =>
-  api.post('/replay/control', { action, speed });
-
-export const getReplayState = () => api.get('/replay/state');
-
 // Institutional & Analytics Endpoints
 export const getPcrOi = (symbol = 'NIFTY') =>
   api.get('/analytics/pcr-oi', {

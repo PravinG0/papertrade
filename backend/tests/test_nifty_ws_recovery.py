@@ -52,6 +52,7 @@ def test_stale_unused_observation_does_not_poison_confirmed_dataset():
 @pytest.mark.asyncio
 async def test_recovery_waits_for_cooldown_and_prioritizes_unconfirmed_gap(monkeypatch):
     import angel_service as mod
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',False)
     monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
     monkeypatch.setattr(settings,'V6_AUTO_EXECUTION_ENABLED',True)
     monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
@@ -229,3 +230,62 @@ async def test_nifty_checkpoint_preserves_confirmed_cross_worker_candles(monkeyp
     key=AngelService()._market_keys('NIFTY')['1m']
     await save_series(key,newer,now.timestamp()+10,'ONE_MINUTE')
     assert state['rows']==[rows[0],newer[1]]
+
+def test_paper_ready_observed_candles_keep_provenance_and_fail_closed(monkeypatch):
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',True)
+    monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
+    now=datetime(2026,11,30,14,15,5,tzinfo=IST)
+    raw=raw_frames(now-timedelta(seconds=2))
+    for frame in ('1m','5m'):
+        raw[frame][-1]['provenance']='websocket_observed' if frame=='1m' else 'aggregated_websocket'
+    selected,features,quality=assess_analysis_frames(raw,now,get_session_bounds,paper_ws=True)
+    snap={'symbol':'NIFTY','data_status':'cached','spot_fresh':True,'session_active':True,
+          'data_quality':quality,'timeframes':features,'candle_provenance':'mixed_observed_websocket'}
+    assert quality['status']=='FULL' and quality['websocket_paper_eligible']
+    assert not is_analysis_only(snap)
+    assert core_ready(snap,now-timedelta(seconds=2),get_session_bounds)
+    assert selected['1m'][-1]['provenance']=='websocket_observed'
+    directional={**snap,'timeframes':{f:{**v,'direction':'BULLISH'} for f,v in features.items()},
+                 'spot_price':102.,'vwap':100.,'session_reference':'TYPICAL_PRICE_PROXY','supertrend_direction':'BULLISH'}
+    assert validate_direction(directional,'BUY CE',10,8)['eligible']
+    assert not validate_direction({**directional,'spot_fresh':False},'BUY CE',10,8)['eligible']
+    assert not validate_direction(directional,'NO_TRADE',10,8)['eligible']
+    assert is_analysis_only({**snap,'data_quality':{'status':'FULL'}})  # older snapshot not implicitly promoted
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',False)
+    assert is_analysis_only(snap)
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',True)
+    raw['5m']=raw['5m'][:-1]  # actual missing latest candle
+    _,_,bad=assess_analysis_frames(raw,now,get_session_bounds,paper_ws=True)
+    assert not bad['websocket_paper_eligible']
+    assert is_analysis_only({**snap,'data_quality':bad})
+
+
+@pytest.mark.asyncio
+async def test_paper_ws_warmup_skips_complete_observed_bars_but_recovers_true_gap(monkeypatch):
+    import angel_service as mod
+    from completed_cache import missing_confirmation_window
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',True)
+    svc=AngelService();svc.stream.enabled=False
+    monkeypatch.setattr(svc,'is_configured',lambda: True)
+    monkeypatch.setattr(svc,'refresh_market_cache',AsyncMock())
+    now=datetime(2026,11,30,14,15,5,tzinfo=IST)
+    class Frozen(datetime):
+        @classmethod
+        def now(cls,tz=None):
+            return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(mod,'datetime',Frozen)
+    raw=raw_frames(now-timedelta(seconds=2))
+    raw['1m'][-1]['provenance']='websocket_observed'
+    for frame,key in svc._market_keys('NIFTY').items():
+        svc._completed_candles[key]=(now.timestamp(),raw[frame])
+    fetch=AsyncMock(return_value={'source':'stale','error_code':'HTTP_403'})
+    monkeypatch.setattr(svc,'_fetch_candles_singleflight',fetch)
+    assert await svc.warmup_historical('NIFTY')=={}
+    fetch.assert_not_awaited()
+    assert missing_confirmation_window(raw['1m'],now,'ONE_MINUTE',get_session_bounds,allow_observed=True)['slots']==set()
+    missing=raw['1m'].pop(-2)['time']
+    assert missing_confirmation_window(raw['1m'],now,'ONE_MINUTE',get_session_bounds,allow_observed=True)['slots']=={missing}
+    assert '1m' in await svc.warmup_historical('NIFTY')
+    assert fetch.await_count==1

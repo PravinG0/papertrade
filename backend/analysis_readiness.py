@@ -35,7 +35,7 @@ def analysis_frame(rows, now, frame, bounds):
         f'coverage {strict["coverage"]}/{strict["expected"]}; indicators withheld until recovery.'))
 
 
-def assess_analysis_frames(raw, now, bounds, *, research_only_ws=False):
+def assess_analysis_frames(raw, now, bounds, *, research_only_ws=False, paper_ws=False):
     """Return selected real bars, features, and persisted quality metadata.
 
     5m is the existing primary indicator series and must remain usable; at
@@ -62,13 +62,19 @@ def assess_analysis_frames(raw, now, bounds, *, research_only_ws=False):
     warnings = [v['reason'] for v in details.values() if v['reason']]
     usable = bool(selected['5m'] and (selected['15m'] or selected['1h']))
     research_only=any(v.get('websocket_research_only') for v in details.values())
+    observed = [r for bars in selected.values() for r in bars if 'websocket' in r.get('provenance','')]
+    # Only explicitly tagged completed quote-derived candles and strict FULL data
+    # may qualify for paper execution. Never promote provenance to broker history.
+    eligible = bool(paper_ws and observed and not research_only and not warnings and usable
+                    and all(r.get('provenance') in ('websocket_observed','aggregated_websocket') for r in observed))
     quality = 'INVALID' if not usable else ('PARTIAL' if warnings else 'FULL')
     return selected, features, {'status': quality, 'frames': details, 'warnings': warnings,
-                                'analysis_only': quality != 'FULL', 'websocket_research_only':research_only}
+                                'analysis_only': quality != 'FULL', 'websocket_research_only':research_only,
+                                'websocket_paper_eligible':eligible}
 
 
-def require_analysis_frames(raw, now, bounds, *, research_only_ws=False):
-    selected, features, quality = assess_analysis_frames(raw, now, bounds, research_only_ws=research_only_ws)
+def require_analysis_frames(raw, now, bounds, *, research_only_ws=False, paper_ws=False):
+    selected, features, quality = assess_analysis_frames(raw, now, bounds, research_only_ws=research_only_ws, paper_ws=paper_ws)
     if quality['status'] == 'INVALID':
         raise ValueError('Market data not ready for analysis: usable 5m and at least one of 15m/1h required. ' + ' '.join(quality['warnings']))
     return selected, features, quality

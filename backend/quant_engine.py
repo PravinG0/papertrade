@@ -134,8 +134,14 @@ def market_regime(frames):
 def nifty_ws_research_only(snapshot):
     """Independent guard for older or malformed persisted mixed-source snapshots."""
     quality=snapshot.get('data_quality') or {}
-    return bool(quality.get('websocket_research_only') or (
-        snapshot.get('symbol')=='NIFTY' and snapshot.get('candle_provenance')=='mixed_observed_websocket'))
+    if quality.get('websocket_research_only'):
+        return True
+    if snapshot.get('symbol')=='NIFTY' and snapshot.get('candle_provenance')=='mixed_observed_websocket':
+        from config import settings
+        return not (settings.NIFTY_WS_PAPER_EXECUTION_ENABLED and settings.WS_CANDLE_ANALYSIS_ENABLED
+                    and quality.get('websocket_paper_eligible') is True and quality.get('status')=='FULL'
+                    and not quality.get('analysis_only') and quality.get('mode')!='RECORDED_TEST')
+    return False
 
 
 def validate_direction(snapshot, verdict, confidence, min_confidence=8):

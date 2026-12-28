@@ -374,7 +374,7 @@ class DebateEngine:
         frame_rows = {}
         if cache_frames is not None:
             frame_rows=cache_frames
-            selected_frames, frames, quality = require_analysis_frames(frame_rows, now, get_session_bounds,research_only_ws=(sym=="NIFTY"))
+            selected_frames, frames, quality = require_analysis_frames(frame_rows, now, get_session_bounds,research_only_ws=(sym=="NIFTY" and not angel_service._allows_nifty_paper_ws(sym)), paper_ws=angel_service._allows_nifty_paper_ws(sym))
             candles=selected_frames['5m']
         elif require_live:
             from completed_cache import aggregate_candles
@@ -481,7 +481,7 @@ class DebateEngine:
                 frame_rows = await bounded(lambda: angel_service.analysis_market_frames(sym), 3, name="historical_recheck_sec")
                 observed_at = datetime.now(IST)
                 spot_fresh = bool(spot_stamp and 0 <= (observed_at-spot_stamp).total_seconds() <= 30 and selected.get('source')=='live')
-                selected_frames, frames, quality = require_analysis_frames(frame_rows, observed_at, get_session_bounds,research_only_ws=(sym=="NIFTY"))
+                selected_frames, frames, quality = require_analysis_frames(frame_rows, observed_at, get_session_bounds,research_only_ws=(sym=="NIFTY" and not angel_service._allows_nifty_paper_ws(sym)), paper_ws=angel_service._allows_nifty_paper_ws(sym))
                 candles = selected_frames['5m']
                 tech = _calc_indicators(candles[-200:], spot)
                 today_candles = [c for c in candles if datetime.fromtimestamp(float(c['time']), IST).date() == observed_at.date()]

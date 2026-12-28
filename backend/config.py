@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     EXCHANGE_HOLIDAYS: str = Field(default="")
     # Checked quote observations are for paper analysis, not certified exchange OHLC.
     WS_CANDLE_ANALYSIS_ENABLED: bool = Field(default=True)
+    # Explicit paper-only approval; observed OHLC is not broker-certified.
+    NIFTY_WS_PAPER_EXECUTION_ENABLED: bool = Field(default=True)
     EXCHANGE_SPECIAL_SESSIONS: str = Field(default="")
 
     @field_validator('EXCHANGE_HOLIDAYS')

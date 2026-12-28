@@ -109,22 +109,44 @@ def test_trade_charges_sum(buy,sell):
     assert c['total_charges']==round(sum(v for k,v in c.items() if k!='total_charges'),2)
 
 @pytest.mark.asyncio
-async def test_replay_start_and_controls_are_account_owned(monkeypatch):
+async def test_retired_replay_never_calls_broker_even_for_authenticated_owner(monkeypatch):
+    from unittest.mock import AsyncMock
     from replay_engine import ReplayEngine
     from angel_service import angel_service
-    async def candles(*args):
-        return [{'time': 1700000000, 'close': 25000}]
+    candles=AsyncMock(side_effect=AssertionError("Retired replay called candle API"))
     monkeypatch.setattr(angel_service, 'get_replay_candles', candles)
     r=ReplayEngine()
-    try:
-        result=await r.start_replay('2026-11-24', owner_id=1)
-        assert result['status']=='SUCCESS'
-        assert (await r.start_replay('2026-11-24', owner_id=2))['status']=='ERROR'
-        assert (await r.pause(owner_id=2))['status']=='ERROR'
-        assert (await r.stop_replay(owner_id=2))['status']=='ERROR'
-        assert r.owner_id==1
-    finally:
-        await r.stop_replay()
+    for owner in (None,1,2):
+        assert (await r.start_replay('2026-11-24',owner_id=owner))['status']=='ERROR'
+        assert (await r.pause(owner_id=owner))['status']=='ERROR'
+        assert (await r.resume(owner_id=owner))['status']=='ERROR'
+        assert (await r.step_forward(owner_id=owner))['status']=='ERROR'
+        assert (await r.step_backward(owner_id=owner))['status']=='ERROR'
+        assert (await r.set_speed(2,owner_id=owner))['status']=='ERROR'
+    candles.assert_not_awaited()
+    assert r.owner_id is None and not r.is_replaying and not r.candles
+
+
+@pytest.mark.asyncio
+async def test_retired_replay_urls_and_service_do_not_request_history(monkeypatch):
+    from unittest.mock import AsyncMock
+    import httpx
+    from main import app
+    from angel_service import angel_service
+    auth=AsyncMock(side_effect=AssertionError("Replay must not authenticate"))
+    post=AsyncMock(side_effect=AssertionError("Replay must not call Angel One"))
+    monkeypatch.setattr(angel_service,'authenticate',auth)
+    monkeypatch.setattr(angel_service,'_broker_post',post)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+        for method,action in (("GET","dates"),("GET","state"),("POST","start"),("POST","control")):
+            resp=await client.request(method,f"/api/replay/{action}",json={"date":"2026-11-24","action":"start"})
+            assert resp.status_code==410
+            assert "removed" in resp.json()["detail"]
+    assert not any(path.startswith('/api/replay/') for path in app.openapi()['paths'])
+    assert await angel_service.get_replay_candles('NIFTY','2026-11-24')==[]
+    auth.assert_not_awaited()
+    post.assert_not_awaited()
+
 
 @pytest.mark.asyncio
 async def test_account_schedulers_have_separate_status_and_state(monkeypatch):

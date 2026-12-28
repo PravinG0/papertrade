@@ -4,7 +4,6 @@ import OptionChain from './components/OptionChain';
 import TradingChart from './components/TradingChart';
 import PositionsPanel from './components/PositionsPanel';
 import OrdersPanel from './components/OrdersPanel';
-import ReplayControls from './components/ReplayControls';
 import OrderModal from './components/OrderModal';
 import BrokerQuotaPanel from './components/BrokerQuotaPanel';
 import ShortcutsModal from './components/ShortcutsModal';
@@ -15,7 +14,7 @@ import BottomNav from './components/BottomNav';
 import { useAuth } from './context/AuthContext';
 import sound from './utils/audio';
 import {setMarketSender,receiveMarketQuotes} from './utils/marketStream';
-import { shouldPollMarket, shouldPollReplay, usePageVisible } from './utils/pollingPolicy';
+import { shouldPollMarket, usePageVisible } from './utils/pollingPolicy';
 import {
   getStatus,
   getIndices,
@@ -25,7 +24,6 @@ import {
   exitPosition,
   exitAllPositions,
   updateStopLoss,
-  getReplayState,
   getTradeHistory,
   exportTradeHistory,
 } from './api';
@@ -78,16 +76,6 @@ export default function App() {
   const [orders, setOrders] = useState([]);
   const [showDailyReportModal, setShowDailyReportModal] = useState(false);
 
-  // Replay State
-  const [replayState, setReplayState] = useState({
-    is_active: false,
-    current_date: '',
-    current_time: '09:15:00',
-    is_playing: false,
-    speed: 1,
-    progress_percent: 0,
-  });
-  const [showReplayBar, setShowReplayBar] = useState(false);
   const positionsRef = useRef(null);
   const [feedInfo, setFeedInfo] = useState({ source: 'stale', marketOpen: false });
 
@@ -95,7 +83,6 @@ export default function App() {
   const lastMarketTick = useRef(0);
   const marketRequest = useRef(false);
   const statusRequest = useRef(false);
-  const replayRequest = useRef(false);
 
   // Auth state & context
   const { user, token, loading: authLoading } = useAuth();
@@ -251,22 +238,6 @@ export default function App() {
     syncTradingState();
   }, [syncTradingState]);
 
-  // Sync replay state
-  const syncReplayState = useCallback(async () => {
-    if (replayRequest.current) return;
-    replayRequest.current = true;
-    try {
-      const res = await getReplayState();
-      const data = res.data || {};
-      setReplayState(data);
-      if (data.is_replaying || data.is_active) {
-        setShowReplayBar(true);
-      }
-    } catch (e) {
-      // Replay endpoint not yet active or disabled
-    } finally { replayRequest.current = false; }
-  }, []);
-
   // Global WebSocket Live Streaming Feed
   useEffect(() => {
     // Wait until auth verification settles to avoid aborting handshake midway
@@ -315,7 +286,6 @@ export default function App() {
               if (Array.isArray(data.trading_state?.recent_closed_positions)) setClosedPositions(data.trading_state.recent_closed_positions);
               if (Array.isArray(data.trading_state?.all_trades)) setAllTrades(data.trading_state.all_trades);
               if (Array.isArray(data.trading_state?.orders)) setOrders(data.trading_state.orders);
-              if (data.replay_state) setReplayState(data.replay_state);
             } else if (data.type === 'TICK') {
               // Only overwrite portfolio and positions if user is NOT logged in
               if (!token) {
@@ -414,7 +384,6 @@ export default function App() {
   useEffect(() => {
     if (!pageVisible) return;
     syncMarketIndices();
-    syncReplayState();
     const refreshStatus = async () => {
       if (statusRequest.current) return;
       statusRequest.current = true;
@@ -429,7 +398,7 @@ export default function App() {
     refreshStatus();
     const timer = setInterval(refreshStatus, 30000);
     return () => clearInterval(timer);
-  }, [pageVisible, syncMarketIndices, syncReplayState]);
+  }, [pageVisible, syncMarketIndices]);
 
   // WebSocket-first: REST only when the selected index has no fresh live tick.
   useEffect(() => {
@@ -450,15 +419,6 @@ export default function App() {
     const timer = setInterval(refresh, positions.length || orders.length ? 30000 : 60000);
     return () => clearInterval(timer);
   }, [pageVisible, feedInfo.marketOpen, token, positions.length, orders.length, syncTradingState]);
-
-  // Historical playback needs its own updates even outside trading hours.
-  // Never poll the replay endpoint merely because a dashboard is open.
-  const replayActive = Boolean(replayState.is_active || replayState.is_replaying);
-  useEffect(() => {
-    if (!shouldPollReplay(pageVisible, replayActive)) return;
-    const timer = setInterval(syncReplayState, 4000);
-    return () => clearInterval(timer);
-  }, [pageVisible, replayActive, syncReplayState]);
 
   // Order Placement Handler
   const handlePlaceOrder = async (orderPayload) => {
@@ -616,11 +576,9 @@ export default function App() {
       <Header
         indices={indices}
         portfolio={portfolio}
-        replayState={replayState}
         feedInfo={feedInfo}
         activeTab={activeTab}
         setActiveTab={(tab) => tab === 'terminal' ? openTerminal('trade') : setActiveTab(tab)}
-        onOpenReplay={() => setShowReplayBar(true)}
         onOpenShortcuts={() => setShowShortcuts(true)}
         onOpenReport={() => setShowDailyReportModal(true)}
         onOpenAuth={(tab = 'login') => {
@@ -628,21 +586,6 @@ export default function App() {
           setShowAuthModal(true);
         }}
       />
-
-      {/* Replay Docked Bar (when enabled) */}
-      {(showReplayBar || replayState.is_replaying || replayState.is_active) && (
-        <div className="px-4 py-2 bg-[#f4f6fa] border-b border-amber-900/40">
-          <ReplayControls
-            replayState={replayState}
-            onClose={() => setShowReplayBar(false)}
-            onStateChange={() => {
-              syncReplayState();
-              syncTradingState();
-              syncMarketIndices();
-            }}
-          />
-        </div>
-      )}
 
       {/* Main Content Area */}
       <main className="app-main flex-1 min-w-0 p-3 lg:p-4 pb-24 md:pb-4 max-w-[1920px] w-full mx-auto">
@@ -677,7 +620,6 @@ export default function App() {
             </div>
           </div>
         )}
-        {(replayState.is_replaying || replayState.is_active) && <div role="status" className="p-2 text-sm text-amber-700 bg-amber-50 rounded">Historical replay is playback-only until a separate simulation wallet is available.</div>}
         <section id="terminal-panel-trade" role="tabpanel" aria-labelledby="terminal-tab-trade" hidden={activeTab !== 'terminal' || terminalTab !== 'trade'}>
           <WelcomeGuide initialCapital={portfolio?.initial_capital} marketOpen={feedInfo.marketOpen} onOpenDebate={() => openTerminal('chat')} />
           <div className="terminal-grid grid grid-cols-1 lg:grid-cols-12 gap-3 h-auto lg:h-[calc(100vh-235px)] lg:min-h-[660px]">
@@ -693,7 +635,6 @@ export default function App() {
                 spotSource={feedInfo.source}
                 marketOpen={feedInfo.marketOpen}
                 viewActive={activeTab === 'terminal' && terminalTab === 'trade'}
-                replayActive={replayActive}
                 userId={user?.id ?? null}
                 onOpenOrder={handleOpenOrder}
                 onSelectContract={(contract) => setSelectedContract(contract)}

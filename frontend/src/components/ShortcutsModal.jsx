@@ -3,9 +3,6 @@ import { Keyboard, X, Command } from 'lucide-react';
 
 export default function ShortcutsModal({ onClose = () => {} }) {
   const shortcuts = [
-    { key: 'Space', desc: 'Toggle Market Replay Play / Pause' },
-    { key: '→', desc: 'Step Forward (+1 minute candle) in Replay' },
-    { key: '←', desc: 'Step Backward (-1 minute candle) in Replay' },
     { key: '1 / 2 / 3', desc: 'Switch views (NIFTY 50, MCX Crude Oil, P&L Journal)' },
     { key: 'Shift + X', desc: 'Exit All Open Positions immediately' },
     { key: 'Esc', desc: 'Close any open modal or order ticket' },
