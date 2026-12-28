@@ -239,13 +239,22 @@ def _nse_history_backfill_window(now: datetime, bounds) -> bool:
     return start-timedelta(minutes=30) <= now < end
 
 
+def _mcx_history_backfill_window(now: datetime, bounds) -> bool:
+    """Use the verified commodity calendar, including special late opens."""
+    if not bounds:
+        return False
+    start=datetime.combine(now.date(),bounds[0],tzinfo=now.tzinfo)
+    end=datetime.combine(now.date(),bounds[1],tzinfo=now.tzinfo)
+    return start-timedelta(minutes=30) <= now < end
+
+
 async def _historical_warmup_loop():
     await asyncio.sleep(8.0)
     restored = False
     while True:
         now = datetime.now(ZoneInfo('Asia/Kolkata'))
         nse_open = _nse_history_backfill_window(now, get_session_bounds(now))
-        mcx_open = settings.MCX_RESEARCH_ENABLED and _warmup_exchange_open(now, configured_mcx_bounds(now))
+        mcx_open = settings.MCX_RESEARCH_ENABLED and _mcx_history_backfill_window(now, configured_mcx_bounds(now))
         try:
             if settings.CLOUD_PRODUCTION and angel_service.is_configured():
                 # Keep last-known completed history available on a closed-day
@@ -330,6 +339,13 @@ async def lifespan(app: FastAPI):
             logger.warning("Final NIFTY candle checkpoint timed out; missing slots remain for recovery.")
         except Exception:
             logger.warning("Final NIFTY candle checkpoint failed; missing slots remain for recovery.")
+    if settings.CLOUD_PRODUCTION and settings.MCX_RESEARCH_ENABLED and angel_service.is_configured():
+        try:
+            await asyncio.wait_for(angel_service.checkpoint_mcx_before_shutdown(), timeout=12.0)
+        except asyncio.TimeoutError:
+            logger.warning("Final MCX candle checkpoint timed out; missing slots remain for recovery.")
+        except Exception:
+            logger.warning("Final MCX candle checkpoint failed; missing slots remain for recovery.")
     await angel_service.close()
     await replay_engine.stop_replay()
     logger.info("TradeLab Backend shutdown complete.")

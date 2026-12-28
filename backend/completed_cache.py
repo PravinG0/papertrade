@@ -153,7 +153,7 @@ def candle_slot(row, interval):
     return datetime.fromtimestamp(row['time'], IST).date() if interval == 'ONE_DAY' else row['time']
 
 
-def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=False):
+def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=False, known_history_only=False):
     """Return a single contiguous missing/unconfirmed run in the required 200 slots.
 
     'seed' is true only when no internally valid completed evidence exists.
@@ -173,8 +173,17 @@ def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=F
     expected=expected_starts(cutoff,frame,bounds,200)
     # Preserve the old bounded seed behavior only for a completely empty valid
     # cache; otherwise diagnose the exact missing or WS-unconfirmed slots.
-    if not valid:
+    if not valid and not known_history_only:
         return {'seed':True,'slots':set(),'from':None,'to':None}
+    if known_history_only and valid:
+        # MCX instruments have separate listing histories and the broker master
+        # supplies expiry, not listing date. Never assume the contract existed
+        # before the earliest actual validated observation. Keep the underlying
+        # validator independent: this is a recovery horizon, not a readiness
+        # waiver. A cold bounded seed remains available before any history exists.
+        broker_slots=[candle_slot(r,interval) for r in valid if 'websocket' not in r.get('provenance','')]
+        oldest=min(broker_slots or [candle_slot(r,interval) for r in valid])
+        expected=[slot for slot in expected if slot>=oldest]
     confirmed=[r for r in rows if allow_observed or 'websocket' not in r.get('provenance','')]
     # completed() excludes malformed, off-grid, incomplete or future bars.
     valid_confirmed={candle_slot(r,interval) for r in valid if allow_observed or 'websocket' not in r.get('provenance','')}
@@ -195,7 +204,7 @@ def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=F
     first,last=start(run[0]),start(run[-1])
     session_end=datetime.combine(last.date(),bounds(last.date())[1],IST)
     end=session_end if interval == 'ONE_DAY' else min(last+timedelta(minutes=MINUTES[interval]),session_end)
-    return {'seed':False,'slots':set(run),'from':first,'to':min(end,now)}
+    return {'seed':not valid,'slots':set(run),'from':first,'to':min(end,now)}
 
 
 def series_storage_key(key):
@@ -214,11 +223,18 @@ async def save_series(key,rows,fetched,interval,broker_fetched=None):
         existing=data.get('rows',[])
         from config import INDEX_CONFIG, get_session_bounds
         nifty=INDEX_CONFIG['NIFTY']
-        if key.startswith(f"{nifty['exchange']}_{nifty['token']}_"):
+        nifty_series=key.startswith(f"{nifty['exchange']}_{nifty['token']}_")
+        mcx_series=key.startswith('MCX_') and 'FUT_' in key
+        if nifty_series or mcx_series:
+            if mcx_series:
+                from mcx_market import historical_mcx_bounds
+                bounds=historical_mcx_bounds
+            else:
+                bounds=get_session_bounds
             # Never let a delayed checkpoint overwrite valid confirmed history
             # already committed by another worker. A broker row may still
             # replace an observed WebSocket candle in the same slot.
-            valid=completed(existing,datetime.fromtimestamp(data.get('fetched') or fetched,IST),interval,get_session_bounds)
+            valid=completed(existing,datetime.fromtimestamp(data.get('fetched') or fetched,IST),interval,bounds)
             confirmed={candle_slot(r,interval) for r in valid if 'websocket' not in r.get('provenance','')}
             rows=[r for r in rows if candle_slot(r,interval) not in confirmed]
         data['rows']=merge_series(existing,rows,interval)

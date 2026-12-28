@@ -15,7 +15,7 @@ from collections import Counter
 from adaptive_memory import number, parse_time, prompt_with_memory
 from mcx_market import (IST, configured_mcx_bounds, historical_mcx_bounds, select_contracts,
     resolve_option_future_mapping, get_mcx_paper_state, place_mcx_paper_order, settle_mcx_positions, calculate_mcx_charges,
-    ledger_key, _empty_mcx_ledger)
+    ledger_key, _empty_mcx_ledger, mcx_ws_paper_data_allowed)
 from analysis_readiness import require_analysis_frames, is_analysis_only, recorded_analysis_frames
 from quant_engine import validated_bars, frame_features, market_regime, validate_direction, option_validation
 from verdict_validation import validated_verdict
@@ -188,7 +188,9 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
             'external_macro':'UNAVAILABLE','option_mapping_verified':False,'options':[],'missing_frames':missing}
     else:
         if cache_frames is not None:
-            selected, frames, quality = require_analysis_frames(cache_frames, datetime.now(IST), historical_mcx_bounds)
+            selected, frames, quality = require_analysis_frames(cache_frames, datetime.now(IST), historical_mcx_bounds,
+                research_only_ws=not mcx_ws_paper_data_allowed(fut,datetime.now(IST)),
+                paper_ws=mcx_ws_paper_data_allowed(fut,datetime.now(IST)))
             five=selected['5m']
             missing={f:d['reason'] for f,d in quality['frames'].items() if d['status']=='UNAVAILABLE'}
         else:
@@ -217,7 +219,9 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
             now=datetime.now(IST)
             if not session_active(now) or not service._quote_is_current(fq,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
                 raise ValueError('Fresh MCX futures quote and active session required before analysis')
-            selected, frames, quality = require_analysis_frames(cache_frames, now, historical_mcx_bounds)
+            selected, frames, quality = require_analysis_frames(cache_frames, now, historical_mcx_bounds,
+                research_only_ws=not mcx_ws_paper_data_allowed(fut,now),
+                paper_ws=mcx_ws_paper_data_allowed(fut,now))
             five=selected['5m']
             missing={f:d['reason'] for f,d in quality['frames'].items() if d['status']=='UNAVAILABLE'}
             from quant_engine import complete_session_reference
@@ -225,7 +229,7 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
         else:
             ref,kind=session_reference(five,now)
         snap={'future':fut.symbol,'expiry':expiry,'spot_price':spot,'timeframes':frames,'market_regime':market_regime(frames),
-            'data_quality':quality,'data_status':'cached' if cache_frames is not None else 'live','candle_provenance':'mixed_observed_websocket' if cache_frames and any('websocket' in r.get('provenance','') for rows in cache_frames.values() for r in rows) else 'broker_history','spot_fresh':True,'session_active':session_active(now),'vwap':ref,'session_reference':kind,
+            'data_quality':quality,'data_status':'cached' if cache_frames is not None else 'live','candle_provenance':'mixed_observed_websocket' if cache_frames is not None and any('websocket' in r.get('provenance','') for rows in selected.values() for r in rows) else 'broker_history','spot_fresh':True,'session_active':session_active(now),'vwap':ref,'session_reference':kind,
             'supertrend_direction':frames['5m'].get('supertrend'),'external_macro':'UNAVAILABLE','option_mapping_verified':mapped,
             'options':[quote_view(c,quotes.get(c.token)) for c in choices if quotes.get(c.token)],'missing_frames':missing}
     # Informational affordability only; separate NSE ₹5k confirm API never runs MCX.
@@ -335,6 +339,13 @@ async def execution_candidate(result,lots):
     if c.expiry<=now.date().isoformat(): raise ValueError('MCX expiry-day auto-entry disabled')
     fut=next((f for f in contracts if f.symbol==result['future'] and f.option_type=='FUT'),None)
     if not fut: raise ValueError('Exact futures contract unavailable')
+    snapshot=result['market_snapshot']
+    if snapshot.get('candle_provenance')=='mixed_observed_websocket':
+        quality=snapshot.get('data_quality') or {}
+        if (quality.get('websocket_paper_eligible') is not True or quality.get('status')!='FULL'
+                or quality.get('analysis_only') or quality.get('websocket_research_only')
+                or not mcx_ws_paper_data_allowed(fut,now)):
+            raise ValueError('MCX WebSocket evidence is not verified for paper execution')
     quotes=await service.get_token_quotes([('MCX',c.token),('MCX',fut.token)])
     q=quotes.get(c.token); fq=quotes.get(fut.token)
     if not fq or not service._quote_is_current(fq,settings.BROKER_QUOTE_MAX_AGE_SECONDS): raise ValueError('Fresh futures quote required before execution')

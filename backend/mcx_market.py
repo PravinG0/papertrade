@@ -80,6 +80,20 @@ class CommodityContract:
     tick_size: float
 
 
+def is_exact_mcx_future(contract):
+    return bool(contract is not None and getattr(contract,'name',None)=='CRUDEOIL'
+                and getattr(contract,'exchange',None)=='MCX' and getattr(contract,'option_type',None)=='FUT'
+                and str(getattr(contract,'token','')).isdigit() and str(getattr(contract,'symbol','')).endswith('FUT'))
+
+
+def mcx_ws_paper_data_allowed(contract, now):
+    """Data eligibility only. Never authorizes a new paper or real order."""
+    from config import settings
+    return bool(is_exact_mcx_future(contract) and settings.WS_CANDLE_ANALYSIS_ENABLED
+                and settings.MCX_SPECIFICATIONS_VERIFIED and settings.MCX_CALENDAR_VERIFIED
+                and contract.expiry>=now.astimezone(IST).date().isoformat() and configured_mcx_bounds(now))
+
+
 def parse_contract(row, today):
     """MCX standard CRUDEOIL only; reject mini, NCO, malformed and expired rows."""
     if row.get('name') != 'CRUDEOIL' or row.get('exch_seg') != 'MCX':

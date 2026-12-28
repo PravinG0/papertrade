@@ -85,6 +85,7 @@ class AngelService:
         self._series_updated = {}
         self._series_broker_fetched = {}
         self._requested_futures = {}
+        self._mcx_active_futures = {}
         self._last_valid_candles: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._quote_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._spot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -858,6 +859,12 @@ class AngelService:
             from config import get_session_bounds
             bounds_fn=historical_mcx_bounds if spec['exchange']=='MCX' else get_session_bounds
             if angel_interval not in MINUTES: use_completed=False
+        precise_mcx = bool(use_completed and self._canonical_key(cache_key) and self._mcx_future(sym_norm,contract))
+        if precise_mcx and (spec.get('exchange') != 'MCX' or str(spec.get('token')) != str(contract.token)
+                            or cache_key not in self._market_keys('CRUDEOIL',contract).values()
+                            or contract.expiry < datetime.now(IST).date().isoformat()
+                            or not configured_mcx_bounds(datetime.now(IST))):
+            return _stale_or_unavailable('Exact unexpired MCX future and verified session calendar required.', 'MCX_CONTRACT_OR_CALENDAR')
         if use_completed and cache_key not in self._completed_candles:
             try:
                 stored=await load_series(cache_key) if self._canonical_key(cache_key) else await load(cache_key)
@@ -872,6 +879,8 @@ class AngelService:
                                     'last_candle_ist':datetime.fromtimestamp(rows[-1]['time'],IST).strftime('%Y-%m-%d %H:%M IST'),
                                     'cached_age_seconds':round(max(0,time.time()-entry[0]),1),'error':None,'error_code':None,'reason':None,'completed_only':True}
             except Exception:
+                if precise_mcx and not self._last_valid_candles.get(cache_key):
+                    return _stale_or_unavailable('MCX durable history unavailable; cannot establish cold cache.', 'HISTORY_CACHE_UNAVAILABLE')
                 logger.warning('Completed candle cache read failed; using broker historical path')
         # Respect active broker rate-limit cooldown
         cooldown_rem = self._candle_cooldown_until - time.time()
@@ -918,20 +927,31 @@ class AngelService:
         targeted_gap = False
         target_slots = set()
         precise_nifty = bool(use_completed and self._canonical_key(cache_key) and self._nifty_underlying(sym_norm,contract))
-        if precise_nifty:
+        precise_history = precise_nifty or precise_mcx
+        if precise_history:
             from completed_cache import missing_confirmation_window
             plan=missing_confirmation_window(prev_entry[1] if prev_entry else [],now_dt,angel_interval,bounds_fn,
-                                             allow_observed=self._allows_nifty_paper_ws(sym_norm,contract))
+                                             allow_observed=(self._allows_nifty_paper_ws(sym_norm,contract) or
+                                                (precise_mcx and self._allows_observed_analysis(sym_norm,contract))),
+                                             known_history_only=precise_mcx)
             if not plan['seed']:
                 target_slots=plan['slots']
                 if not target_slots:
                     # No missing confirmed slots. Do not even authenticate for a
                     # needless broker historical request.
-                    return self._cache_meta(prev_entry[1])
+                    return self._cache_meta(prev_entry[1] if prev_entry else [])
                 incremental_from=plan['from'].strftime("%Y-%m-%d %H:%M")
                 to_date=plan['to'].strftime("%Y-%m-%d %H:%M")
                 targeted_gap=True
-        if not precise_nifty and prev_entry and len(prev_entry[1]) >= 20 and angel_interval != "ONE_DAY" and not one_day:
+            elif precise_mcx:
+                # A genuinely cold exact contract gets only a verified-calendar
+                # bounded seed, not an arbitrary year or unverified dates.
+                target_slots=plan['slots']
+                if not target_slots:
+                    return _stale_or_unavailable('No verified completed MCX slots available.', 'MCX_CALENDAR_UNAVAILABLE')
+                full_from_date=plan['from'].strftime("%Y-%m-%d %H:%M")
+                to_date=plan['to'].strftime("%Y-%m-%d %H:%M")
+        if not precise_history and prev_entry and len(prev_entry[1]) >= 20 and angel_interval != "ONE_DAY" and not one_day:
             last_candle_dt = datetime.fromtimestamp(prev_entry[1][-1]["time"], tz=IST)
             overlap_dt = last_candle_dt - timedelta(hours=2)
             enough_history=True
@@ -994,12 +1014,13 @@ class AngelService:
                         json=payload,
                         headers=headers,
                     )
-                    if precise_nifty:
+                    if precise_history:
                         logger.info(
-                            "NIFTY_HISTORICAL_REQUEST timeframe=%s mode=%s from_ist=%s to_ist=%s "
+                            "%s_HISTORICAL_REQUEST timeframe=%s mode=%s from_ist=%s to_ist=%s "
                             "target_slots=%s cached_rows=%d http_status=%d request_at=%.6f",
-                            angel_interval, ("missing_only" if self._allows_nifty_paper_ws(sym_norm,contract) else "missing_or_unconfirmed") if targeted_gap else "cold_seed",
-                            from_date, to_date, len(target_slots) if targeted_gap else "unknown",
+                            "MCX" if precise_mcx else "NIFTY", angel_interval,
+                            ("missing_only" if self._allows_nifty_paper_ws(sym_norm,contract) or (precise_mcx and self._allows_observed_analysis(sym_norm,contract)) else "missing_or_unconfirmed") if targeted_gap else "cold_seed",
+                            from_date, to_date, len(target_slots) if targeted_gap or precise_mcx else "unknown",
                             len(prev_entry[1]) if prev_entry else 0, resp.status_code, requested_at,
                         )
                     if resp.status_code in (403,429):
@@ -1067,10 +1088,10 @@ class AngelService:
                             continue
                         break
 
-                    nifty_throttle = self._nifty_underlying(sym_norm,contract) and (
+                    precise_throttle = (self._nifty_underlying(sym_norm,contract) or precise_mcx) and (
                         err_code == "AB1021" or "too many request" in msg_lower)
-                    if err_code in ("AB1004", "AB1010", "AG8004") or "rate" in msg_lower or "exceed" in msg_lower or nifty_throttle:
-                        if self._nifty_underlying(sym_norm,contract):
+                    if err_code in ("AB1004", "AB1010", "AG8004") or "rate" in msg_lower or "exceed" in msg_lower or precise_throttle:
+                        if self._nifty_underlying(sym_norm,contract) or precise_mcx:
                             self._historical_rejections+=1
                             delay=max(self._parse_retry_after(resp, default_sec=15.0),
                                       min(300.,15.*2**min(self._historical_rejections-1,5))+random.uniform(0,.5))
@@ -1085,11 +1106,11 @@ class AngelService:
                     break
 
                 parsed = self._parse_and_validate_candles(data.get("data"), one_day=one_day, angel_interval=angel_interval)
-                if precise_nifty:
+                if precise_history:
                     raw_rows = data.get("data")
                     logger.info(
-                        "NIFTY_HISTORICAL_RESPONSE timeframe=%s request_at=%.6f received_rows=%s valid_rows=%d",
-                        angel_interval, requested_at, len(raw_rows) if isinstance(raw_rows, list) else "unknown",
+                        "%s_HISTORICAL_RESPONSE timeframe=%s request_at=%.6f received_rows=%s valid_rows=%d",
+                        "MCX" if precise_mcx else "NIFTY", angel_interval, requested_at, len(raw_rows) if isinstance(raw_rows, list) else "unknown",
                         len(parsed),
                     )
                 if parsed: self._historical_rejections=0
@@ -1110,7 +1131,7 @@ class AngelService:
                     from completed_cache import completed, save, current, merge_series, save_series
                     incoming=completed(parsed,datetime.fromtimestamp(requested_at,IST),angel_interval,bounds_fn)
                     old=self._completed_candles.get(cache_key)
-                    if precise_nifty:
+                    if precise_history:
                         from completed_cache import candle_slot
                         old=old or prev_entry
                         # Ignore incidental adjacent bars returned by the broker.
@@ -1120,11 +1141,11 @@ class AngelService:
                             old[1] if old else [],datetime.fromtimestamp(requested_at,IST),angel_interval,bounds_fn)
                             if 'websocket' not in r.get('provenance','')}
                         incoming=[r for r in incoming if candle_slot(r,angel_interval) not in confirmed
-                                  and (not targeted_gap or candle_slot(r,angel_interval) in target_slots)]
+                                  and (not (targeted_gap or precise_mcx) or candle_slot(r,angel_interval) in target_slots)]
                         if targeted_gap and not incoming:
                             logger.info(
-                                "NIFTY_HISTORICAL_MERGE timeframe=%s request_at=%.6f accepted_slots=0 new_slots=0 confirmed_existing_slots=0",
-                                angel_interval, requested_at,
+                                "%s_HISTORICAL_MERGE timeframe=%s request_at=%.6f accepted_slots=0 new_slots=0 confirmed_existing_slots=0",
+                                "MCX" if precise_mcx else "NIFTY", angel_interval, requested_at,
                             )
                             return _stale_or_unavailable('No new requested confirmed candles returned; retaining cached history.', 'COMPLETED_BAR_PENDING')
                     candles=merge_series(old[1] if old else [],incoming,angel_interval)
@@ -1132,12 +1153,12 @@ class AngelService:
                     snapshot = (requested_at,candles)
                     changed = old is None or old[1] != candles
                     self._completed_candles[cache_key]=snapshot
-                    if precise_nifty:
+                    if precise_history:
                         existing_slots = {candle_slot(r, angel_interval) for r in old[1]} if old else set()
                         accepted_slots = {candle_slot(r, angel_interval) for r in incoming}
                         logger.info(
-                            "NIFTY_HISTORICAL_MERGE timeframe=%s request_at=%.6f accepted_slots=%d new_slots=%d confirmed_existing_slots=%d",
-                            angel_interval, requested_at, len(accepted_slots),
+                            "%s_HISTORICAL_MERGE timeframe=%s request_at=%.6f accepted_slots=%d new_slots=%d confirmed_existing_slots=%d",
+                            "MCX" if precise_mcx else "NIFTY", angel_interval, requested_at, len(accepted_slots),
                             len(accepted_slots - existing_slots), len(accepted_slots & existing_slots),
                         )
                     self._series_broker_fetched[cache_key]=requested_at
@@ -1154,10 +1175,10 @@ class AngelService:
                             try:
                                 await save_series(cache_key,candles,requested_at,angel_interval,broker_fetched=requested_at)
                                 self._series_persisted[cache_key]=requested_at
-                                if precise_nifty:
+                                if precise_history:
                                     logger.info(
-                                        "NIFTY_HISTORICAL_CHECKPOINT timeframe=%s request_at=%.6f saved_series_rows=%d",
-                                        angel_interval, requested_at, len(candles),
+                                        "%s_HISTORICAL_CHECKPOINT timeframe=%s request_at=%.6f saved_series_rows=%d",
+                                        "MCX" if precise_mcx else "NIFTY", angel_interval, requested_at, len(candles),
                                     )
                                 if self._completed_candles.get(cache_key) is snapshot:
                                     self._series_dirty.discard(cache_key)
@@ -1742,7 +1763,12 @@ class AngelService:
         ex,tok,bounds=self._market_identity(symbol,contract)
         keys=self._market_keys(symbol,contract)
         now=datetime.now(IST)
-        if contract is not None and not restore:
+        if not force_checkpoint and self._mcx_future(symbol,contract):
+            self._mcx_active_futures[(str(contract.token),contract.symbol,contract.expiry)]=(now.timestamp(),contract)
+            while len(self._mcx_active_futures)>4:
+                oldest=min(self._mcx_active_futures,key=lambda k:self._mcx_active_futures[k][0])
+                self._mcx_active_futures.pop(oldest,None)
+        if contract is not None and not restore and not force_checkpoint:
             self._requested_futures[contract.symbol]=(now.timestamp(),contract)
             if len(self._requested_futures)>4: self._requested_futures.pop(min(self._requested_futures,key=lambda k:self._requested_futures[k][0]),None)
         # Shutdown checkpoints only use already-received observations. Do not
@@ -1811,6 +1837,23 @@ class AngelService:
         """
         await self.refresh_market_cache('NIFTY',restore=False,persist=True,force_checkpoint=True)
 
+    async def checkpoint_mcx_before_shutdown(self):
+        """Flush only known dirty exact futures without login/REST/discovery."""
+        targets=[contract for _,contract in self._mcx_active_futures.values()
+                 if any(key in self._series_dirty for key in self._market_keys('CRUDEOIL',contract).values())
+                 or self.stream.completed_observations.rows(('MCX',str(contract.token)))]
+        await asyncio.gather(*(self.refresh_market_cache('CRUDEOIL',contract,restore=False,
+                             persist=True,force_checkpoint=True) for contract in targets))
+
+    @staticmethod
+    def _mcx_future(symbol,contract=None):
+        from mcx_market import is_exact_mcx_future
+        return str(symbol).upper()=='CRUDEOIL' and is_exact_mcx_future(contract)
+
+    def _allows_mcx_paper_ws(self,symbol,contract=None,now=None):
+        from mcx_market import mcx_ws_paper_data_allowed
+        return self._mcx_future(symbol,contract) and mcx_ws_paper_data_allowed(contract,now or datetime.now(IST))
+
     @staticmethod
     def _nifty_underlying(symbol,contract=None):
         return contract is None and str(symbol).upper() == 'NIFTY'
@@ -1820,15 +1863,18 @@ class AngelService:
                     and settings.NIFTY_WS_PAPER_EXECUTION_ENABLED)
 
     def _allows_observed_analysis(self,symbol,contract=None):
-        # MCX retains its existing policy. NIFTY execution has its own strict gate.
+        # Exact NIFTY/MCX observations are eligible for analysis regardless of
+        # unrelated execution capability flags. Paper execution keeps its own gates.
         return bool(settings.WS_CANDLE_ANALYSIS_ENABLED and (
-            self._nifty_underlying(symbol,contract) or not any((
+            self._nifty_underlying(symbol,contract) or self._mcx_future(symbol,contract) or not any((
                 settings.V6_AUTO_EXECUTION_ENABLED,settings.MCX_AUTO_EXECUTION_ENABLED,
                 settings.NSE_SHADOW_ENABLED,settings.MCX_SHADOW_ENABLED))))
 
     def _analysis_rows(self,symbol,contract=None,*,execution_only=False):
         rows=self._market_rows(symbol,contract)
-        if not self._allows_observed_analysis(symbol,contract) or (execution_only and self._nifty_underlying(symbol,contract) and not self._allows_nifty_paper_ws(symbol,contract)):
+        if not self._allows_observed_analysis(symbol,contract) or (execution_only and (
+                (self._nifty_underlying(symbol,contract) and not self._allows_nifty_paper_ws(symbol,contract)) or
+                (self._mcx_future(symbol,contract) and not self._allows_mcx_paper_ws(symbol,contract)))):
             rows={f:[r for r in bars if 'websocket' not in r.get('provenance','')] for f,bars in rows.items()}
         return rows
 
@@ -1849,8 +1895,9 @@ class AngelService:
 
     def analysis_readiness(self,symbol='NIFTY',contract=None):
         from analysis_readiness import assess_analysis_frames
-        _, _, quality = assess_analysis_frames(self._analysis_rows(symbol,contract),datetime.now(IST),self._market_identity(symbol,contract)[2],research_only_ws=self._nifty_underlying(symbol,contract) and not self._allows_nifty_paper_ws(symbol,contract),
-            paper_ws=self._allows_nifty_paper_ws(symbol,contract))
+        _, _, quality = assess_analysis_frames(self._analysis_rows(symbol,contract),datetime.now(IST),self._market_identity(symbol,contract)[2],research_only_ws=(self._nifty_underlying(symbol,contract) and not self._allows_nifty_paper_ws(symbol,contract)) or
+                (self._mcx_future(symbol,contract) and not self._allows_mcx_paper_ws(symbol,contract)),
+            paper_ws=self._allows_nifty_paper_ws(symbol,contract) or self._allows_mcx_paper_ws(symbol,contract))
         return quality
 
     def historical_readiness(self,symbol='NIFTY',contract=None,*,execution_only=False):
@@ -1896,14 +1943,15 @@ class AngelService:
         from completed_cache import FRAME_SPANS, FRAME_INTERVALS
         await self.refresh_market_cache(symbol,contract)
         ex,tok,_=self._market_identity(symbol,contract); keys=self._market_keys(symbol,contract)
-        readiness_map = {r['timeframe']: r for r in self.historical_readiness(symbol, contract, execution_only=True)}
+        mcx_future=self._mcx_future(symbol,contract)
+        readiness_map = {r['timeframe']: r for r in self.historical_readiness(symbol, contract, execution_only=not mcx_future)}
         results={}
         for frame in sorted(FRAME_SPANS, key=lambda f:(0 if 0 < readiness_map[f]['missing'] <= 15 else 1, self._series_backfill_attempts.get(keys[f],0))):
             row=readiness_map[frame]
             key=keys[frame]
-            if row['status']=='READY' and (not self._allows_nifty_paper_ws(symbol,contract) or not row['missing']): continue
+            if row['status']=='READY' and (not (self._allows_nifty_paper_ws(symbol,contract) or mcx_future) or not row['missing']): continue
             if len(results)>=2 or time.time()<self._candle_cooldown_until: break
-            interval=180 if self._nifty_underlying(symbol,contract) else 60
+            interval=180 if self._nifty_underlying(symbol,contract) or mcx_future else 60
             if time.time()-self._series_backfill_attempts.get(key,0)<interval: continue
             self._series_backfill_attempts[key]=time.time()
             # Serialize warmup for this exact range with any already running request.
