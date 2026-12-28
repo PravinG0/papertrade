@@ -12,7 +12,7 @@ function readDismissed() {
 }
 
 /** First-visit "how it works" card. Dismiss once and it stays away. */
-export default function WelcomeGuide({ onOpenDebate = () => {}, marketOpen = true }) {
+export default function WelcomeGuide({ onOpenDebate = () => {}, marketOpen = true, initialCapital = null }) {
   const [hidden, setHidden] = useState(readDismissed);
   if (hidden) return null;
 
@@ -25,7 +25,7 @@ export default function WelcomeGuide({ onOpenDebate = () => {}, marketOpen = tru
 
   const steps = [
     { icon: MousePointerClick, title: '1. Pick a contract', text: 'Choose an index and expiry, then tap BUY next to a price in the option chain.' },
-    { icon: Wallet, title: '2. Place the order', text: 'Set lots, and optionally a stop-loss and target. You trade with ₹10,00,000 of virtual money.' },
+    { icon: Wallet, title: '2. Place the order', text: 'Set lots, a stop-loss and target. You trade with ' + (initialCapital == null ? 'virtual money.' : '₹' + Number(initialCapital).toLocaleString('en-IN') + ' of virtual starting capital.') },
     { icon: Eye, title: '3. Watch it', text: 'Your trade appears under Positions with live profit/loss and closes itself at stop-loss or target.' },
   ];
 

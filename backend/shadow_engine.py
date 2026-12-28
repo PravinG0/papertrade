@@ -216,6 +216,14 @@ async def record_debate_opportunity(user_id: Optional[int], session_obj: Any) ->
                     rows.insert(0,{**base,'id':f'shd-{uuid.uuid4().hex[:10]}','engine':strategy})
 
 
+async def primary_small_wallet_active(user_id: int) -> bool:
+    from sqlalchemy import select
+    from database import PortfolioModel
+    from small_capital import CAPITAL
+    async with async_session_factory() as db:
+        return await db.scalar(select(PortfolioModel.initial_capital).where(PortfolioModel.user_id==user_id)) == CAPITAL
+
+
 async def execute_small_capital_paper(user_id: int, debate_id: str) -> dict[str, Any]:
     """Explicit confirmation only; isolated simulated ledger, no broker orders."""
     from config import settings,get_session_bounds
@@ -227,6 +235,8 @@ async def execute_small_capital_paper(user_id: int, debate_id: str) -> dict[str,
     from small_capital import core_ready,selected_candidate,validate_candidate,portfolio_reasons
     if user_id is None or replay_engine.is_replaying:
         raise ValueError('Authenticated live paper session required.')
+    if await primary_small_wallet_active(user_id):
+        raise ValueError('Your ₹5,000 main paper wallet is active; isolated entries are disabled.')
     engine=DebateEngine.get_instance()
     sess=next((x for x in engine.get_debate_history(200) if x.id==debate_id and x.user_id==user_id),None)
     if not sess or sess.symbol!='NIFTY':

@@ -580,18 +580,33 @@ class PaperEngine:
             if not require_pending:
                 old=await prior_response(session,order.get('_idempotency_key'),order.get('_fingerprint'))
                 if old: return old
-            if settings.CLOUD_PRODUCTION and not (ai_evidence and ai_evidence.get('auto_executed')):
+            # The fresh ₹5,000 main wallet uses the prior isolated strategy's
+            # tighter capital caps; all existing execution guards still apply.
+            from small_capital import CAPITAL, main_wallet_entry_rejection
+            reason = None
+            if port.initial_capital == CAPITAL:
+                from sqlalchemy import or_, func
+                now = datetime.now(IST)
+                cutoff=(now.date()-timedelta(days=1)).isoformat()
+                existing=(await session.scalars(select(PaperTradeModel).where(
+                    self._owner(PaperTradeModel,uid),
+                    or_(PaperTradeModel.status=='ACTIVE',
+                        func.substr(PaperTradeModel.created_at,1,10)>=cutoff,
+                        func.substr(PaperTradeModel.closed_at,1,10)>=cutoff)))).all()
+                reason=main_wallet_entry_rejection(order=order,fill_price=fill_price,cash=port.cash_balance,
+                    existing_rows=existing,now=now,fee_fn=lambda b,s: calculate_trade_charges(b,s,underlying=order['underlying'])['total_charges'])
+            if not reason and settings.CLOUD_PRODUCTION and not (ai_evidence and ai_evidence.get('auto_executed')):
                 from adaptive_store import guard_manual_fill
                 reason = await guard_manual_fill(session, uid, {**order, 'fill_price': fill_price})
-                if reason:
-                    rejected = {**order, 'status':'REJECTED', 'reject_reason':reason}
-                    if require_pending:
-                        pending = await session.get(PendingOrderModel, order['order_id'])
-                        if pending is not None and pending.user_id == uid:
-                            await session.delete(pending)
-                            await finish_pending(session, order, rejected)
-                            await session.commit()
-                    return rejected
+            if reason:
+                rejected = {**order, 'status':'REJECTED', 'reject_reason':reason}
+                if require_pending:
+                    pending = await session.get(PendingOrderModel, order['order_id'])
+                    if pending is not None and pending.user_id == uid:
+                        await session.delete(pending)
+                        await finish_pending(session, order, rejected)
+                        await session.commit()
+                return rejected
             if ai_evidence:
                 from adaptive_store import guard_auto_fill
                 from adaptive_memory import trend_rejection

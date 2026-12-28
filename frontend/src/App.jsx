@@ -679,7 +679,7 @@ export default function App() {
         )}
         {(replayState.is_replaying || replayState.is_active) && <div role="status" className="p-2 text-sm text-amber-700 bg-amber-50 rounded">Historical replay is playback-only until a separate simulation wallet is available.</div>}
         <section id="terminal-panel-trade" role="tabpanel" aria-labelledby="terminal-tab-trade" hidden={activeTab !== 'terminal' || terminalTab !== 'trade'}>
-          <WelcomeGuide marketOpen={feedInfo.marketOpen} onOpenDebate={() => openTerminal('chat')} />
+          <WelcomeGuide initialCapital={portfolio?.initial_capital} marketOpen={feedInfo.marketOpen} onOpenDebate={() => openTerminal('chat')} />
           <div className="terminal-grid grid grid-cols-1 lg:grid-cols-12 gap-3 h-auto lg:h-[calc(100vh-235px)] lg:min-h-[660px]">
             {/* Left 7 Columns: Complete Option Chain */}
             <div className="terminal-chain min-w-0 lg:col-span-7 h-[540px] sm:h-[620px] lg:h-full flex flex-col min-h-[420px]">
@@ -794,6 +794,7 @@ export default function App() {
           {feedInfo.autoEnabled === false && <div role="status" className="mb-3 rounded-xl border p-3 text-sm status-warning-readable">V6 automatic execution paused pending broker and database verification. AI debates remain available.</div>}
           <DebateArena key={user?.id || 'guest'} selectedIndex={selectedIndex} onSelectIndex={(idx) => { setSelectedIndex(idx); setSelectedContract(null); }}
             autoExecutionAllowed={Boolean(feedInfo.autoEnabled)}
+            mainWalletCapital={portfolio?.initial_capital}
             onExecuteTrade={handleExecuteDebateTrade} onOpenHistory={openDebateHistory} onOpenChat={() => openTerminal('chat')}
             chatVisible={activeTab === 'terminal' && terminalTab === 'chat'}
             marketOpen={feedInfo.marketOpen}

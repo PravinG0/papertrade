@@ -49,6 +49,8 @@ from contextlib import asynccontextmanager
 @pytest.mark.asyncio
 async def test_explicit_entry_only_isolated_wallet_and_no_duplicate(monkeypatch):
     import shadow_engine,debate_engine,mcx_storage,config
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(shadow_engine, 'primary_small_wallet_active', AsyncMock(return_value=False))
     from angel_service import angel_service
     from replay_engine import replay_engine
     class Frozen(datetime):

@@ -114,3 +114,35 @@ def portfolio_reasons(rows, validation, now):
     if losses+sum(float(t.get('planned_risk') or 0) for t in active)+float(validation.get('net_risk') or 0)>MAX_DAILY_LOSS:
         reasons.append('Daily ₹700 emergency risk budget reached.')
     return reasons
+
+
+def main_wallet_entry_rejection(*, order, fill_price, cash, existing_rows, now, fee_fn):
+    """Carry the isolated strategy's caps to the ₹5,000 primary paper wallet.
+    Called with DB-backed history under the same portfolio lock as a fill.
+    Never replaces the strict market-data/quote or configured risk validators.
+    """
+    import math
+    from risk_budget import long_risk
+    try:
+        entry, stop, target, qty = float(fill_price), float(order['stop_loss']), float(order['target']), int(order['quantity'])
+        if order.get('side') != 'BUY' or qty <= 0 or not all(math.isfinite(x) for x in (entry,stop,target,cash)) or not 0 < stop < entry < target:
+            return '₹5,000 main wallet requires a valid long option with stop and target.'
+        premium=entry*qty
+        cost=premium+fee_fn(premium,premium)
+        if not math.isfinite(cost) or cost>POSITION_MAX:
+            return '₹5,000 main wallet: position cost including charges exceeds ₹1,500.'
+        if cost>cash:
+            return '₹5,000 main wallet: insufficient available cash including charges.'
+        if any(r.status=='ACTIVE' for r in existing_rows):
+            return '₹5,000 main wallet: one open position maximum.'
+        day=now.date()
+        entries=[r for r in existing_rows if r.status in ('ACTIVE','CLOSED') and (t:=parse_time(r.created_at)) and t.date()==day]
+        if len(entries)>=MAX_DAILY_TRADES:
+            return '₹5,000 main wallet: maximum three entries per day.'
+        daily_losses=sum(max(0.,-float(r.realized_pnl or 0)) for r in existing_rows if r.status=='CLOSED' and (t:=parse_time(r.closed_at)) and t.date()==day)
+        planned=long_risk(entry,stop,qty,fee_fn)
+        if not math.isfinite(daily_losses+planned) or daily_losses+planned>MAX_DAILY_LOSS:
+            return '₹5,000 main wallet: daily ₹700 emergency risk budget exceeded.'
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return '₹5,000 main wallet: incomplete risk inputs; entry blocked.'
+    return None

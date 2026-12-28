@@ -292,8 +292,10 @@ export default function DebateArena({
   historyVisible = false,
   chatVisible = true,
   marketOpen = false,
+  mainWalletCapital = null,
 }) {
   const { isAuthenticated } = useAuth();
+  const mainSmallWallet = Number(mainWalletCapital) === 5000;
   const pageVisible = usePageVisible();
   const viewVisible = pageVisible && (chatVisible || historyVisible);
   const historyVisibleRef = useRef(historyVisible && pageVisible);
@@ -345,11 +347,11 @@ export default function DebateArena({
   const [smallEntryNow, setSmallEntryNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!debate?.quantitative_validation?.small_capital?.eligible || archivedDebate) return;
+    if (mainSmallWallet || !debate?.quantitative_validation?.small_capital?.eligible || archivedDebate) return;
     setSmallEntryNow(Date.now());
     const timer = setInterval(() => setSmallEntryNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [debate?.id, debate?.quantitative_validation?.small_capital?.eligible, archivedDebate]);
+  }, [debate?.id, debate?.quantitative_validation?.small_capital?.eligible, archivedDebate, mainSmallWallet]);
 
 
   const loadShadowAndRisk = useCallback(async () => {
@@ -718,10 +720,10 @@ export default function DebateArena({
     debate, latestDebateId: latestDebate?.id, archived: Boolean(archivedDebate),
     authenticated: isAuthenticated, marketOpen, currentSymbol, alreadyEntered: enteredCurrentSmallTrade,
   };
-  const smallEntryEligible = canConfirmSmallCapital({ ...smallEntryContext, now: smallEntryNow });
+  const smallEntryEligible = !mainSmallWallet && canConfirmSmallCapital({ ...smallEntryContext, now: smallEntryNow });
 
   const handleConfirmSmallCapital = async () => {
-    if (smallEntryPendingRef.current || !canConfirmSmallCapital(smallEntryContext)) return;
+    if (mainSmallWallet || smallEntryPendingRef.current || !canConfirmSmallCapital(smallEntryContext)) return;
     if (!window.confirm('Confirm a simulated entry in the isolated ₹5,000 PAPER wallet? No real-money order and no effect on your main wallet. The server will recheck the current quote and risk limits.')) return;
     if (!canConfirmSmallCapital(smallEntryContext)) return;
     const id = debate.id;
@@ -975,7 +977,13 @@ export default function DebateArena({
       </div>
 
       {/* Visible even before the first debate; use existing wallet summary request. */}
-      {isAuthenticated && (
+      {isAuthenticated && mainSmallWallet && (
+        <section aria-label="Main paper wallet safeguards" className="rounded-2xl border border-[#dbe3ee] bg-white p-4 text-sm text-slate-700">
+          <h3 className="font-bold text-ink">₹5,000 Main Paper Wallet</h3>
+          <p>Paper only · ₹1,500 maximum position cost including estimated charges · 3 entries/day · ₹700 daily emergency risk budget · one open position maximum.</p>
+        </section>
+      )}
+      {isAuthenticated && !mainSmallWallet && (
         <section aria-label="Isolated paper wallet" className="rounded-2xl border border-[#dbe3ee] bg-white p-4 sm:p-5 shadow-sm space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -1184,7 +1192,7 @@ export default function DebateArena({
               <ul className="mt-2 list-disc pl-5">{(snapshot.data_quality.warnings || []).map((warning,i) => <li key={i}>{warning}</li>)}</ul>
             </div>
           )}
-              {debate.quantitative_validation?.small_capital && (() => {
+              {!mainSmallWallet && debate.quantitative_validation?.small_capital && (() => {
                 const result = debate.quantitative_validation.small_capital;
                 return <div className="rounded-2xl bg-white border border-[#dbe3ee] p-4 sm:p-5 shadow-sm text-sm text-slate-700 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
