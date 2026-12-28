@@ -174,13 +174,13 @@ function DebateResult({ result }) {
         const contracts = Array.isArray(affordability.contracts) ? affordability.contracts : [];
         return (
           <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2 text-xs text-ink">
-            <h4 className="font-bold text-sm">MCX evidence &amp; ₹5,000 budget observation</h4>
+            <h4 className="font-bold text-sm">MCX evidence &amp; ₹5,000 paper budget</h4>
             <p>Judge research direction: <strong>{result.judge?.research_direction || '—'}</strong> · Final execution verdict: <strong>{verdict}</strong></p>
-            <p className="font-semibold text-amber-800">₹5,000 paper-wallet execution is unavailable for MCX.</p>
+            <p className="font-semibold text-amber-800">{affordability.profile_execution_available ? "₹5,000 MCX paper profile active; final quote/data and risk validation still required." : "₹5,000 MCX paper execution not yet verified for this snapshot."}</p>
             {affordability.note && <p>{affordability.note}</p>}
             {contracts.length === 0 ? <p>No validated affordable MCX contracts in this snapshot.</p> : (
               <div className="space-y-1">
-                <p className="font-bold">Observed affordable contracts (information only)</p>
+                <p className="font-bold">Observed affordable contracts (one lot + estimated fees)</p>
                 {contracts.map((c, i) => <p key={c.symbol || i}>{c.symbol || c.strike} · {c.option_type} · Expiry {c.expiry || '—'} · Lot {c.lot_size ?? '—'} · Estimated cost {c.estimated_total_cost == null ? '—' : money(c.estimated_total_cost)}</p>)}
               </div>
             )}
@@ -471,13 +471,15 @@ function DebateResult({ result }) {
   );
 }
 
-export default function McxDebatePanel({ future, expiry, marketOpen = false }) {
+export default function McxDebatePanel({ future, expiry, marketOpen = false, resetBlocked = false, onWalletProfileChange }) {
   const pageVisible = usePageVisible();
   const [status, setStatus] = useState(null);
   const [interval, setIntervalValue] = useState(10);
   const [lots, setLots] = useState(1);
   const [cap, setCap] = useState(5);
   const [auto, setAuto] = useState(false);
+  const [resetConfirmed, setResetConfirmed] = useState(false);
+  const [clearHistory, setClearHistory] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [manual, setManual] = useState(null);
@@ -550,7 +552,35 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false }) {
     return () => clearInterval(id);
   }, [status?.enabled, status?.next_run]);
 
+  const profileActive = status?.wallet_profile?.id === 'small_capital_5000';
+  const exactMapping = (status?.verified_mapping_pairs || []).some(p => p.future === future && p.expiry === expiry);
+  const canAuto = Boolean(profileActive && status?.operator_verification && exactMapping);
+  const leaseActive = status?.lease_until && new Date(status.lease_until).getTime() > Date.now();
+  const canReset = Boolean(status && !profileActive && !status.enabled && !status.auto_execute &&
+    !leaseActive && status.open_position_count === 0 && !resetBlocked && resetConfirmed);
+
+  async function activateWallet() {
+    if (!canReset || busy) return;
+    setBusy(true);
+    setErr('');
+    try {
+      const r = await api.post('/mcx/debate/config', {
+        wallet_profile: 'small_capital_5000', clear_closed_trade_history: clearHistory,
+        enabled: false, auto_execute: false,
+      });
+      setStatus(r.data);
+      setResetConfirmed(false);
+      setClearHistory(false);
+      await onWalletProfileChange?.();
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function configure(enabled) {
+    if (enabled && auto && !canAuto) { setErr('Select the exact operator-verified MCX future and option expiry before enabling automatic execution.'); return; }
     setBusy(true);
     setErr('');
     try {
@@ -589,13 +619,37 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false }) {
 
   return (
     <div className="space-y-4 text-ink">
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2 text-sm">
+        <h3 className="font-bold">₹5,000 MCX Paper Wallet</h3>
+        <p className="text-xs text-slate-600">MCX-only. One exact broker lot, maximum ₹1,500 position cost including estimated charges; maximum three actual entries/day, one open position and ₹700 daily projected loss cap. Simulated only; stops do not guarantee the maximum loss.</p>
+        {profileActive ? <p className="text-emerald-700 font-medium">₹5,000 profile active. {status.wallet_profile.closed_history_cleared ? 'Old closed MCX paper trade history cleared.' : 'Historic closed trades retained.'}</p> : status && (
+          <div className="space-y-2">
+            <p>One-time activation changes only this signed-in MCX paper wallet. Current closed MCX paper trades: {status.closed_trade_count}. NIFTY, MCX candle data, debate history and research ledgers are unchanged.</p>
+            <label className="flex items-start gap-2 text-xs">
+              <input type="checkbox" checked={resetConfirmed} onChange={e => setResetConfirmed(e.target.checked)} />
+              I confirm changing this MCX paper wallet to ₹5,000 virtual starting capital.
+            </label>
+            <label className="flex items-start gap-2 text-xs">
+              <input type="checkbox" checked={clearHistory} onChange={e => setClearHistory(e.target.checked)} />
+              Also permanently clear only my old closed MCX primary paper trade history.
+            </label>
+            {(status.open_position_count > 0 || status.enabled || status.auto_execute || leaseActive || resetBlocked) &&
+              <p role="alert" className="text-amber-800 text-xs">Stop scheduling, resolve open positions and pending orders, and wait for any active debate to finish before activation.</p>}
+            <button type="button" onClick={activateWallet} disabled={!canReset || busy} className="px-3 py-2 rounded-xl bg-cyan-700 text-white font-bold text-xs disabled:opacity-50">
+              {clearHistory ? 'Activate ₹5,000 & clear old closed MCX trades' : 'Activate ₹5,000 & retain history'}
+            </button>
+          </div>
+        )}
+        {profileActive && !canAuto && <p className="text-amber-800 text-xs">Auto-execution blocked until the exact selected future/expiry mapping, commodity specifications, calendar and paper-only operator verification are available.</p>}
+      </section>
+
       {/* Auto-Debate Control Strip (matches NIFTY 50) */}
       <section className="bg-white border border-slate-200 rounded-2xl p-3 sm:p-4 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={busy || !future || !expiry}
+              disabled={busy || (!status?.enabled && (!future || !expiry || (auto && !canAuto)))}
               onClick={() => configure(!status?.enabled)}
               className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
                 status?.enabled
@@ -622,9 +676,9 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false }) {
 
           <div className="flex flex-wrap items-center gap-2">
             <label className="inline-flex items-center gap-1.5 text-xs font-medium text-ink">
-              <input type="checkbox" checked={auto} disabled={!status?.execution_available} onChange={(e) => setAuto(e.target.checked)} />
-              Auto-Execute Judge Trades
-              {!status?.execution_available && (
+              <input type="checkbox" checked={auto} disabled={!canAuto && !auto} onChange={(e) => setAuto(e.target.checked)} />
+              Auto-Execute Judge Paper Trades
+              {!canAuto && (
                 <span className="px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] text-[10px] font-bold">Disabled</span>
               )}
             </label>
@@ -651,11 +705,11 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false }) {
           </label>
           <label className="text-[11px] font-semibold text-slate-700">
             Lots
-            <input className={field} type="number" min="1" max="20" value={lots} onChange={(e) => setLots(Number(e.target.value))} />
+            <input className={field} type="number" min="1" max={profileActive ? "1" : "20"} disabled={profileActive} value={lots} onChange={(e) => setLots(Number(e.target.value))} />
           </label>
           <label className="text-[11px] font-semibold text-slate-700">
             Daily Trade Cap
-            <input className={field} type="number" min="0" max="100" value={cap} onChange={(e) => setCap(Number(e.target.value))} />
+            <input className={field} type="number" min={profileActive ? "1" : "0"} max={profileActive ? "3" : "100"} value={cap} onChange={(e) => setCap(Number(e.target.value))} />
           </label>
           <div className="flex gap-2">
             {status?.enabled && (

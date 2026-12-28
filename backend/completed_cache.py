@@ -153,7 +153,8 @@ def candle_slot(row, interval):
     return datetime.fromtimestamp(row['time'], IST).date() if interval == 'ONE_DAY' else row['time']
 
 
-def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=False, known_history_only=False):
+def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=False, known_history_only=False,
+                                newest_minute_gap=False, deferred_slots=()):
     """Return a single contiguous missing/unconfirmed run in the required 200 slots.
 
     'seed' is true only when no internally valid completed evidence exists.
@@ -189,14 +190,36 @@ def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=F
     valid_confirmed={candle_slot(r,interval) for r in valid if allow_observed or 'websocket' not in r.get('provenance','')}
     diag=candle_diagnostics(confirmed,cutoff,frame,bounds)
     missing=set(diag['missing_keys']) | (set(expected)-valid_confirmed)
+    # Optional exact MCX minute policy. Return all actual missing keys in
+    # the bounded horizon for the caller's retry bookkeeping, without
+    # changing any default NIFTY or non-minute recovery behavior.
+    details={}
+    if newest_minute_gap:
+        if interval != 'ONE_MINUTE' or not known_history_only:
+            raise ValueError('Newest minute gap policy requires an exact futures minute horizon')
+        missing &= set(expected)
+        details['missing_slots']=missing.copy()
+        eligible=missing-set(deferred_slots)
+        # Keep the first genuinely cold seed bounded as before. Once data
+        # exists (or an empty seed is deferred), repair newest actual gaps.
+        newest=bool(valid or deferred_slots)
+    else:
+        eligible=missing
+        newest=False
     run=[]
-    for slot in expected:
-        if slot in missing:
+    for slot in reversed(expected) if newest else expected:
+        if slot in eligible:
+            # Across midnight/closed sessions, adjacent expected keys are
+            # not a contiguous 1-minute interval; never span that break.
+            if newest and run and run[-1]-slot != 60:
+                break
             run.append(slot)
         elif run:
             break
+    if newest:
+        run.reverse()
     if not run:
-        return {'seed':False,'slots':set(),'from':None,'to':None}
+        return {'seed':False,'slots':set(),'from':None,'to':None,**details}
     def start(slot):
         if interval == 'ONE_DAY':
             return datetime.combine(slot,bounds(slot)[0],IST)
@@ -204,7 +227,7 @@ def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=F
     first,last=start(run[0]),start(run[-1])
     session_end=datetime.combine(last.date(),bounds(last.date())[1],IST)
     end=session_end if interval == 'ONE_DAY' else min(last+timedelta(minutes=MINUTES[interval]),session_end)
-    return {'seed':not valid,'slots':set(run),'from':first,'to':min(end,now)}
+    return {'seed':not valid,'slots':set(run),'from':first,'to':min(end,now),**details}
 
 
 def series_storage_key(key):

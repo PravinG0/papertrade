@@ -866,8 +866,10 @@ async def place_mcx_paper_endpoint(
             risk=long_risk(entry,sl,qty,lambda b,s:calculate_mcx_charges(b,s)['total_charges'])
             pnl=sum(float(t.get('net_pnl') or 0) for t in data.get('trades',[]) if (d:=parse_time(t.get('closed_at'))) and d.date()==now.date())
             cash=float(data['cash_balance']); start=cash-pnl
-            if risk>cash*settings.MCX_MAX_RISK_PCT/100 or max(0,-pnl)+risk>start*settings.MCX_MAX_DAILY_LOSS_PCT/100: raise ValueError('MCX risk budget exceeded')
-        return await place_mcx_paper_order(current_user.id, contract, lots, entry, sl, tgt, datetime.now(ZoneInfo("Asia/Kolkata")),guard=guard,request_id=request_id,fingerprint=fingerprint)
+            from mcx_market import small_mcx_active
+            if not small_mcx_active(data) and (risk>cash*settings.MCX_MAX_RISK_PCT/100 or max(0,-pnl)+risk>start*settings.MCX_MAX_DAILY_LOSS_PCT/100): raise ValueError('MCX risk budget exceeded')
+            if small_mcx_active(data) and lots!=1: raise ValueError('MCX ₹5,000 paper wallet requires exactly one broker lot.')
+        return await place_mcx_paper_order(current_user.id, contract, lots, entry, sl, tgt, datetime.now(ZoneInfo("Asia/Kolkata")),guard=guard,request_id=request_id,fingerprint=fingerprint,projected_risk=validation['metrics']['net_risk'])
     except (ValueError,TypeError) as exc:
         raise HTTPException(400, str(exc))
 

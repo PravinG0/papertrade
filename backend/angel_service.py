@@ -98,6 +98,8 @@ class AngelService:
         self._candle_min_interval: float = 2.0
         self._candle_cooldown_until: float = 0.0
         self._historical_rejections = 0
+        # Exact MCX 1m slots only; transient local empty-result cooldown.
+        self._mcx_minute_retry_after: dict[tuple[str,int],float] = {}
         self._candle_inflight: dict[str, asyncio.Task] = {}
 
         # Live-quote plumbing (SmartAPI allows ~1 quote request / second)
@@ -799,6 +801,41 @@ class AngelService:
             if task.done() and self._candle_inflight.get(cache_key) is task:
                 self._candle_inflight.pop(cache_key, None)
 
+    _MCX_MINUTE_RETRY_SECONDS = 15 * 60
+    _MCX_MINUTE_RETRY_MAX_SLOTS = 800
+
+    def _mcx_minute_plan(self, key, rows, now, bounds, *, allow_observed):
+        """Plan only actual gap slots and prune local cooldowns by exact key."""
+        from completed_cache import missing_confirmation_window
+        clock=time.monotonic()
+        retry=self._mcx_minute_retry_after
+        for item,expiry in list(retry.items()):
+            if expiry<=clock:
+                retry.pop(item,None)
+        deferred={slot for (series,slot) in retry if series==key}
+        plan=missing_confirmation_window(rows,now,'ONE_MINUTE',bounds,
+                 allow_observed=allow_observed,known_history_only=True,
+                 newest_minute_gap=True,deferred_slots=deferred)
+        for slot in deferred-plan['missing_slots']:
+            retry.pop((key,slot),None)
+        return plan
+
+    def _defer_mcx_minute_response(self, key, rows, now, bounds, target_slots, *, allow_observed):
+        # Called only for an HTTP 200 / broker-success response. Defer only
+        # requested slots still missing after validation/merge, never a valid
+        # candle or unrelated gap. The next regular warmup can try other gaps.
+        plan=self._mcx_minute_plan(key,rows,now,bounds,allow_observed=allow_observed)
+        unresolved=set(target_slots)&plan['missing_slots']
+        retry=self._mcx_minute_retry_after
+        expiry=time.monotonic()+self._MCX_MINUTE_RETRY_SECONDS
+        for slot in unresolved:
+            retry[(key,slot)]=expiry
+        while len(retry)>self._MCX_MINUTE_RETRY_MAX_SLOTS:
+            retry.pop(min(retry,key=retry.get),None)
+        if unresolved:
+            logger.info("MCX_MINUTE_RECOVERY_DEFERRED unresolved_slots=%d retry_after_sec=%d",
+                        len(unresolved),self._MCX_MINUTE_RETRY_SECONDS)
+
     async def _fetch_candles_singleflight(
         self,
         sym_norm: str,
@@ -928,12 +965,17 @@ class AngelService:
         target_slots = set()
         precise_nifty = bool(use_completed and self._canonical_key(cache_key) and self._nifty_underlying(sym_norm,contract))
         precise_history = precise_nifty or precise_mcx
+        mcx_minute=precise_mcx and angel_interval=='ONE_MINUTE'
+        allow_observed=(self._allows_nifty_paper_ws(sym_norm,contract) or
+                        (precise_mcx and self._allows_observed_analysis(sym_norm,contract)))
         if precise_history:
             from completed_cache import missing_confirmation_window
-            plan=missing_confirmation_window(prev_entry[1] if prev_entry else [],now_dt,angel_interval,bounds_fn,
-                                             allow_observed=(self._allows_nifty_paper_ws(sym_norm,contract) or
-                                                (precise_mcx and self._allows_observed_analysis(sym_norm,contract))),
-                                             known_history_only=precise_mcx)
+            if mcx_minute:
+                plan=self._mcx_minute_plan(cache_key,prev_entry[1] if prev_entry else [],now_dt,bounds_fn,
+                                          allow_observed=allow_observed)
+            else:
+                plan=missing_confirmation_window(prev_entry[1] if prev_entry else [],now_dt,angel_interval,bounds_fn,
+                                                 allow_observed=allow_observed,known_history_only=precise_mcx)
             if not plan['seed']:
                 target_slots=plan['slots']
                 if not target_slots:
@@ -1122,6 +1164,10 @@ class AngelService:
                         continue
 
                 if not parsed:
+                    if mcx_minute:
+                        entry=self._completed_candles.get(cache_key) or prev_entry
+                        self._defer_mcx_minute_response(cache_key,entry[1] if entry else [],datetime.now(IST),
+                                                        bounds_fn,target_slots,allow_observed=allow_observed)
                     last_code = "EMPTY_CANDLES"
                     last_reason = f"Angel One returned empty or invalid historical candles for {sym_norm}."
                     break
@@ -1142,7 +1188,10 @@ class AngelService:
                             if 'websocket' not in r.get('provenance','')}
                         incoming=[r for r in incoming if candle_slot(r,angel_interval) not in confirmed
                                   and (not (targeted_gap or precise_mcx) or candle_slot(r,angel_interval) in target_slots)]
-                        if targeted_gap and not incoming:
+                        if (targeted_gap or mcx_minute) and not incoming:
+                            if mcx_minute:
+                                self._defer_mcx_minute_response(cache_key,old[1] if old else [],datetime.now(IST),
+                                                                bounds_fn,target_slots,allow_observed=allow_observed)
                             logger.info(
                                 "%s_HISTORICAL_MERGE timeframe=%s request_at=%.6f accepted_slots=0 new_slots=0 confirmed_existing_slots=0",
                                 "MCX" if precise_mcx else "NIFTY", angel_interval, requested_at,
@@ -1153,6 +1202,9 @@ class AngelService:
                     snapshot = (requested_at,candles)
                     changed = old is None or old[1] != candles
                     self._completed_candles[cache_key]=snapshot
+                    if mcx_minute:
+                        self._defer_mcx_minute_response(cache_key,candles,datetime.now(IST),
+                                                        bounds_fn,target_slots,allow_observed=allow_observed)
                     if precise_history:
                         existing_slots = {candle_slot(r, angel_interval) for r in old[1]} if old else set()
                         accepted_slots = {candle_slot(r, angel_interval) for r in incoming}
@@ -1944,6 +1996,14 @@ class AngelService:
         await self.refresh_market_cache(symbol,contract)
         ex,tok,_=self._market_identity(symbol,contract); keys=self._market_keys(symbol,contract)
         mcx_future=self._mcx_future(symbol,contract)
+        if mcx_future and self._mcx_minute_retry_after:
+            # WS may fill a deferred slot before the next REST cycle. Purge
+            # fulfilled/out-of-window entries even when readiness is now READY.
+            minute_key=keys['1m']
+            from mcx_market import historical_mcx_bounds
+            minute_rows=self._completed_candles.get(minute_key,(0,[]))[1]
+            self._mcx_minute_plan(minute_key,minute_rows,datetime.now(IST),historical_mcx_bounds,
+                                  allow_observed=self._allows_observed_analysis(symbol,contract))
         readiness_map = {r['timeframe']: r for r in self.historical_readiness(symbol, contract, execution_only=not mcx_future)}
         results={}
         for frame in sorted(FRAME_SPANS, key=lambda f:(0 if 0 < readiness_map[f]['missing'] <= 15 else 1, self._series_backfill_attempts.get(keys[f],0))):

@@ -251,6 +251,116 @@ def mcx_technical_summary(candles: list[dict], spot: float) -> dict:
     }
 
 
+# A user-approved, separate capital epoch in the existing per-owner MCX paper ledger.
+# Historic positions/trades/events are retained; no ledger reset or auto-enable.
+MCX_SMALL_PROFILE = "small_capital_5000"
+MCX_SMALL_INITIAL = 5000.
+MCX_SMALL_POSITION_MAX = 1500.
+MCX_SMALL_DAILY_RISK = 700.
+MCX_SMALL_DAILY_ENTRIES = 3
+
+
+def small_mcx_active(data):
+    return (data.get('wallet_profile') or {}).get('id') == MCX_SMALL_PROFILE
+
+
+def activate_small_mcx_wallet(data, now, *, clear_closed_history=False):
+    """Explicit, idempotent migration inside the existing wallet transaction."""
+    from adaptive_memory import parse_time
+    if small_mcx_active(data):
+        return False
+    cfg=data.get('ai_config') or {}
+    lease=parse_time(cfg.get('lease_until'))
+    if data.get('positions'):
+        raise ValueError('Close existing MCX paper positions before activating ₹5,000 profile; no history was changed.')
+    if cfg.get('enabled') or cfg.get('auto_execute') or (lease and lease>now):
+        raise ValueError('Stop MCX scheduling and wait for any active debate lease before activating ₹5,000 profile.')
+    old_initial=float(data['initial_capital']); old_cash=float(data['cash_balance'])
+    if not all(math.isfinite(v) for v in (old_initial,old_cash)) or old_initial<=0:
+        raise ValueError('Invalid existing MCX wallet; reconcile before activating ₹5,000 profile.')
+    trades=data.get('trades',[])
+    # Only the owner's existing closed primary MCX paper rows may be cleared,
+    # never active positions, replay/candles, debates, or other ledgers.
+    if clear_closed_history and any(
+        not isinstance(t,dict) or not parse_time(t.get('closed_at')) or t.get('status','CLOSED')!='CLOSED' for t in trades
+    ):
+        raise ValueError('Cannot clear MCX history containing unresolved or malformed trade records.')
+    now=now.astimezone(IST)
+    pre_entries=sum(bool((d:=parse_time(t.get('entered_at'))) and d.date()==now.date()) for t in trades)
+    pre_losses=sum(max(0.,-float(t.get('net_pnl') or 0)) for t in trades
+                   if (d:=parse_time(t.get('closed_at'))) and d.date()==now.date())
+    prior_pnl=sum(float(t.get('net_pnl') or 0) for t in trades)
+    if not all(math.isfinite(v) for v in (prior_pnl,pre_losses)):
+        raise ValueError('Invalid historic MCX P&L; reconcile before profile activation.')
+    data['wallet_profile']={'id':MCX_SMALL_PROFILE,'activated_at':now.isoformat(),
+        'prior_initial_capital':old_initial,'prior_cash_balance':old_cash,
+        'prior_trade_count':len(trades),'prior_realized_pnl':round(prior_pnl,2),
+        'closed_history_cleared':bool(clear_closed_history),
+        'prior_day_entries':pre_entries if clear_closed_history else 0,
+        'prior_day_losses':round(pre_losses,2) if clear_closed_history else 0.,
+        'safety_carryover_date':now.date().isoformat()}
+    if clear_closed_history:
+        data['trades']=[]
+    data['initial_capital']=MCX_SMALL_INITIAL
+    data['cash_balance']=MCX_SMALL_INITIAL
+    data.setdefault('wallet_events',[]).append({'event':'PAPER_CAPITAL_PROFILE_ACTIVATED',
+        'profile':MCX_SMALL_PROFILE,'closed_trade_rows_cleared':len(trades) if clear_closed_history else 0,'cash_before':old_cash,'cash_after':MCX_SMALL_INITIAL,
+        'cash_delta':round(MCX_SMALL_INITIAL-old_cash,2),'timestamp':now.isoformat()})
+    return True
+
+
+def small_mcx_entry_guard(data, now, entry, sl, target, qty, projected_risk):
+    """Hard profile limits shared by real paper fills from manual + auto routes."""
+    from adaptive_memory import parse_time
+    from risk_budget import long_risk
+    if not small_mcx_active(data):
+        return
+    if data.get('positions'):
+        raise ValueError('MCX ₹5,000 wallet: one open position maximum')
+    now=now.astimezone(IST)
+    try:
+        premium=float(entry)*qty
+        fee=lambda b,s:calculate_mcx_charges(b,s)['total_charges']
+        all_in=premium+fee(premium,premium)
+        base_risk=long_risk(entry,sl,qty,fee)
+        projection=float(projected_risk)
+        if not math.isfinite(projection) or projection<=0:
+            raise ValueError("MCX projected executable risk required.")
+        risk=max(base_risk,projection)
+        cash=float(data['cash_balance'])
+        if not all(math.isfinite(n) for n in (premium,all_in,risk,cash)) or risk<=0:
+            raise ValueError('Invalid projected MCX paper risk')
+        if all_in>MCX_SMALL_POSITION_MAX:
+            raise ValueError('MCX NO TRADE: actual lot plus estimated charges exceeds ₹1,500 position cap.')
+        if all_in>cash:
+            raise ValueError('MCX ₹5,000 wallet: insufficient cash including estimated charges.')
+        # Count actual entries, including manual fills, even when historic profile
+        # entries occurred earlier today. Losses cannot be reset by profile migration.
+        trades=data.get('trades',[])
+        entries=[t for t in trades if (d:=parse_time(t.get('entered_at'))) and d.date()==now.date()]
+        profile=data['wallet_profile']
+        carry=profile.get('safety_carryover_date')==now.date().isoformat()
+        if len(entries)+(int(profile.get('prior_day_entries',0)) if carry else 0)>=MCX_SMALL_DAILY_ENTRIES:
+            raise ValueError('MCX ₹5,000 wallet: maximum three actual entries per day.')
+        losses=sum(max(0.,-float(t.get('net_pnl') or 0)) for t in trades
+                   if (d:=parse_time(t.get('closed_at'))) and d.date()==now.date())
+        if carry: losses+=float(profile.get('prior_day_losses',0))
+        if not math.isfinite(losses+risk) or losses+risk>MCX_SMALL_DAILY_RISK:
+            raise ValueError('MCX ₹5,000 wallet: daily ₹700 emergency projected risk budget exceeded.')
+    except (TypeError,OverflowError,KeyError) as exc:
+        raise ValueError('Invalid MCX paper risk inputs') from exc
+
+
+def exact_mcx_ticks(contract, *prices):
+    try:
+        tick=Decimal(str(contract.tick_size))
+        return tick.is_finite() and tick>0 and all(
+            Decimal(str(p)).is_finite() and Decimal(str(p))%tick==0 for p in prices
+        )
+    except (InvalidOperation,ValueError,TypeError):
+        return False
+
+
 def _empty_mcx_ledger() -> dict:
     return {"initial_capital": 1000000.0, "cash_balance": 1000000.0, "positions": [], "trades": []}
 
@@ -262,13 +372,16 @@ async def get_mcx_paper_state(user_id: int, *, ledger="paper") -> dict:
     from adaptive_memory import parse_time
     positions = [{**p, 'exit_due':bool(p.get('exit_intent') or position_due(p,now)), 'quote_stale': not (parse_time(p.get('last_monitored_at')) and 0<=(now-parse_time(p.get('last_monitored_at'))).total_seconds()<=10)} for p in data.get("positions", [])]
     trades = data.get("trades", [])
-    realized = round(sum(float(t.get("net_pnl") or 0) for t in trades), 2)
+    profile_trades=[t for t in trades if t.get("wallet_profile")==MCX_SMALL_PROFILE] if small_mcx_active(data) else trades
+    realized = round(sum(float(t.get("net_pnl") or 0) for t in profile_trades), 2)
     unrealized = round(sum(float(p.get("unrealized_pnl") or 0) for p in positions), 2)
     margin_used = round(sum(float(p.get("entry_price", 0)) * int(p.get("quantity", 0)) for p in positions), 2)
     return {
         "initial_capital": float(data.get("initial_capital", 1000000.0)),
         "cash_balance": round(float(data.get("cash_balance", 1000000.0)), 2),
         "margin_used": margin_used,
+        "wallet_profile": data.get("wallet_profile"),
+        "historical_realized_pnl": round(sum(float(t.get("net_pnl") or 0) for t in trades),2),
         "realized_pnl": realized,
         "unrealized_pnl": unrealized,
         "positions": positions,
@@ -300,7 +413,7 @@ async def place_mcx_paper_order(
     stop_loss: float,
     target: float,
     now: datetime,
-    *, ledger="paper", debate_id=None, guard=None, request_id=None, fingerprint=None,
+    *, ledger="paper", debate_id=None, guard=None, request_id=None, fingerprint=None, projected_risk=None,
 ) -> dict:
     """Execute an isolated MCX CRUDEOIL option BUY CE/PE paper trade."""
     import uuid
@@ -334,6 +447,12 @@ async def place_mcx_paper_order(
             return previous
         if debate_id and any(p.get('debate_id') == debate_id for p in data.get('positions', []) + data.get('trades', [])):
             raise ValueError("MCX debate already executed in this wallet")
+        if ledger=='paper' and small_mcx_active(data):
+            if lots!=1:
+                raise ValueError('MCX ₹5,000 paper wallet requires exactly one broker lot.')
+            if not exact_mcx_ticks(contract,entry_price,stop_loss,target):
+                raise ValueError('MCX NO TRADE: entry, stop and target must match the exact broker contract tick.')
+            small_mcx_entry_guard(data,now,entry_price,stop_loss,target,qty,projected_risk)
         if guard:
             guard(data)
         cash = float(data.get("cash_balance", 1000000.0))
@@ -361,6 +480,9 @@ async def place_mcx_paper_order(
             "debate_id": debate_id,
             "source": "AI" if debate_id else "MANUAL",
         }
+        if ledger=="paper" and small_mcx_active(data):
+            pos["wallet_profile"]=MCX_SMALL_PROFILE
+            pos["projected_risk"]=float(projected_risk)
         data["cash_balance"] = round(cash - cost, 2)
         data.setdefault('wallet_events',[]).append({'position_id':pos['id'],'event':'ENTRY','cash_before':cash,'cash_after':data['cash_balance'],'cash_delta':-cost,'timestamp':pos['entered_at']})
         data.setdefault("positions", []).insert(0, pos)

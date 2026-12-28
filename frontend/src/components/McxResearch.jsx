@@ -188,7 +188,7 @@ export default function McxResearch({ signedIn, userId }) {
       </div>}
     </header>
     <nav className="grid grid-cols-3 gap-2 rounded-xl bg-white border border-slate-200 p-2" aria-label="MCX terminal tabs">{[['trade','Option Buy/Sell'],['chat','Chat'],['history','History']].map(([key,label])=><button key={key} onClick={()=>setTab(key)} aria-pressed={tab===key} className={`rounded-lg px-2 py-3 text-xs sm:text-sm font-semibold ${tab===key?'bg-cyan-700 text-white':'text-ink bg-[#eef1f6]'}`}>{label}</button>)}</nav>
-    {tab==='chat' && <McxDebatePanel future={contract} expiry={market?.selected_expiry} marketOpen={marketOpen}/>}
+    {tab==='chat' && <McxDebatePanel future={contract} expiry={market?.selected_expiry} marketOpen={marketOpen} resetBlocked={Boolean(pendingRequest || buying)} onWalletProfileChange={loadMcxPaper}/>}
     {tab==='history' && <McxHistory paper={mcxPaper}/>}
     <div hidden={tab!=='trade'} className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
     <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
@@ -273,9 +273,10 @@ export default function McxResearch({ signedIn, userId }) {
     {mcxPaper && (
       <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="font-bold text-sm text-ink">MCX Paper Wallet · Cash ₹{price(mcxPaper.cash_balance)} · Realized ₹{price(mcxPaper.realized_pnl)} · Open ({mcxPaper.positions?.length || 0})</div>
+          <div className="font-bold text-sm text-ink">{mcxPaper.wallet_profile?.id === "small_capital_5000" ? "₹5,000 MCX Paper Wallet" : "MCX Paper Wallet"} · Cash ₹{price(mcxPaper.cash_balance)} · Realized ₹{price(mcxPaper.realized_pnl)} · Open ({mcxPaper.positions?.length || 0})</div>
           {!!mcxPaper.positions?.length && <button type="button" onClick={handleMcxSquareoff} className="px-2.5 py-1 rounded bg-rose-600 text-white font-semibold">Square Off MCX</button>}
         </div>
+        {mcxPaper.wallet_profile?.id === "small_capital_5000" && <p className="text-slate-600">One lot · ₹1,500 all-in position cap · 3 entries/day · ₹700 daily projected loss limit.</p>}
         {mcxPaper.positions?.some(p=>p.exit_due) && <p role="alert" className="bg-amber-50 text-amber-900 rounded p-2">Square-off due. Open positions remain unresolved until a fresh executable bid is available. Check feed and contract expiry.</p>}
         {pendingRequest && <button type="button" disabled={buying} onClick={()=>handleMcxBuy(pendingRequest.symbol)} className="p-2 rounded bg-[#fef3c7] text-[#92400e] font-semibold">Check / retry pending order: {pendingRequest.symbol}</button>}
         {orderMsg && <div className="p-2 rounded bg-cyan-50 text-cyan-900 font-medium">{orderMsg}</div>}
