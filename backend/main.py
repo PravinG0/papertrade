@@ -1545,7 +1545,7 @@ async def get_latest_debate_endpoint(
     current_user: Optional[UserModel] = Depends(get_current_user),
 ):
     """The signed-in user's latest debate (never triggers a new debate)."""
-    return debate_engine.get_latest_debate(symbol=symbol, user_id=current_user.id if current_user else None)
+    return await debate_engine.get_latest_saved_debate(symbol=symbol, user_id=current_user.id if current_user else None)
 
 
 @app.get("/api/debate/history")
