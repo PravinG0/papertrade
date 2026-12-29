@@ -1,4 +1,4 @@
-"""Shared bounded request & per-model quota/circuit-breaker manager for Gemini.
+"""Per-model request quota/circuit breaker and shared input-token budget for Gemini.
 Local limits are conservative safety ceilings, not Google project entitlements.
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ from datetime import datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from api_quota import QuotaExceeded, RollingQuota
+from api_quota import QuotaExceeded, RollingQuota, retry_after
 from config import gemini_models_for_role, settings
 from token_budget import estimated_input, reconcile, reserve, summary
 from debate_runtime import measure, _trace
@@ -175,27 +175,37 @@ async def check_debate_quota(roles: tuple[str, ...] = ("bull", "bear", "judge"),
                 return True
         return False
     if not plan(0, rows):
-        raise QuotaExceeded(f"Insufficient Gemini quota for combined debate roles: {', '.join(roles)}")
-    # Also account for the unchanged application-wide safety budget. This avoids
-    # beginning a three-agent debate when the global budget cannot finish it.
-    global_status = quota.summary(global_data)["gemini"]
-    if global_status["cooldown_seconds"] > 0 or any(
-            row["used"] + len(roles) > row["limit"] for row in global_status["windows"].values()):
-        raise QuotaExceeded("Insufficient Gemini quota in the application-wide request budget/cooldown")
+        # Stable counters only; do not include prompts or provider response bodies.
+        detail = "; ".join(
+            f"{m}: rpm {len(row['rpm_hits'])}/{model_limits(m)['rpm']}, "
+            f"rpd {row['rpd_used']}/{model_limits(m)['rpd']}, "
+            f"cooldown {max(0, float(row['cooldown_until'])-now):.0f}s"
+            for m,row in rows.items())
+        raise QuotaExceeded(f"Insufficient Gemini quota for combined debate roles: {', '.join(roles)} ({detail})")
+    # Google enforces request limits per model within the project. Each role
+    # above is planned against the same persisted per-model counters, including
+    # fallback capacity. The former aggregate rolling request cap double-counted
+    # independent models and could block an otherwise eligible debate.
+    # Keep the separate conservative shared input-token budget.
     token_state = summary(global_data, settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
     if token_state["used_or_reserved"] + len(roles) * est_tokens_per_agent > token_state["limit"]:
         raise QuotaExceeded("Insufficient Gemini quota in the application-wide input token budget")
 
 
 async def _reserve_request_and_tokens(kwargs):
-    """One global transaction instead of two; failed requests retain charges."""
+    """Reserve shared tokens; keep legacy request counters as telemetry only."""
     global _global_cache
     amount = estimated_input(kwargs.get("contents"), kwargs.get("config"))
     def apply(data):
-        delay = quota.reserve(data, "gemini", quota.clock())
-        if delay:
-            return None, f"gemini request budget/cooldown exhausted; retry in {delay:.1f}s"
+        # Retain bounded aggregate history for diagnostics/rollback, not as
+        # another request gate. Per-model reservation is authoritative.
+        now = quota.clock()
+        quota.prune_expired(data, now)
         ident = reserve(data, time.time(), amount, settings.GEMINI_MAX_INPUT_TOKENS_PER_MINUTE)
+        if ident:
+            row = data.setdefault("gemini", {"attempts": [], "cooldown": 0, "denied": 0, "rate_errors": 0})
+            row.setdefault("attempts", []).append(now)
+            row["attempts"] = row["attempts"][-2048:]
         return ident, None if ident else "Gemini local input-token minute budget exhausted."
     async with quota.lock:
         if quota.storage:
@@ -404,9 +414,11 @@ async def _generate_once(client, *, is_fallback: bool = False, **kwargs):
             is_429 = str(code) == "429" or "RESOURCE_EXHAUSTED" in msg
             is_503 = str(code) == "503" or "UNAVAILABLE" in msg or "503" in msg
             is_timeout = isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "timeout" in msg.lower()
-            if is_429:
-                await quota.penalize("gemini", 60)
-                _global_cache = None
+            # Provider errors are handled on the affected model, not by
+            # blocking every healthy model in the project. Respect a longer
+            # explicit provider Retry-After when one is supplied.
+            headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+            model_retry = max(60.0, retry_after(headers, default=60)) if is_429 else 45.0
 
             def _record_err(data):
                 now_err = time.time()
@@ -417,7 +429,7 @@ async def _generate_once(client, *, is_fallback: bool = False, **kwargs):
                                      f"{type(exc).__name__}: HTTP 503" if is_503 else
                                      "Gemini request timed out" if is_timeout else type(exc).__name__)
                 if is_429:
-                    row["cooldown_until"] = max(float(row.get("cooldown_until") or 0.0), now_err + 60.0)
+                    row["cooldown_until"] = max(float(row.get("cooldown_until") or 0.0), now_err + model_retry)
                 elif is_503 or is_timeout or row["consecutive_failures"] >= 2:
                     row["cooldown_until"] = max(float(row.get("cooldown_until") or 0.0), now_err + 45.0)
 
