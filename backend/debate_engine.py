@@ -720,6 +720,25 @@ class DebateEngine:
         logger.info("Debate session #%s saved with verdict %s; sources=%s/%s/%s", debate_id, judge_output.verdict, bull_output.analysis_source, bear_output.analysis_source, judge_output.analysis_source)
         return session
 
+    async def get_latest_saved_debate(
+        self, symbol: Optional[str] = None, user_id: Optional[int] = None
+    ) -> Optional[DebateSession]:
+        """Read the latest saved account session, independent of process cache."""
+        if user_id is None:
+            return None
+        stmt = select(DebateRecordModel.payload).where(DebateRecordModel.user_id == user_id)
+        if symbol:
+            stmt = stmt.where(DebateRecordModel.symbol == normalize_index_symbol(symbol))
+        stmt = stmt.order_by(DebateRecordModel.created_at.desc(), DebateRecordModel.id.desc()).limit(1)
+        async with async_session_factory() as session:
+            payload = (await session.execute(stmt)).scalar_one_or_none()
+        if payload is None:
+            return None
+        result = DebateSession.model_validate(json.loads(payload))
+        if result.user_id != user_id:
+            return None
+        return result
+
     def get_latest_debate(
         self, symbol: Optional[str] = None, user_id: Optional[int] = None
     ) -> Optional[DebateSession]:
