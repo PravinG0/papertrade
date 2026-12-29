@@ -105,11 +105,46 @@ async def test_success_does_not_clear_concurrent_circuit(fresh_gateway):
     assert not await gw.can_use_model(model)
 
 @pytest.mark.asyncio
-async def test_preflight_global_request_budget(fresh_gateway, monkeypatch):
+async def test_legacy_global_request_cap_and_cooldown_do_not_block_healthy_models(fresh_gateway, monkeypatch):
     monkeypatch.setattr(gw,'quota',RollingQuota({'gemini':((60,2),(86400,100))}))
-    with pytest.raises(QuotaExceeded,match='application-wide'):
+    now=time.time()
+    gw.quota.state['gemini']={'attempts':[now-1,now-2]*100,'cooldown':now+60,'denied':1,'rate_errors':1}
+    before=list(gw.quota.state['gemini']['attempts'])
+    await gw.check_debate_quota(('bull','bear','judge'))
+    assert gw.quota.state['gemini']['attempts']==before
+    client=SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(
+        generate_content=lambda **kw: asyncio.sleep(0,result=SimpleNamespace(usage_metadata=SimpleNamespace(prompt_token_count=12))))))
+    await gw.generate(client,model='gemini-3.1-flash-lite',contents='hello')
+    assert gw._model_state['gemini-3.1-flash-lite']['rpd_used']==1
+
+
+@pytest.mark.asyncio
+async def test_shared_input_token_cap_is_still_enforced(fresh_gateway,monkeypatch):
+    monkeypatch.setattr(gw.settings,'GEMINI_MAX_INPUT_TOKENS_PER_MINUTE',100)
+    with pytest.raises(QuotaExceeded,match='application-wide input token'):
         await gw.check_debate_quota(('bull','bear','judge'))
-    assert gw.quota.state=={}
+    with pytest.raises(QuotaExceeded,match='input-token'):
+        await gw._reserve_request_and_tokens({'contents':'hello'})
+
+
+@pytest.mark.asyncio
+async def test_actual_429_preserves_model_cooldown_and_allows_healthy_fallback(fresh_gateway):
+    class Provider429(RuntimeError):
+        code=429
+        response=SimpleNamespace(headers={'Retry-After':'120'})
+    async def generate_content(**kwargs):
+        if kwargs['model']=='gemini-3.1-flash-lite':
+            raise Provider429('RESOURCE_EXHAUSTED')
+        return SimpleNamespace(usage_metadata=SimpleNamespace(prompt_token_count=12))
+    client=SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    with pytest.raises(Provider429):
+        await gw.generate(client,model='gemini-3.1-flash-lite',contents='hello')
+    assert gw._model_state['gemini-3.1-flash-lite']['cooldown_until']-time.time()>115
+    assert not await gw.can_use_model('gemini-3.1-flash-lite')
+    assert await gw.can_use_model('gemini-3.5-flash-lite')
+    await gw.check_debate_quota(('bull','bear','judge'))
+    await gw.generate(client,is_fallback=True,model='gemini-3.5-flash-lite',contents='hello')
+    assert gw._model_state['gemini-3.5-flash-lite']['rpd_used']==1
 
 
 @pytest.mark.asyncio
