@@ -172,6 +172,51 @@ def validate_direction(snapshot, verdict, confidence, min_confidence=8):
     return {'version':VERSION,'eligible':not reasons,'reasons':reasons,'checks':checks,'regime':market_regime(frames)}
 
 
+# The NIFTY paper Judge decides direction. Downstream validators enforce
+# data integrity and actual execution/risk only; other underlyings unchanged.
+NIFTY_JUDGE_PAPER_POLICY = 'nifty-judge-paper-v1'
+
+
+def validate_paper_judge(snapshot, verdict, confidence, min_confidence=8):
+    """NIFTY-only live evidence readiness, not a second strategy judgment."""
+    if snapshot.get('symbol')!='NIFTY':
+        return validate_direction(snapshot,verdict,confidence,min_confidence)
+    frames=snapshot.get('timeframes') or {}
+    quality=snapshot.get('data_quality') or {}
+    reasons=[]; checks={}
+    checks['data_quality']=not (nifty_ws_research_only(snapshot) or quality.get('mode')=='RECORDED_TEST' or
+        (quality and (quality.get('analysis_only') or quality.get('status')!='FULL')))
+    if not checks['data_quality']:
+        reasons.append('Partial or invalid market data: analysis only; trade execution blocked.')
+    checks['judge_proposal']=verdict in ('BUY CE','BUY PE')
+    if not checks['judge_proposal']:
+        reasons.append('Judge returned NO TRADE or invalid verdict.')
+    score=number(confidence)
+    checks['valid_confidence']=score is not None and 1<=score<=10
+    if not checks['valid_confidence']:
+        reasons.append('Judge conviction metadata missing or invalid.')
+    checks['data']=snapshot.get('data_status') in ('live','cached') and snapshot.get('spot_fresh') is True and snapshot.get('session_active') is True and (number(snapshot.get('spot_price')) or 0)>0
+    if not checks['data']:
+        reasons.append('Validated live spot/candle data and an active exchange session required.')
+    # Direction is not checked. A neutral/opposing frame is still real data.
+    # Keep actual completed-bar evidence requirements, including legacy live
+    # snapshots that lack the newer quality wrapper.
+    checks['completed_frames']=all(
+        (number((frames.get(frame) or {}).get('last_start')) or 0)>0
+        and (number((frames.get(frame) or {}).get('count')) or 0)>=50
+        and (frames.get(frame) or {}).get('quality','FULL')=='FULL'
+        for frame in FRAMES
+    )
+    if not checks['completed_frames']:
+        reasons.append('Validated completed candles for every required timeframe are missing.')
+    return {'version':VERSION,'policy':NIFTY_JUDGE_PAPER_POLICY,'eligible':not reasons,
+            'reasons':reasons,'checks':checks,'regime':market_regime(frames)}
+
+
+def is_nifty_judge_paper_policy(underlying, validation):
+    return underlying=='NIFTY' and isinstance(validation,dict) and validation.get('policy')==NIFTY_JUDGE_PAPER_POLICY
+
+
 def option_validation(quote, entry, stop, target, quantity, now, fee_fn, min_rr=1.5, max_spread_pct=2., max_age=30.):
     """Check executable spread, exchange time and fee-adjusted payoff; not a fill guarantee."""
     bid,ask,ltp = (number(quote.get(k)) for k in ('bid','ask','ltp'))

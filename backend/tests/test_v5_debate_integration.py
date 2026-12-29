@@ -12,8 +12,9 @@ async def test_quant_rejection_persists_original_ai_proposal(monkeypatch):
     engine=DebateEngine()
     snapshot=MarketSnapshot(symbol='NIFTY',spot_price=25000,ema_20=24990,ema_50=24900,vwap=24980,rsi=60,
         data_status='live',spot_fresh=True,session_active=True,session_reference='VWAP',supertrend_direction='BULLISH',
+        data_quality={'status':'PARTIAL','analysis_only':True},
         timeframes={f:{'direction':'BULLISH'} for f in FRAMES})
-    snapshot.timeframes['15m']={'direction':'BEARISH'}
+    snapshot.timeframes['15m']={'direction':'UNKNOWN'}
     monkeypatch.setattr(engine,'build_snapshot',AsyncMock(return_value=snapshot))
     monkeypatch.setattr('debate_engine.retrieve_memory',AsyncMock(return_value='test evidence'))
     bull=BullAgentOutput(analysis_source='gemini',confidence=9,strike=25000,thesis='up',arguments=['up'])
@@ -26,7 +27,7 @@ async def test_quant_rejection_persists_original_ai_proposal(monkeypatch):
     result=await engine.run_debate('NIFTY',user_id=42)
     assert result.original_judge_verdict=='BUY CE' and result.judge.verdict=='NO_TRADE'
     assert result.original_judge_proposal['recommended_strike']==25000
-    assert not result.quantitative_validation['eligible'] and '15m' in ' '.join(result.quantitative_validation['reasons'])
+    assert not result.quantitative_validation['eligible'] and 'Partial or invalid market data' in ' '.join(result.quantitative_validation['reasons'])
     persist.assert_awaited_once_with(result, strict=True)
     engine.bull_agent.analyze.assert_awaited_once_with(snapshot,memory='test evidence')
     engine.bear_agent.analyze.assert_awaited_once_with(snapshot,memory='test evidence')

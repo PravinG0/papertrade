@@ -859,7 +859,7 @@ export default function DebateArena({
             {/* Auto-Execute Toggle */}
             <label
               className={`flex items-center gap-2 select-none bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 transition-colors ${autoExecutionAllowed ? 'cursor-pointer hover:border-slate-700' : 'opacity-70 cursor-not-allowed'}`}
-              title={autoExecutionAllowed ? 'Automatically execute Judge trades when confidence >= 70%' : 'Disabled in production pending live verification'}
+              title={autoExecutionAllowed ? (currentSymbol === 'NIFTY' ? 'Automatically execute eligible NIFTY paper Judge trades after live data, AI completeness and monetary risk checks' : 'Automatically execute Judge trades when confidence >= 70%') : 'Disabled in production pending live verification'}
             >
               <input
                 type="checkbox"
@@ -872,7 +872,7 @@ export default function DebateArena({
                 Auto-Execute Judge Trades
               </span>
               <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-bold font-mono">
-                {autoExecutionAllowed ? 'Confidence ≥ 70%' : 'Disabled'}
+                {autoExecutionAllowed ? (currentSymbol === 'NIFTY' ? 'Safety checks' : 'Confidence ≥ 70%') : 'Disabled'}
               </span>
             </label>
 

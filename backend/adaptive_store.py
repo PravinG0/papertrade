@@ -48,7 +48,7 @@ async def retrieve_memory(user_id, snapshot, now=None):
         + summarize_trades(extended) + '\nObserved confidence bands (not predicted probabilities): ' + str(calibration))
 
 
-async def guard_auto_fill(db, user_id, order, now=None):
+async def guard_auto_fill(db, user_id, order, now=None, *, nifty_judge_policy=False):
     """Called inside the paper engine's fill lock, before any wallet changes.
 
     Counts new durable provenance and older executed debates by their actual fill date.
@@ -133,7 +133,8 @@ async def guard_auto_fill(db, user_id, order, now=None):
         target = float(order.get('target') or 0)
         entry = float(order['fill_price']); qty = int(order['quantity'])
         reward = (target-entry)*qty - calculate_trade_charges(entry*qty,target*qty,underlying=order['underlying'])['total_charges']
-        rejection = budget_rejection(risk_cfg,risk,open_risk,daily_pnl,reward,order.get('confidence'))
+        rejection = budget_rejection(risk_cfg,risk,open_risk,daily_pnl,reward,order.get('confidence'),
+            require_min_confidence=not (nifty_judge_policy and order['underlying']=='NIFTY'))
         if rejection: return rejection
     except (ValueError,TypeError,KeyError,OverflowError):
         return 'Risk inputs missing or invalid; automatic fill blocked.'

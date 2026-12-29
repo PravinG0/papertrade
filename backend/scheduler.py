@@ -507,7 +507,8 @@ class DebateScheduler:
 
         if verdict not in ("BUY CE", "BUY PE"):
             return
-        if conf_pct < MIN_CONFIDENCE_PCT:
+        from quant_engine import is_nifty_judge_paper_policy
+        if not is_nifty_judge_paper_policy(session.symbol,getattr(session,"quantitative_validation",None)) and conf_pct < MIN_CONFIDENCE_PCT:
             return await skip(f"confidence {conf}/10 below {MIN_CONFIDENCE_PCT // 10}/10")
 
         now = datetime.now(IST)

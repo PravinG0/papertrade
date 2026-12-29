@@ -38,7 +38,7 @@ from sqlalchemy import select
 from config import compute_clamped_sl_target
 from adaptive_memory import session_price_reference, trend_rejection, parse_time
 from analysis_readiness import require_analysis_frames, is_analysis_only, recorded_analysis_frames
-from quant_engine import validated_bars, frame_features, market_regime, validate_direction, option_validation, expected_starts
+from quant_engine import validated_bars, frame_features, market_regime, validate_paper_judge, option_validation, expected_starts, is_nifty_judge_paper_policy
 from config import get_session_bounds
 from paper_engine import calculate_trade_charges
 from adaptive_store import retrieve_memory
@@ -609,7 +609,7 @@ class DebateEngine:
         original_verdict = judge_output.verdict
         original_proposal = judge_output.model_dump(mode="json")
         original_proposal["available_at"] = datetime.now(IST).isoformat()
-        quantitative = validate_direction(snapshot.model_dump(), original_verdict, judge_output.confidence, settings.QUANT_MIN_CONFIDENCE)
+        quantitative = validate_paper_judge(snapshot.model_dump(), original_verdict, judge_output.confidence, settings.QUANT_MIN_CONFIDENCE)
         if any(agent.analysis_source != 'gemini' for agent in (bull_output, bear_output, judge_output)):
             quantitative['eligible'] = False
             quantitative['reasons'].append('All three agents must complete Gemini analysis.')
@@ -673,7 +673,7 @@ class DebateEngine:
                 'verdict':'NO_TRADE', 'recommended_strike':0., 'selected_strike':None,
                 'entry_price':0., 'stop_loss':0., 'target':0., 'risk_reward_ratio':'N/A',
                 'risk_warning':reason, 'reasoning':reason+' Original AI reasoning: '+judge_output.reasoning})
-        if judge_output.verdict in ("BUY CE", "BUY PE"):
+        if sym != "NIFTY" and judge_output.verdict in ("BUY CE", "BUY PE"):
             rejection = trend_rejection(snapshot.model_dump(), judge_output.verdict[-2:], settings.AUTO_TREND_THRESHOLD_PCT)
             # A genuine counter-trend verdict becomes NO_TRADE. Unknown data is
             # flagged here and fails closed at automatic execution.
@@ -809,6 +809,8 @@ class DebateEngine:
                 raise ValueError('AI verdict expired; run a new debate.')
             if not session.quantitative_validation or not session.quantitative_validation.get('eligible'):
                 raise ValueError('Automatic execution requires a new quantitative-validated debate.')
+            if session.symbol=='NIFTY' and not is_nifty_judge_paper_policy(session.symbol,session.quantitative_validation):
+                raise ValueError('Automatic execution requires a new NIFTY paper Judge-policy validated debate.')
         verdict = judge.verdict
         if verdict == "NO_TRADE":
             raise ValueError("Judge verdict was NO_TRADE. Capital preservation active.")
@@ -840,14 +842,15 @@ class DebateEngine:
                 raise ValueError(
                     f"Automatic execution blocked: market candle feed for {underlying} is {evidence_snapshot.data_status}."
                 )
-            current_quant = validate_direction(evidence_snapshot.model_dump(), verdict, judge.confidence, settings.QUANT_MIN_CONFIDENCE)
+            current_quant = validate_paper_judge(evidence_snapshot.model_dump(), verdict, judge.confidence, settings.QUANT_MIN_CONFIDENCE)
             if not current_quant['eligible']:
                 raise ValueError('Execution revalidation: ' + ' '.join(current_quant['reasons']))
             if not session.market_snapshot.option_expiry or evidence_snapshot.option_expiry != session.market_snapshot.option_expiry:
                 raise ValueError('Option expiry changed or unavailable; run a new debate.')
-            rejection = trend_rejection(evidence_snapshot.model_dump(), opt_type, settings.AUTO_TREND_THRESHOLD_PCT)
-            if rejection:
-                raise ValueError(rejection)
+            if underlying != "NIFTY":
+                rejection = trend_rejection(evidence_snapshot.model_dump(), opt_type, settings.AUTO_TREND_THRESHOLD_PCT)
+                if rejection:
+                    raise ValueError(rejection)
 
         if lots <= 0 or opt_type not in ("CE", "PE"):
             raise ValueError("Invalid quantity or option type")
@@ -913,9 +916,15 @@ class DebateEngine:
             "target": target,
         }
 
+        execution_snapshot=evidence_snapshot.model_dump(mode="json")
+        if auto:
+            execution_snapshot.update(quant_version="quant-v1", execution_validation=session.execution_validation)
+            if is_nifty_judge_paper_policy(underlying,session.quantitative_validation):
+                execution_snapshot["quant_policy"]=session.quantitative_validation["policy"]
+                execution_snapshot["all_agents_gemini"]=all(agent.analysis_source=="gemini" for agent in (session.bull,session.bear,judge))
         order_res = await paper_engine.place_order(order_req, user_id=user_id, ai_evidence={
             "debate_id": session.id, "auto_executed": auto,
-            "snapshot": {**evidence_snapshot.model_dump(mode="json"), "quant_version":"quant-v1", "execution_validation":session.execution_validation} if auto else evidence_snapshot.model_dump(mode="json"), "confidence": judge.confidence,
+            "snapshot": execution_snapshot, "confidence": judge.confidence,
         })
         if order_res.get("status") != "EXECUTED" or not order_res.get("position_id"):
             raise ValueError(order_res.get("reject_reason") or order_res.get("message") or "Order did not open a position.")

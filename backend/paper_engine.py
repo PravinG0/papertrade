@@ -619,6 +619,16 @@ class PaperEngine:
                     if not self.entry_window_open():
                         return {**order, "status": "REJECTED", "reject_reason": "Market entry window closed before fill."}
                     snap = ai_evidence["snapshot"]
+                    from quant_engine import NIFTY_JUDGE_PAPER_POLICY, validate_paper_judge
+                    nifty_policy = order["underlying"]=="NIFTY" and snap.get("quant_policy")==NIFTY_JUDGE_PAPER_POLICY
+                    if nifty_policy:
+                        # Internal server-generated proof; never infer new policy
+                        # for old persisted/legacy evidence.
+                        if snap.get("symbol")!="NIFTY" or snap.get("quant_version")!="quant-v1" or snap.get("all_agents_gemini") is not True:
+                            return {**order,"status":"REJECTED","reject_reason":"NIFTY paper Judge-policy proof missing."}
+                        readiness=validate_paper_judge(snap,"BUY "+order["option_type"],ai_evidence.get("confidence"))
+                        if not readiness["eligible"]:
+                            return {**order,"status":"REJECTED","reject_reason":"NIFTY paper data validation: "+" ".join(readiness["reasons"])}
                     if snap.get('quant_version') == 'quant-v1':
                         check = snap.get('execution_validation') or {}
                         stamp = parse_time(check.get('quote_exchange_timestamp'))
@@ -629,9 +639,10 @@ class PaperEngine:
                             or not all(0 <= (fill_now-t).total_seconds() <= 30 for t in (stamp,spot_stamp))
                             or not snapshot_frames_current(snap, fill_now, get_session_bounds)):
                             return {**order, "status":"REJECTED", "reject_reason":"Validated option quote expired before database fill."}
-                    reason = trend_rejection(snap, order["option_type"], settings.AUTO_TREND_THRESHOLD_PCT)
+                    if not nifty_policy:
+                        reason = trend_rejection(snap, order["option_type"], settings.AUTO_TREND_THRESHOLD_PCT)
                     if not reason:
-                        reason = await guard_auto_fill(session, uid, {**order, "fill_price":fill_price, "confidence":ai_evidence.get("confidence")})
+                        reason = await guard_auto_fill(session, uid, {**order, "fill_price":fill_price, "confidence":ai_evidence.get("confidence")}, nifty_judge_policy=nifty_policy)
                 if reason:
                     return {**order, "status": "REJECTED", "reject_reason": reason}
             # BUY pays the premium; SELL blocks the same amount as margin. Both are released on
