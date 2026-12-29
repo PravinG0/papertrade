@@ -1,3 +1,4 @@
+import { refreshSavedDebate, latestCoversSession } from '../utils/debateRefresh';
 import { canConfirmSmallCapital } from '../utils/smallCapitalEntry';
 import { usePageVisible, schedulerPollInterval } from '../utils/pollingPolicy';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
@@ -327,7 +328,9 @@ export default function DebateArena({
   const [countdownText, setCountdownText] = useState('');
   const [schedulerLoading, setSchedulerLoading] = useState(false);
 
-  const lastSessionRef = useRef(undefined);
+  const lastSessionRef = useRef({ chat: null, history: null });
+  const latestBusyRef = useRef(false);
+  const manualDebateBusyRef = useRef(false);
   const latestRequestRef = useRef(0);
   const historyBusyRef = useRef(false);
   const lastDebateTriggerRef = useRef(0);
@@ -396,26 +399,34 @@ export default function DebateArena({
   }, [selectedIndex]);
 
   // Load latest debate on mount or symbol change
-  const fetchLatest = useCallback(async (sym) => {
-    if (sym !== symbolRef.current) return;
+  const fetchLatest = useCallback(async (sym, background = false, expectedId = null, completedAt = null) => {
+    if (sym !== symbolRef.current || manualDebateBusyRef.current || (background && latestBusyRef.current)) return false;
+    latestBusyRef.current = true;
     const request = ++latestRequestRef.current;
     try {
       setLoading(true);
       setErrorMsg(null);
       const res = await getLatestDebate(sym);
-      if (request === latestRequestRef.current && sym === symbolRef.current) setDebate(res.data || null);
+      if (request === latestRequestRef.current && sym === symbolRef.current) {
+        if (expectedId && !latestCoversSession(res.data, expectedId, completedAt)) return false;
+        setDebate(res.data || null);
+        return true;
+      }
+      return false;
     } catch (err) {
-      console.warn('No active debate found:', err);
+      console.warn('Could not refresh latest debate:', err);
+      return false;
     } finally {
       if (request === latestRequestRef.current) {
+        latestBusyRef.current = false;
         setLoading(false);
         setJobStage('');
       }
     }
   }, []);
 
-  const fetchHistoryList = useCallback(async (append = false) => {
-    if (historyBusyRef.current) return;
+  const fetchHistoryList = useCallback(async (append = false, expectedId = null) => {
+    if (historyBusyRef.current) return false;
     historyBusyRef.current = true;
     setHistoryLoading(true);
     try {
@@ -424,19 +435,23 @@ export default function DebateArena({
       const res = await getDebateHistory(25, offset);
       setHistoryError(null);
       if (Array.isArray(res.data)) {
+        if (expectedId && !res.data.some(item => item.id === expectedId)) return false;
         historyOffset.current = offset + res.data.length;
         setMoreHistory(res.data.length === 25);
         setHistory(prev => next ? [...prev, ...res.data.filter(item => !prev.some(old => old.id === item.id))] : res.data);
+        return true;
       }
+      return false;
     } catch (err) {
       setHistoryError('Unable to load debate history. Please retry.');
       console.warn('Failed to fetch debate history:', err);
+      return false;
     } finally { historyBusyRef.current = false; setHistoryLoading(false); }
   }, []);
 
   useEffect(() => {
     if (!pageVisible || !chatVisible) return;
-    setDebate(null);
+    setDebate(prev => prev?.symbol === currentSymbol ? prev : null);
     fetchLatest(currentSymbol);
   }, [currentSymbol, fetchLatest, isAuthenticated, pageVisible, chatVisible]);
 
@@ -465,11 +480,11 @@ export default function DebateArena({
 
         // Refresh the debate view + history whenever the scheduler produced a NEW session
         // (also covers the very first run, which the old run-count check skipped)
-        if (lastSessionRef.current !== undefined && s.last_session_id && s.last_session_id !== lastSessionRef.current) {
-          if (chatVisibleRef.current) fetchLatest(s.symbol || symbolRef.current);
-          if (historyVisibleRef.current) fetchHistoryList();
-        }
-        lastSessionRef.current = s.last_session_id || null;
+        await refreshSavedDebate(s.last_session_id, lastSessionRef.current, {
+          chat: chatVisibleRef.current && (!s.symbol || s.symbol === symbolRef.current)
+            ? () => fetchLatest(symbolRef.current, true, s.last_session_id, s.last_run) : null,
+          history: historyVisibleRef.current ? () => fetchHistoryList(false, s.last_session_id) : null,
+        });
         return s;
       }
     } catch (err) {
@@ -546,7 +561,7 @@ export default function DebateArena({
           setSchedulerRunning(true);
           setNextRunTime(s.next_run);
           setRunCount(s.run_count || 0);
-          lastSessionRef.current = s.last_session_id || null;
+          lastSessionRef.current = { chat: null, history: null };
         }
       }
     } catch (err) {
@@ -624,6 +639,7 @@ export default function DebateArena({
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    manualDebateBusyRef.current = true;
     const symbol = currentSymbol;
     setLoading(true);
     setJobStage('Connecting to debate server...');
@@ -646,6 +662,8 @@ export default function DebateArena({
       const msg = err?.response?.data?.detail || err.message || 'Failed to trigger debate';
       if (request === latestRequestRef.current) setErrorMsg(msg);
     } finally {
+      manualDebateBusyRef.current = false;
+      latestBusyRef.current = false;
       if (request === latestRequestRef.current) {
         setLoading(false);
         setJobStage('');
@@ -885,7 +903,7 @@ export default function DebateArena({
             {/* Stats Pill */}
             <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono">
               <Zap size={13} className="text-purple-400" />
-              <span className="text-slate-400">Debates Run:</span>
+              <span className="text-slate-400" title="Successful all-Gemini scheduler runs in this backend process; excludes manual and fallback saved records. Resets on process restart.">Full AI scheduler runs:</span>
               <span className="font-bold text-ink">{runCount}</span>
             </div>
           </div>
@@ -1094,7 +1112,7 @@ export default function DebateArena({
           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
             <h3 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
               <History size={14} className="text-cyan-400" />
-              <span>Debate Audit Trail</span>
+              <span>Debate Audit Trail · {history.length}{moreHistory ? "+" : ""} saved records shown</span>
             </h3>
             <button
               onClick={fetchHistoryList}
@@ -1154,7 +1172,7 @@ export default function DebateArena({
           {moreHistory && <button type="button" disabled={historyLoading} onClick={() => fetchHistoryList(true)} className="mt-2 text-xs font-semibold text-cyan-700 disabled:opacity-50">{historyLoading ? 'Loading…' : 'Load older debates'}</button>}
         </div>, document.getElementById('terminal-debate-history'))}
 
-      {archivedDebate && <div className="flex items-center justify-between gap-3 p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs"><span>Viewing archived debate · {archivedDebate.symbol} · {archivedDebate.timestamp} (read-only)</span><button className="font-bold underline" onClick={() => setArchivedDebate(null)}>Return to latest</button></div>}
+      {archivedDebate && <div className="flex items-center justify-between gap-3 p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs"><span>Viewing archived debate · {archivedDebate.symbol} · {archivedDebate.timestamp} (read-only)</span><button className="font-bold underline" onClick={() => { setArchivedDebate(null); fetchLatest(currentSymbol); }}>Return to latest</button></div>}
       {/* Main Debate Display */}
       {loading && !debate ? (
         <div className="flex flex-col items-center justify-center py-24 space-y-3 bg-[#ffffff]/60 rounded-2xl border border-slate-800/80">
