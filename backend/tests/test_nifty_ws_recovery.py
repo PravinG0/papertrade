@@ -431,3 +431,46 @@ def test_pending_slot_does_not_hide_older_confirmed_gap():
                                     now,'ONE_MINUTE',get_session_bounds,
                                     allow_observed=True,deferred_slots={pending})
     assert plan['slots']=={old_gap}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('denied',[False,True])
+async def test_nifty_repairs_minute_constituents_before_dependent_5m(monkeypatch,denied):
+    """Reproduce restart gaps: oldest-attempt 5m must not precede eligible 1m."""
+    import angel_service as mod
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',True)
+    svc=AngelService(); svc.stream.enabled=False
+    monkeypatch.setattr(svc,'is_configured',lambda: True)
+    now=datetime(2026,11,30,14,15,5,tzinfo=IST)
+    class Frozen(datetime):
+        @classmethod
+        def now(cls,tz=None): return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(mod,'datetime',Frozen)
+    raw=raw_frames(now-timedelta(seconds=2))
+    keys=svc._market_keys('NIFTY')
+    for frame,key in keys.items():
+        series=raw[frame]
+        if frame=='1m': series=series[:-3]+series[-1:]
+        if frame=='5m': series=series[:-1]
+        svc._completed_candles[key]=(now.timestamp(),series)
+    # As in the live incident, 1m previously attempted and 5m not attempted.
+    svc._series_backfill_attempts[keys['1m']]=mod.time.time()-181
+    async def refresh(*args,**kwargs):
+        svc._merge_observed_market_frames('NIFTY',None,now)
+    monkeypatch.setattr(svc,'refresh_market_cache',refresh)
+    async def fetch(symbol,spec,frame,interval,period,key,contract):
+        assert frame=='1m', 'A higher-frame REST call would duplicate minute recovery'
+        if denied:
+            return {'source':'stale','error_code':'HTTP_403'}
+        svc._completed_candles[key]=(now.timestamp(),raw['1m'])
+        return {'source':'live','candles':raw['1m']}
+    mocked=AsyncMock(side_effect=fetch)
+    monkeypatch.setattr(svc,'_fetch_candles_singleflight',mocked)
+    result=await svc.warmup_historical('NIFTY')
+    assert list(result)==['1m'] and mocked.await_count==1
+    assert keys['5m'] not in svc._series_backfill_attempts
+    if not denied:
+        assert svc._completed_candles[keys['5m']][1][-1]['time']==raw['5m'][-1]['time']
+        assert svc._completed_candles[keys['5m']][1][-1]['provenance']=='aggregated_rest'

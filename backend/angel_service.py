@@ -2124,7 +2124,17 @@ class AngelService:
                                   allow_observed=self._allows_observed_analysis(symbol,contract))
         readiness_map = {r['timeframe']: r for r in self.historical_readiness(symbol, contract, execution_only=not mcx_future)}
         results={}
-        for frame in sorted(FRAME_SPANS, key=lambda f:(0 if 0 < readiness_map[f]['missing'] <= 15 else 1, self._series_backfill_attempts.get(keys[f],0))):
+        # A small NIFTY minute gap can also make its containing 5m/15m/1h
+        # candles look missing. Repair the actual 1m constituents first when
+        # eligible, then re-plan each higher frame from refreshed aggregates.
+        # Do not alter MCX, large cold seeds, retry intervals or broker holds.
+        nifty_ws = self._allows_nifty_paper_ws(symbol,contract)
+        def recovery_priority(frame):
+            missing=readiness_map[frame]['missing']
+            small_gap=0 < missing <= 15
+            return (0 if nifty_ws and frame=='1m' and small_gap else 1,
+                    0 if small_gap else 1, self._series_backfill_attempts.get(keys[frame],0))
+        for frame in sorted(FRAME_SPANS, key=recovery_priority):
             row=readiness_map[frame]
             key=keys[frame]
             if row['status']=='READY' and (not (self._allows_nifty_paper_ws(symbol,contract) or mcx_future) or not row['missing']): continue
