@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from config import INDEX_CONFIG, get_session_bounds, is_trading_day, normalize_index_symbol, settings
-from broker_stream import BrokerStream
+from broker_stream import BrokerStream, fresh as fresh_stream_quote
 from api_quota import (broker_quota, retry_after, QuotaExceeded,
                        response_classification, safe_request_id, DENIAL_CLASSES)
 from config import ACTIVE_INDEX_SYMBOLS
@@ -162,7 +162,7 @@ class AngelService:
             self._client = httpx.AsyncClient(timeout=10.0)
         return self._client
 
-    async def _broker_post(self, url, *, json, headers, priority=False):
+    async def _broker_post(self, url, *, json, headers, priority=False, pre_send=None):
         bucket = ('auth' if 'loginByPassword' in url else
                   'historical' if 'getCandleData' in url else 'quote')
         if bucket == 'historical' and not allow_rest_exchange(json.get('exchange')):
@@ -173,6 +173,11 @@ class AngelService:
             json={**json,'exchangeTokens':exchanges}
         await self.quota.acquire(bucket, priority=priority)
         client = await self.get_http_client()
+        # Historical NIFTY preflight is rechecked after any quota/storage
+        # await. A cancelled reservation is conservatively retained; no
+        # request or broker-attempt log is produced on cancellation.
+        if pre_send is not None and not pre_send():
+            return None
         started = time.time()
         if bucket == "quote":
             self._rest_requests += 1
@@ -1018,6 +1023,8 @@ class AngelService:
             if mcx_minute:
                 plan=self._mcx_minute_plan(cache_key,prev_entry[1] if prev_entry else [],now_dt,bounds_fn,
                                           allow_observed=allow_observed)
+            elif precise_nifty and allow_observed:
+                prev_entry,plan=self._nifty_ws_recovery_plan(cache_key,angel_interval,now_dt)
             else:
                 plan=missing_confirmation_window(prev_entry[1] if prev_entry else [],now_dt,angel_interval,bounds_fn,
                                                  allow_observed=allow_observed,known_history_only=precise_mcx)
@@ -1106,13 +1113,37 @@ class AngelService:
                         await asyncio.sleep(wait)
                     if time.time() < self._candle_cooldown_until:
                         return _stale_or_unavailable(self._historical_cooldown_message(), self._historical_cooldown_code())
+                    # The WS collector may have finalized a candle while this
+                    # request waited for auth/serialization. Re-plan from its
+                    # current validated buffer immediately before broker REST.
+                    requested_at=time.time()
+                    def recheck_nifty():
+                        nonlocal prev_entry,target_slots,targeted_gap,from_date,to_date,requested_at
+                        prev_entry,latest_plan=self._nifty_ws_recovery_plan(cache_key,angel_interval,datetime.now(IST))
+                        if not latest_plan['seed']:
+                            target_slots=latest_plan['slots']
+                            if not target_slots:
+                                logger.info("NIFTY_HISTORICAL_SKIPPED timeframe=%s reason=websocket_filled_or_completion_pending",angel_interval)
+                                return False
+                            targeted_gap=True
+                            from_date=latest_plan['from'].strftime("%Y-%m-%d %H:%M")
+                            to_date=latest_plan['to'].strftime("%Y-%m-%d %H:%M")
+                            payload.update(fromdate=from_date,todate=to_date)
+                        requested_at=time.time()
+                        return True
+                    ws_check = recheck_nifty if precise_nifty and allow_observed else None
+                    if ws_check is not None and not ws_check():
+                        return self._cache_meta(prev_entry[1] if prev_entry else [])
                     self._last_candle_ts = time.time()
                     requested_at=time.time()
                     resp = await self._broker_post(
                         "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData",
                         json=payload,
                         headers=headers,
+                        **({'pre_send':ws_check} if ws_check is not None else {}),
                     )
+                    if resp is None and ws_check is not None:
+                        return self._cache_meta(prev_entry[1] if prev_entry else [])
                     if precise_history:
                         logger.info(
                             "%s_HISTORICAL_REQUEST timeframe=%s mode=%s from_ist=%s to_ist=%s "
@@ -1840,9 +1871,74 @@ class AngelService:
             last_candle_ist=datetime.fromtimestamp(rows[-1]['time'],IST).strftime('%Y-%m-%d %H:%M IST') if rows else None,
             cached_age_seconds=None,error=None,error_code=None,reason=None)
 
+    def _merge_observed_market_frames(self,symbol,contract,now):
+        """Merge validated WS evidence synchronously, without storage or REST I/O."""
+        from completed_cache import completed, merge_series, aggregate_candles, FRAME_INTERVALS
+        ex,tok,bounds=self._market_identity(symbol,contract)
+        keys=self._market_keys(symbol,contract)
+        allow_stream=self._allows_observed_analysis(symbol,contract)
+        def update(f,incoming):
+            key=keys[f]; old=self._completed_candles.get(key,(0,[]))
+            rows=merge_series(old[1],completed(incoming,now,FRAME_INTERVALS[f],bounds),FRAME_INTERVALS[f])
+            if rows!=old[1]:
+                self._completed_candles[key]=(now.timestamp(),rows); self._series_dirty.add(key)
+            return [r for r in rows if allow_stream or 'websocket' not in r.get('provenance','')]
+        one=update('1m',self.stream.completed_observations.rows((ex,tok)) if allow_stream else [])
+        five=update('5m',aggregate_candles(one,5,bounds,source_minutes=1))
+        update('15m',aggregate_candles(five,15,bounds))
+        update('1h',aggregate_candles(five,60,bounds))
+        update('1d',aggregate_candles(five,1440,bounds))
+
+    def _nifty_pending_ws_slot(self,interval,now):
+        """Defer only an interval whose last minute is awaiting a closing tick.
+
+        The next exchange tick finalizes or rejects the minute in StreamCandles.
+        No additional wait timer: a rejected/unavailable/stale stream, or a slot
+        behind the exchange-time watermark, is eligible for normal recovery.
+        """
+        from completed_cache import MINUTES
+        if interval=='ONE_DAY':
+            return set()  # daily close is not bracketed by an in-session following tick
+        ex,tok,bounds=self._market_identity('NIFTY')
+        key=(ex,tok)
+        if not (self.stream.enabled and self.stream.connected and key in self.stream.active):
+            return set()
+        partial=self.stream.completed_observations.partial.get(key)
+        q=self.stream.quotes.get(key)
+        if not partial or not partial.get('good') or not q or not fresh_stream_quote(q,now.timestamp(),max_age=10):
+            return set()
+        span=bounds(now.date())
+        if not span: return set()
+        start,end=(datetime.combine(now.date(),t,IST).timestamp() for t in span)
+        if not start<=now.timestamp()<end:
+            return set()
+        minute=partial['time']
+        if not start<=minute<end: return set()
+        step=MINUTES[interval]*60
+        slot=int(start+int((minute-start)//step)*step)
+        finish=min(slot+step,end)
+        # Only the last minute of this aggregate may still become complete.
+        return {slot} if minute+60==finish and partial['last']<finish else set()
+
+    def _nifty_ws_recovery_plan(self,cache_key,interval,now):
+        """Refresh memory from the WS buffer before deciding the exact REST gap."""
+        from completed_cache import missing_confirmation_window
+        ex,tok,_=self._market_identity('NIFTY')
+        # No WS buffer means nothing new to merge.
+        if self.stream.completed_observations.closed.get((ex,tok)):
+            self._merge_observed_market_frames('NIFTY',None,now)
+        entry=self._completed_candles.get(cache_key) or self._last_valid_candles.get(cache_key)
+        pending=self._nifty_pending_ws_slot(interval,now)
+        plan=missing_confirmation_window(entry[1] if entry else [],now,interval,get_session_bounds,
+                                         allow_observed=True,deferred_slots=pending)
+        if pending and not plan['seed'] and not plan['slots']:
+            logger.info("NIFTY_HISTORICAL_DEFERRED timeframe=%s reason=websocket_completion_pending slot=%s",
+                        interval,','.join(str(x) for x in sorted(pending)))
+        return entry,plan
+
     async def refresh_market_cache(self,symbol,contract=None,*,restore=True,persist=True,force_checkpoint=False):
         """No broker REST. Restore persistent history once; merge complete observed bars."""
-        from completed_cache import load_series, save_series, completed, merge_series, aggregate_candles, FRAME_INTERVALS
+        from completed_cache import load_series, save_series, completed, merge_series, FRAME_INTERVALS
         self._ensure_loop()
         ex,tok,bounds=self._market_identity(symbol,contract)
         keys=self._market_keys(symbol,contract)
@@ -1878,18 +1974,7 @@ class AngelService:
                         self._series_broker_fetched[key]=entry.get('broker_fetched',entry['fetched']) if entry else 0
                         self._series_restored.add(key)
                     except Exception: logger.warning('Historical series restore failed')
-            allow_stream=self._allows_observed_analysis(symbol,contract)
-            def update(f, incoming):
-                key=keys[f]; old=self._completed_candles.get(key,(0,[]))
-                rows=merge_series(old[1],completed(incoming,now,FRAME_INTERVALS[f],bounds),FRAME_INTERVALS[f])
-                if rows!=old[1]:
-                    self._completed_candles[key]=(now.timestamp(),rows); self._series_dirty.add(key)
-                return [r for r in rows if allow_stream or 'websocket' not in r.get('provenance','')]
-            one=update('1m',self.stream.completed_observations.rows((ex,tok)) if allow_stream else [])
-            five=update('5m',aggregate_candles(one,5,bounds,source_minutes=1))
-            update('15m',aggregate_candles(five,15,bounds))
-            update('1h',aggregate_candles(five,60,bounds))
-            update('1d',aggregate_candles(five,1440,bounds))
+            self._merge_observed_market_frames(symbol,contract,now)
             self._series_updated[(ex,tok)]=now.timestamp()
             # Select immutable snapshots while locked; release the cache lock
             # BEFORE database I/O so live reads and aggregation can continue.
@@ -2044,6 +2129,12 @@ class AngelService:
             key=keys[frame]
             if row['status']=='READY' and (not (self._allows_nifty_paper_ws(symbol,contract) or mcx_future) or not row['missing']): continue
             if len(results)>=2 or time.time()<self._candle_cooldown_until: break
+            if self._allows_nifty_paper_ws(symbol,contract):
+                _,plan=self._nifty_ws_recovery_plan(key,FRAME_INTERVALS[frame],datetime.now(IST))
+                if not plan['seed'] and not plan['slots']:
+                    # Pending WS finalization is not a recovery attempt. In
+                    # particular do not consume the existing per-frame retry.
+                    continue
             interval=180 if self._nifty_underlying(symbol,contract) or mcx_future else 60
             if time.time()-self._series_backfill_attempts.get(key,0)<interval: continue
             self._series_backfill_attempts[key]=time.time()

@@ -173,6 +173,7 @@ async def test_precise_gap_fetch_never_overwrites_confirmed_or_expands_empty(mon
     import completed_cache
     monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
     svc=AngelService()
+    svc.quota.storage=None  # isolate the durable quota mock from real storage
     monkeypatch.setattr(svc,'is_configured',lambda: True)
     svc._jwt_token='test-only'
     svc.stream.enabled=False
@@ -200,7 +201,7 @@ async def test_precise_gap_fetch_never_overwrites_confirmed_or_expands_empty(mon
     post=AsyncMock(return_value=FakeResponse())
     monkeypatch.setattr(svc,'_broker_post',post)
     result=await svc._fetch_candles_singleflight('NIFTY',{'exchange':'NSE','token':'99926000'},'1m','ONE_MINUTE','5d',key,None)
-    assert post.await_count==1
+    assert post.await_count==1, result.get("reason")
     payload=post.call_args.kwargs['json']
     assert payload['fromdate']==datetime.fromtimestamp(rows[194]['time'],IST).strftime('%Y-%m-%d %H:%M')
     assert payload['todate']==datetime.fromtimestamp(rows[195]['time'],IST).strftime('%Y-%m-%d %H:%M')
@@ -290,3 +291,143 @@ async def test_paper_ws_warmup_skips_complete_observed_bars_but_recovers_true_ga
     assert missing_confirmation_window(raw['1m'],now,'ONE_MINUTE',get_session_bounds,allow_observed=True)['slots']=={missing}
     assert '1m' in await svc.warmup_historical('NIFTY')
     assert fetch.await_count==1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_result",["valid","invalid","disconnect"])
+async def test_event_based_ws_close_precedes_rest_recovery(monkeypatch,close_result):
+    """Before the next exchange tick there is no confirmed gap; no new timer."""
+    import angel_service as mod
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',True)
+    svc=AngelService()
+    svc.stream.enabled=svc.stream.connected=True
+    monkeypatch.setattr(svc,'is_configured',lambda: True)
+    monkeypatch.setattr(svc,'refresh_market_cache',AsyncMock())
+    now=datetime(2026,11,30,10,0,3,tzinfo=IST)
+    class Frozen(datetime):
+        @classmethod
+        def now(cls,tz=None): return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(mod,'datetime',Frozen)
+    raw=raw_frames(now-timedelta(seconds=2))
+    # The 09:59 minute and the containing 09:55 5m / 09:45 15m
+    # frames are in the cache's expected horizon, but are not final yet.
+    raw['1m'].pop()
+    for frame in ('5m','15m'):
+        raw[frame].pop()
+    keys=svc._market_keys('NIFTY')
+    for frame,key in keys.items():
+        svc._completed_candles[key]=(now.timestamp(),raw[frame])
+    ex,tok,_=svc._market_identity('NIFTY')
+    ident=(ex,tok)
+    svc.stream.active.add(ident)
+    collector=svc.stream.completed_observations
+    collector.track(ident)
+    start=now.replace(hour=9,minute=59,second=0).timestamp()
+    def tick(ts):
+        q={'_feed_epoch':ts,'ltp':101.}
+        svc.stream.quotes[ident]=q
+        collector.ingest(ident,q,get_session_bounds)
+    # Full observed WS minute, but no next-minute tick delivered yet.
+    for offset in list(range(0,60,5))+[59]:
+        tick(start+offset)
+    fetch=AsyncMock(return_value={'source':'stale','error_code':'HTTP_403'})
+    monkeypatch.setattr(svc,'_fetch_candles_singleflight',fetch)
+    assert await svc.warmup_historical('NIFTY')=={}
+    fetch.assert_not_awaited()
+    assert keys['1m'] not in svc._series_backfill_attempts
+    assert svc._nifty_pending_ws_slot('ONE_MINUTE',now)=={int(start)}
+    assert svc._nifty_pending_ws_slot('FIVE_MINUTE',now)
+    # Valid closure is driven by exchange timestamp, not receipt wall time.
+    if close_result=='valid':
+        tick(start+60.5)
+        result=await svc.warmup_historical('NIFTY')
+        assert result=={}
+        assert fetch.await_count==0
+        final=svc._completed_candles[keys['1m']][1][-1]
+        assert final['time']==int(start) and final['provenance']=='websocket_observed'
+    else:
+        if close_result=='invalid':
+            tick(start+63) # collector rejects boundary outside existing quality rules
+        else:
+            svc.stream.connected=False
+        result=await svc.warmup_historical('NIFTY')
+        assert '1m' in result
+        assert fetch.await_count==1
+
+
+@pytest.mark.asyncio
+async def test_fresh_ws_completion_during_auth_cancels_exact_rest(monkeypatch):
+    import angel_service as mod
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',True)
+    svc=AngelService(); svc.quota.storage=None; svc.stream.enabled=False
+    monkeypatch.setattr(svc,'is_configured',lambda: True)
+    svc._jwt_token='test-only'
+    svc._token_expiry_epoch=mod.time.time()+1000
+    now=datetime(2026,11,30,10,0,5,tzinfo=IST)
+    class Frozen(datetime):
+        @classmethod
+        def now(cls,tz=None): return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(mod,'datetime',Frozen)
+    rows=raw_frames(now-timedelta(seconds=2))['1m']
+    key=svc._market_keys('NIFTY')['1m']
+    svc._completed_candles[key]=(now.timestamp(),rows[:-1])
+    ex,tok,_=svc._market_identity('NIFTY')
+    async def auth():
+        svc.stream.completed_observations.closed[(ex,tok)]=[{**rows[-1],'provenance':'websocket_observed'}]
+        return True
+    monkeypatch.setattr(svc,'authenticate',auth)
+    post=AsyncMock(side_effect=AssertionError('No historical REST after WS merge'))
+    monkeypatch.setattr(svc,'_broker_post',post)
+    result=await svc._fetch_candles_singleflight('NIFTY',{'exchange':ex,'token':tok},'1m','ONE_MINUTE','5d',key,None)
+    assert result['source']=='cached'
+    assert len(result['candles'])==200
+    assert result['candles'][-1]['provenance']=='websocket_observed'
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_final_network_preflight_cancels_during_quota_wait(monkeypatch):
+    import angel_service as mod
+    monkeypatch.setattr(settings,'CLOUD_PRODUCTION',True)
+    monkeypatch.setattr(settings,'WS_CANDLE_ANALYSIS_ENABLED',True)
+    monkeypatch.setattr(settings,'NIFTY_WS_PAPER_EXECUTION_ENABLED',True)
+    svc=AngelService(); svc.quota.storage=None; svc.stream.enabled=False
+    monkeypatch.setattr(svc,'is_configured',lambda: True)
+    svc._jwt_token='test-only'
+    svc._token_expiry_epoch=mod.time.time()+1000
+    monkeypatch.setattr(svc,'authenticate',AsyncMock(return_value=True))
+    now=datetime(2026,11,30,10,0,5,tzinfo=IST)
+    class Frozen(datetime):
+        @classmethod
+        def now(cls,tz=None): return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(mod,'datetime',Frozen)
+    rows=raw_frames(now-timedelta(seconds=2))['1m']
+    key=svc._market_keys('NIFTY')['1m']
+    svc._completed_candles[key]=(now.timestamp(),rows[:-1])
+    ex,tok,_=svc._market_identity('NIFTY')
+    async def acquire(*args,**kwargs):
+        svc.stream.completed_observations.closed[(ex,tok)]=[{**rows[-1],'provenance':'websocket_observed'}]
+    monkeypatch.setattr(svc.quota,'acquire',acquire)
+    from types import SimpleNamespace
+    http=AsyncMock(side_effect=AssertionError('No HTTP request after WS confirmation'))
+    monkeypatch.setattr(svc,'get_http_client',AsyncMock(return_value=SimpleNamespace(post=http)))
+    result=await svc._fetch_candles_singleflight('NIFTY',{'exchange':ex,'token':tok},'1m','ONE_MINUTE','5d',key,None)
+    assert result['source']=='cached'
+    assert len(result['candles'])==200
+    http.assert_not_awaited()
+
+
+def test_pending_slot_does_not_hide_older_confirmed_gap():
+    from completed_cache import missing_confirmation_window
+    now=datetime(2026,11,30,10,0,3,tzinfo=IST)
+    rows=raw_frames(now-timedelta(seconds=2))['1m']
+    old_gap=rows[-5]['time']
+    pending=rows[-1]['time']
+    plan=missing_confirmation_window([r for r in rows if r['time'] not in (old_gap,pending)],
+                                    now,'ONE_MINUTE',get_session_bounds,
+                                    allow_observed=True,deferred_slots={pending})
+    assert plan['slots']=={old_gap}
