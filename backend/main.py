@@ -47,6 +47,7 @@ from replay_engine import replay_engine
 from scheduler import get_scheduler
 from scrip_master import scrip_master
 from mcx_market import configured_mcx_bounds, historical_mcx_bounds, select_contracts, quote_view
+from mcx_pause import pause_active
 from quant_engine import validated_bars, frame_features
 
 logger = logging.getLogger("tradelab_main")
@@ -806,6 +807,7 @@ async def place_mcx_paper_endpoint(
         raise HTTPException(404, "MCX research disabled")
     if current_user is None:
         raise HTTPException(401, "Sign in required")
+    if pause_active(): raise HTTPException(409, 'MCX temporarily paused for NIFTY-only testing until 15:30 IST')
     from mcx_market import prior_manual_order
     from order_integrity import request_identity
     request_id = payload.get('request_id')

@@ -30,6 +30,8 @@ def _make_smartapi_rows(count: int = 30, base_price: float = 25000.0, step_min: 
     # If outside market hours, anchor at 15:25 IST today (or previous weekday) so candles are valid session bars
     if now.weekday() >= 5 or (now.hour, now.minute) > (15, 30) or (now.hour, now.minute) < (9, 20):
         anchor = now.replace(hour=15, minute=25)
+        # A pre-open run must use the last actual session, never today's future bar.
+        if anchor > now: anchor -= timedelta(days=1)
         while anchor.weekday() >= 5:
             anchor -= timedelta(days=1)
     else:

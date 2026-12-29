@@ -16,3 +16,6 @@ os.environ["ALLOW_OFFHOURS_TRADING"] = "true"
 os.environ["SCRIP_CACHE_PATH"] = str(Path(_test_directory.name) / "scrip.json")
 os.environ['BROKER_STREAM_ENABLED'] = 'false'
 os.environ['V6_AUTO_EXECUTION_ENABLED'] = 'true'
+
+# Isolated pause is explicitly exercised by its own regression tests.
+os.environ["MCX_REST_PAUSE_UNTIL"] = ""

@@ -29,6 +29,7 @@ from api_quota import (broker_quota, retry_after, QuotaExceeded,
                        response_classification, safe_request_id, DENIAL_CLASSES)
 from config import ACTIVE_INDEX_SYMBOLS
 from mcx_market import configured_mcx_bounds
+from mcx_pause import allow_rest_exchange, filter_quote_exchanges, McxRestPaused
 from greeks import BlackScholesEngine, calculate_max_pain, calculate_pcr
 from scrip_master import Contract, scrip_master
 
@@ -164,6 +165,12 @@ class AngelService:
     async def _broker_post(self, url, *, json, headers, priority=False):
         bucket = ('auth' if 'loginByPassword' in url else
                   'historical' if 'getCandleData' in url else 'quote')
+        if bucket == 'historical' and not allow_rest_exchange(json.get('exchange')):
+            raise McxRestPaused('MCX historical REST paused for NIFTY-only test')
+        if bucket == 'quote' and 'exchangeTokens' in json:
+            exchanges=filter_quote_exchanges(json['exchangeTokens'])
+            if not exchanges: raise McxRestPaused('MCX quote REST paused for NIFTY-only test')
+            json={**json,'exchangeTokens':exchanges}
         await self.quota.acquire(bucket, priority=priority)
         client = await self.get_http_client()
         started = time.time()
@@ -315,7 +322,7 @@ class AngelService:
 
     async def fetch_quotes(self, exchange_tokens: dict[str, list[str]], *, priority=False, allow_closed: bool = False) -> dict[str, dict[str, Any]]:
         """Throttled SmartAPI FULL-mode quote call. Returns {symbolToken: item}. Never raises."""
-        exchange_tokens = {k: v for k, v in exchange_tokens.items() if v}
+        exchange_tokens = filter_quote_exchanges(exchange_tokens)
         if not exchange_tokens or not await self.authenticate():
             return {}
         async with self._quote_lock:
@@ -451,7 +458,7 @@ class AngelService:
                 # every 5 minutes, but retain the 2s live recovery cadence.
                 self._rest_attempts = {k:v for k,v in self._rest_attempts.items() if now-v<300}
                 missing = [k for k in missing if
-                    (self._exchange_is_open(k[0]) or allow_closed) and
+                    allow_rest_exchange(k[0]) and (self._exchange_is_open(k[0]) or allow_closed) and
                     now-self._rest_attempts.get(k,0)>=(2.0 if self._exchange_is_open(k[0]) else 300.0)]
                 for i in range(0, min(len(missing),100), 50):
                     group = {}
@@ -907,6 +914,9 @@ class AngelService:
                 "error_code": error_code,
                 "reason": reason,
             }
+
+        if not allow_rest_exchange(spec.get('exchange')):
+            return _stale_or_unavailable('MCX historical REST paused for NIFTY-only test.', 'MCX_REST_PAUSED')
 
         if not self.is_configured():
             if contract is not None or not settings.ALLOW_SIMULATED_TRADING:
@@ -2017,6 +2027,7 @@ class AngelService:
         from completed_cache import FRAME_SPANS, FRAME_INTERVALS
         await self.refresh_market_cache(symbol,contract)
         ex,tok,_=self._market_identity(symbol,contract); keys=self._market_keys(symbol,contract)
+        if not allow_rest_exchange(ex): return {'skipped':'MCX_REST_PAUSED'}
         mcx_future=self._mcx_future(symbol,contract)
         if mcx_future and self._mcx_minute_retry_after:
             # WS may fill a deferred slot before the next REST cycle. Purge

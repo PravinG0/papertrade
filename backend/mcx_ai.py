@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from config import automatic_execution_verified
+from mcx_pause import pause_active
 from gemini_gateway import can_use_model, generate as generate_gemini, check_debate_quota
 from debate_runtime import bounded, parallel_agents, debate_context, ROLE_TIMEOUT_SECONDS, ATTEMPT_TIMEOUT_SECONDS, DEBATE_TIMEOUT_SECONDS
 import asyncio
@@ -399,15 +400,17 @@ async def status(uid):
     now=datetime.now(IST)
     calendar_valid=_calendar_window_verified(now)
     wait=cfg.get('rollover_wait_reason')
-    if cfg.get('enabled') and not calendar_valid:
+    paused=pause_active(now)
+    if paused: wait='MCX temporarily paused for NIFTY-only testing until 15:30 IST.'
+    elif cfg.get('enabled') and not calendar_valid:
         wait='MCX scheduling waiting: verified calendar validity ended or has not started.'
-    return {**cfg,'rollover_wait_reason':wait,'calendar_valid':calendar_valid,'execution_available':bool(calendar_valid and not _expiry_day_or_later(cfg,now) and mcx_operator_ready() and small_mcx_active(data) and configured_exact_mapping(cfg.get('future'),cfg.get('expiry'))),
+    return {**cfg,'rollover_wait_reason':wait,'calendar_valid':calendar_valid,'execution_available':bool(not paused and calendar_valid and not _expiry_day_or_later(cfg,now) and mcx_operator_ready() and small_mcx_active(data) and configured_exact_mapping(cfg.get('future'),cfg.get('expiry'))),
         'wallet_profile':data.get('wallet_profile'), 'operator_verification':mcx_operator_ready(),
         'verified_mapping_pairs':verified_mapping_pairs() if mcx_operator_ready() else [],
         'open_position_count':len(data.get('positions',[])), 'closed_trade_count':len(data.get('trades',[])),
         'profile_limits':{'initial_capital':5000,'max_position_cost':1500,'max_daily_risk':700,'max_daily_entries':3,'max_concurrent_positions':1},
         'configured_mapping_present':configured_exact_mapping(cfg.get('future'),cfg.get('expiry')),
-        'shadow_enabled':settings.MCX_SHADOW_ENABLED,'session_active':session_active(datetime.now(IST)),
+        'shadow_enabled':settings.MCX_SHADOW_ENABLED,'session_active':session_active(datetime.now(IST)) and not paused, 'temporarily_paused':paused,
         'last_debate':history[0] if history else None}
 
 
@@ -457,6 +460,7 @@ async def configure(uid, payload):
 
 async def claim(uid, scheduled):
     now=datetime.now(IST)
+    if pause_active(now): return None
     key=ledger_key(uid,'paper')
     candidate=None; preflight_identity=None; wait_reason=None
     if scheduled:
@@ -564,6 +568,7 @@ async def execution_candidate(result,lots):
 
 async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
     from config import settings
+    if pause_active(): raise ValueError('MCX temporarily paused for NIFTY-only testing until 15:30 IST')
     cfg=claimed or await claim(uid,scheduled)
     if not cfg: raise ValueError('MCX debate already in progress or not due')
     result=None;error=None
@@ -693,7 +698,7 @@ async def scheduler_loop():
         while True:
             try:
                 tasks={u:t for u,t in tasks.items() if not t.done()}
-                if settings.MCX_RESEARCH_ENABLED and session_active(datetime.now(IST)):
+                if settings.MCX_RESEARCH_ENABLED and not pause_active() and session_active(datetime.now(IST)):
                     for key in await keys('mcx-paper:'):
                         if len(tasks)>=2: break
                         uid=int(key.split(':')[1])
