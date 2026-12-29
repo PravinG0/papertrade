@@ -50,6 +50,10 @@ IST = ZoneInfo("Asia/Kolkata")
 _HISTORY_FILE = Path(__file__).resolve().parent / "debate_sessions.json"
 
 
+class FillFreshnessExpired(ValueError):
+    """A rejected, unfilled execution attempt may revalidate once from the stream."""
+
+
 def _calc_indicators(candles: list[dict[str, Any]], spot: float) -> dict[str, Any]:
     """Calculate EMA20, EMA50, RSI14, VWAP, ATR14, CPR, and Supertrend from candles."""
     if not candles:
@@ -319,7 +323,7 @@ class DebateEngine:
             candle_count=len(candles), timeframes=frames, market_regime=market_regime(frames), spot_fresh=False,
             session_active=False, candle_provenance='mixed_observed_websocket' if any('websocket' in r.get('provenance','') for rows in selected.values() for r in rows) else 'broker_history')
 
-    async def build_snapshot(self, symbol: str = "NIFTY") -> MarketSnapshot:
+    async def build_snapshot(self, symbol: str = "NIFTY", *, websocket_only=False) -> MarketSnapshot:
         """Construct full point-in-time MarketSnapshot from Angel One live feed."""
         sym = normalize_index_symbol(symbol)
         spec = get_index_spec(sym)
@@ -327,6 +331,8 @@ class DebateEngine:
 
         now = datetime.now(IST)
         bounds = get_session_bounds(now)
+        if websocket_only and not (bounds and bounds[0] <= now.time() < bounds[1]):
+            raise ValueError("Live session closed during execution revalidation.")
         if settings.CLOUD_PRODUCTION and not (bounds and bounds[0] <= now.time() < bounds[1]):
             return await self._recorded_snapshot(sym, now)
 
@@ -334,9 +340,10 @@ class DebateEngine:
         require_live = angel_service.is_configured() or not settings.ALLOW_SIMULATED_TRADING
         cache_frames = None
         quality = {}
-        if require_live and settings.CLOUD_PRODUCTION:
+        if websocket_only or (require_live and settings.CLOUD_PRODUCTION):
             cache_frames = await bounded(lambda: angel_service.analysis_market_frames(sym), 8, name="historical_readiness_sec")
-        spots = await bounded(angel_service.get_spot_indices, 6, name="spot_quote_sec")
+        quote_kwargs = {"websocket_only": True} if websocket_only else {}
+        spots = await bounded(lambda: angel_service.get_spot_indices(**quote_kwargs), 6, name="spot_quote_sec")
         selected = next((s for s in spots if s.get("symbol") == sym), {})
         if require_live and selected.get("source") != "live":
             raise ValueError(f"Live spot price unavailable for {sym}; debate skipped.")
@@ -435,7 +442,7 @@ class DebateEngine:
         chain_spot = None
 
         try:
-            chain_data = await bounded(lambda: angel_service.get_option_chain(sym, strikes_count=12), 12, name="option_chain_sec")
+            chain_data = await bounded(lambda: angel_service.get_option_chain(sym, strikes_count=12, **quote_kwargs), 12, name="option_chain_sec")
             if require_live and (not chain_data or chain_data.get("data_source") != "live"):
                 raise ValueError("Live option chain unavailable; debate skipped.")
             if chain_data:
@@ -464,7 +471,7 @@ class DebateEngine:
 
         # Refresh spot after potentially slow historical retrieval. Require an exchange timestamp.
         if require_live:
-            refreshed = await bounded(angel_service.get_spot_indices, 5, name="spot_refresh_sec")
+            refreshed = await bounded(lambda: angel_service.get_spot_indices(**quote_kwargs), 5, name="spot_refresh_sec")
             selected = next((s for s in refreshed if s.get('symbol') == sym), {})
             spot = float(selected.get('ltp') or 0)
             if selected.get('source') != 'live' or not 0 < spot < float('inf'):
@@ -773,6 +780,18 @@ class DebateEngine:
             return await self._execute_verdict_locked(debate_id, lots, override_payload, user_id, auto)
 
     async def _execute_verdict_locked(self, debate_id, lots, override_payload, user_id, auto):
+        try:
+            return await self._execute_verdict_attempt_locked(debate_id, lots, override_payload, user_id, auto)
+        except FillFreshnessExpired as first:
+            # The failed transaction made no fill. No waiting, no extra broker
+            # REST and no repeated retries: rebuild from observed WS/cache only.
+            logger.warning("AUTO_FILL_WS_REVALIDATION debate=%s %s", debate_id, first)
+            try:
+                return await self._execute_verdict_attempt_locked(debate_id, lots, override_payload, user_id, auto, websocket_only=True)
+            except Exception as retry:
+                raise ValueError(f"{first}; one WebSocket-only revalidation failed: {retry}") from retry
+
+    async def _execute_verdict_attempt_locked(self, debate_id, lots, override_payload, user_id, auto, *, websocket_only=False):
         from replay_engine import replay_engine
         if replay_engine.is_replaying:
             raise ValueError("AI trade execution is unavailable during historical replay.")
@@ -837,7 +856,7 @@ class DebateEngine:
         # Rebuild live context at execution, not only at debate creation.
         evidence_snapshot = session.market_snapshot
         if auto:
-            evidence_snapshot = await self.build_snapshot(underlying)
+            evidence_snapshot = await self.build_snapshot(underlying, **({"websocket_only": True} if websocket_only else {}))
             if getattr(evidence_snapshot, "data_status", "unknown") not in ("live", "cached"):
                 raise ValueError(
                     f"Automatic execution blocked: market candle feed for {underlying} is {evidence_snapshot.data_status}."
@@ -855,7 +874,7 @@ class DebateEngine:
         if lots <= 0 or opt_type not in ("CE", "PE"):
             raise ValueError("Invalid quantity or option type")
         # ── Live price for the exact contract ────────────────────────────
-        quote = await angel_service.get_option_quote(underlying, strike, opt_type, expiry=session.market_snapshot.option_expiry)
+        quote = await angel_service.get_option_quote(underlying, strike, opt_type, expiry=session.market_snapshot.option_expiry, **({"websocket_only": True} if websocket_only else {}))
         if quote:
             if auto and quote.get("expiry") != session.market_snapshot.option_expiry:
                 raise ValueError("Exact expiry mismatch during execution.")
@@ -925,9 +944,13 @@ class DebateEngine:
         order_res = await paper_engine.place_order(order_req, user_id=user_id, ai_evidence={
             "debate_id": session.id, "auto_executed": auto,
             "snapshot": execution_snapshot, "confidence": judge.confidence,
+            "verdict_timestamp": session.market_snapshot.timestamp if auto else None,
         })
         if order_res.get("status") != "EXECUTED" or not order_res.get("position_id"):
-            raise ValueError(order_res.get("reject_reason") or order_res.get("message") or "Order did not open a position.")
+            reason = order_res.get("reject_reason") or order_res.get("message") or "Order did not open a position."
+            if auto and underlying == "NIFTY" and order_res.get("reject_code") == "FILL_FRESHNESS_EXPIRED":
+                raise FillFreshnessExpired(reason)
+            raise ValueError(reason)
 
         session.executed = True
         session.auto_executed = auto

@@ -298,17 +298,48 @@ def complete_session_reference(rows, now, bounds):
     return current[0]['open'],sum(typical)/len(typical),'TYPICAL_PRICE_PROXY'
 
 
-def snapshot_frames_current(snapshot, now, bounds):
-    """Recheck timestamps under the wallet lock without network access."""
+def snapshot_frame_freshness_errors(snapshot, now, bounds):
+    """Identify the actual stale/missing evidence without weakening candle rules."""
     quality = snapshot.get("data_quality") or {}
     if nifty_ws_research_only(snapshot) or (quality and (quality.get("analysis_only") or quality.get("status") != "FULL")):
-        return False
+        return ["candle analysis quality is not FULL"]
+    reasons = []
     for frame in FRAMES:
         start=(snapshot.get('timeframes') or {}).get(frame,{}).get('last_start')
         expected=expected_starts(now,frame,bounds,1)
-        if start is None or not expected: return False
+        if start is None or not expected:
+            reasons.append(f"{frame} completed candle timestamp missing")
+            continue
         try:
             key=datetime.fromtimestamp(float(start),IST).date() if frame=='1d' else int(start)
-        except (ValueError,TypeError,OverflowError,OSError): return False
-        if key!=expected[0]: return False
-    return True
+        except (ValueError,TypeError,OverflowError,OSError):
+            reasons.append(f"{frame} completed candle timestamp invalid")
+            continue
+        if key!=expected[0]:
+            reasons.append(f"{frame} completed candle mismatch: observed {key}, expected {expected[0]}")
+    return reasons
+
+
+def snapshot_frames_current(snapshot, now, bounds):
+    """Recheck timestamps under the wallet lock without network access."""
+    return not snapshot_frame_freshness_errors(snapshot, now, bounds)
+
+
+def fill_freshness_errors(snapshot, now, bounds, max_age=30.):
+    """Final paper-fill freshness, with independent timestamp/frame diagnostics."""
+    check = snapshot.get("execution_validation") or {}
+    if not check.get("eligible"):
+        return ["option execution validation not eligible"]
+    reasons = []
+    for label, value in (
+        ("option quote", check.get("quote_exchange_timestamp")),
+        ("spot quote", snapshot.get("spot_exchange_timestamp")),
+    ):
+        stamp = parse_time(value)
+        if stamp is None:
+            reasons.append(f"{label} exchange timestamp missing/invalid")
+        else:
+            age=(now-stamp).total_seconds()
+            if not 0 <= age <= max_age:
+                reasons.append(f"{label} exchange timestamp outside 0–{max_age:g}s ({age:.2f}s)")
+    return reasons + snapshot_frame_freshness_errors(snapshot, now, bounds)

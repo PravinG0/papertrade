@@ -210,3 +210,89 @@ async def test_mcx_rejection_honors_shared_broker_cooldown(service,monkeypatch):
     assert second['error_code']=='BROKER_FORBIDDEN_COOLDOWN'
     assert post.await_count==1
     assert service._completed_candles[key][1]==rows
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('close_result',['valid','invalid','disconnect'])
+async def test_mcx_waits_for_exact_ws_completion_before_rest(service,monkeypatch,close_result):
+    raw=frames()
+    keys=service._market_keys('CRUDEOIL',FUT)
+    for f in ('1m','5m','15m'):
+        raw[f].pop()
+    for f,key in keys.items():
+        service._completed_candles[key]=(NOW.timestamp(),raw[f])
+    service.stream.enabled=service.stream.connected=True
+    monkeypatch.setattr(service,'refresh_market_cache',AsyncMock())
+    identity=('MCX',FUT.token)
+    service.stream.active.add(identity)
+    collector=service.stream.completed_observations
+    collector.track(identity)
+    start=NOW.replace(minute=14,second=0).timestamp()
+    def tick(ts):
+        q={'_feed_epoch':ts,'ltp':101.,'tradeVolume':100+int(ts-start)}
+        service.stream.quotes[identity]=q
+        collector.ingest(identity,q,historical_mcx_bounds)
+    tick(start-1)  # exact pre-boundary cumulative volume baseline is required by MCX
+    for offset in list(range(0,60,5))+[59]:
+        tick(start+offset)
+    fetch=AsyncMock(return_value={'source':'stale','error_code':'HTTP_403'})
+    monkeypatch.setattr(service,'_fetch_candles_singleflight',fetch)
+    assert await service.warmup_historical('CRUDEOIL',FUT)=={}
+    fetch.assert_not_awaited()
+    assert not service._series_backfill_attempts
+    if close_result=='valid':
+        tick(start+60)
+        assert await service.warmup_historical('CRUDEOIL',FUT)=={}
+        fetch.assert_not_awaited()
+        assert service._completed_candles[keys['1m']][1][-1]['time']==start
+    else:
+        if close_result=='invalid':
+            collector.partial[identity]['good']=False
+            tick(start+60)
+        else:
+            service.stream.connected=False
+        assert '1m' in await service.warmup_historical('CRUDEOIL',FUT)
+        assert fetch.await_count==1
+        assert fetch.call_args.args[2]=='1m'
+
+@pytest.mark.asyncio
+async def test_mcx_pre_send_recheck_avoids_rest_after_ws_merges(service,monkeypatch):
+    raw=frames()
+    keys=service._market_keys('CRUDEOIL',FUT)
+    needed=raw['1m'][-1]
+    for f,key in keys.items():
+        service._completed_candles[key]=(NOW.timestamp(),raw[f][:-1] if f=='1m' else raw[f])
+    # Simulate the feed finalized after the first plan and while auth awaited.
+    async def auth():
+        service.stream.completed_observations.closed[('MCX',FUT.token)]=[{**needed,'provenance':'websocket_observed'}]
+        return True
+    monkeypatch.setattr(service,'authenticate',AsyncMock(side_effect=auth))
+    post=AsyncMock(side_effect=AssertionError('WS resolved exact candle before REST'))
+    monkeypatch.setattr(service,'_broker_post',post)
+    result=await service._fetch_candles_singleflight('CRUDEOIL',{'exchange':'MCX','token':FUT.token},
+                                                  '1m','ONE_MINUTE','5d',keys['1m'],FUT)
+    post.assert_not_awaited()
+    assert result['source']=='cached'
+    assert result['candles'][-1]['time']==needed['time']
+
+@pytest.mark.asyncio
+async def test_mcx_rebuilds_higher_frames_after_single_exact_minute(service,monkeypatch):
+    raw=frames()
+    keys=service._market_keys('CRUDEOIL',FUT)
+    needed=raw['1m'][-1]
+    for f,key in keys.items():
+        service._completed_candles[key]=(NOW.timestamp(),raw[f][:-1] if f in ('1m','5m','15m') else raw[f])
+    # 5m / 15m older requests would be chosen first with no minute preference.
+    import time
+    service._series_backfill_attempts[keys['1m']]=time.time()-1000
+    class Reply:
+        status_code=200
+        headers={'content-type':'application/json'}
+        def json(self):
+            return {'status':True,'data':[[datetime.fromtimestamp(needed['time'],IST).isoformat(),110,111,109,110,20]]}
+    post=AsyncMock(return_value=Reply())
+    monkeypatch.setattr(service,'_broker_post',post)
+    out=await service.warmup_historical('CRUDEOIL',FUT)
+    assert list(out)==['1m'] and post.await_count==1
+    assert post.call_args.kwargs['json']['interval']=='ONE_MINUTE'
+    for f in ('5m','15m'):
+        assert service._completed_candles[keys[f]][1][-1]['time']==raw[f][-1]['time']

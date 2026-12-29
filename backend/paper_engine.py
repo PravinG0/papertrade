@@ -632,16 +632,6 @@ class PaperEngine:
                         readiness=validate_paper_judge(snap,"BUY "+order["option_type"],ai_evidence.get("confidence"))
                         if not readiness["eligible"]:
                             return {**order,"status":"REJECTED","reject_reason":"NIFTY paper data validation: "+" ".join(readiness["reasons"])}
-                    if snap.get('quant_version') == 'quant-v1':
-                        check = snap.get('execution_validation') or {}
-                        stamp = parse_time(check.get('quote_exchange_timestamp'))
-                        spot_stamp = parse_time(snap.get('spot_exchange_timestamp'))
-                        from quant_engine import snapshot_frames_current
-                        fill_now = datetime.now(IST)
-                        if (not check.get('eligible') or not stamp or not spot_stamp
-                            or not all(0 <= (fill_now-t).total_seconds() <= 30 for t in (stamp,spot_stamp))
-                            or not snapshot_frames_current(snap, fill_now, get_session_bounds)):
-                            return {**order, "status":"REJECTED", "reject_reason":"Validated option quote expired before database fill."}
                     if not nifty_policy:
                         reason = trend_rejection(snap, order["option_type"], settings.AUTO_TREND_THRESHOLD_PCT)
                     if not reason:
@@ -653,6 +643,31 @@ class PaperEngine:
             pending = await session.get(PendingOrderModel, order["order_id"])
             if require_pending and (pending is None or pending.user_id != uid):
                 return {**order, "status": "REJECTED", "reject_reason": "Pending order already filled or cancelled."}
+            # Database/lock waits may invalidate a previously fresh quote or cross a
+            # candle boundary. Recheck after all awaited reads, before mutation.
+            fresh_required = bool(ai_evidence and ai_evidence.get("auto_executed") and ai_evidence["snapshot"].get("quant_version") == "quant-v1")
+            def freshness_rejection(fill_now):
+                if not self.entry_window_open():
+                    return {**order, "status":"REJECTED", "reject_reason":"Market entry window closed before fill."}
+                from quant_engine import fill_freshness_errors
+                evidence_snapshot = ai_evidence["snapshot"]
+                stale = fill_freshness_errors(evidence_snapshot, fill_now, get_session_bounds)
+                if stale:
+                    logger.warning("AUTO_FILL_FRESHNESS_REJECTED debate=%s %s", ai_evidence["debate_id"], "; ".join(stale))
+                    return {**order, "status":"REJECTED",
+                            "reject_code":"FILL_FRESHNESS_EXPIRED" if (evidence_snapshot.get("execution_validation") or {}).get("eligible") else "FILL_EVIDENCE_INVALID",
+                            "reject_reason":"Execution data expired before database fill: " + "; ".join(stale)}
+                if verdict_time := ai_evidence.get("verdict_timestamp"):
+                    original = parse_time(verdict_time)
+                    if not original or not 0 <= (fill_now-original).total_seconds() <= settings.QUANT_MAX_VERDICT_AGE_SECONDS:
+                        return {**order, "status":"REJECTED", "reject_reason":"AI verdict expired before database fill."}
+                return None
+            if fresh_required:
+                fill_now = datetime.now(IST)
+                if rejection := freshness_rejection(fill_now):
+                    return rejection
+                fill_time = fill_now.strftime("%Y-%m-%d %H:%M:%S")
+                position["entry_time"] = position["created_at"] = fill_time
             if pending is not None:
                 await session.delete(pending)
             if not math.isfinite(fill_price) or fill_price <= 0 or (order_cost > port.cash_balance and not continuous_paper):
@@ -707,6 +722,15 @@ class PaperEngine:
                 await finish_pending(session,order,completed)
             else:
                 remember_response(session,order.get('_idempotency_key'),order.get('_fingerprint'),completed)
+            # Staging the trade/AI evidence and re-reading active margin itself
+            # involve DB awaits. Flush the complete transaction, then make the
+            # final freshness check immediately before commit. A stale staged
+            # trade is rolled back; it never enters the wallet or memory.
+            if fresh_required:
+                await session.flush()
+                if rejection := freshness_rejection(datetime.now(IST)):
+                    await session.rollback()
+                    return rejection
             await session.commit()
 
         self.active_positions[pos_id] = position

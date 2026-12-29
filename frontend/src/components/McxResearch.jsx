@@ -276,7 +276,7 @@ export default function McxResearch({ signedIn, userId }) {
           <div className="font-bold text-sm text-ink">{mcxPaper.wallet_profile?.id === "small_capital_5000" ? "₹5,000 MCX Paper Wallet" : "MCX Paper Wallet"} · Cash ₹{price(mcxPaper.cash_balance)} · Realized ₹{price(mcxPaper.realized_pnl)} · Open ({mcxPaper.positions?.length || 0})</div>
           {!!mcxPaper.positions?.length && <button type="button" onClick={handleMcxSquareoff} className="px-2.5 py-1 rounded bg-rose-600 text-white font-semibold">Square Off MCX</button>}
         </div>
-        {mcxPaper.wallet_profile?.id === "small_capital_5000" && <p className="text-slate-600">One lot · ₹1,500 all-in position cap · 3 entries/day · ₹700 daily projected loss limit.</p>}
+        {mcxPaper.wallet_profile?.id === "small_capital_5000" && <p className="text-slate-600">One lot · ₹1,500 all-in position cap · one open position · ₹700 projected risk per trade. Continuous paper test; virtual cash may become negative.</p>}
         {mcxPaper.positions?.some(p=>p.exit_due) && <p role="alert" className="bg-amber-50 text-amber-900 rounded p-2">Square-off due. Open positions remain unresolved until a fresh executable bid is available. Check feed and contract expiry.</p>}
         {pendingRequest && <button type="button" disabled={buying} onClick={()=>handleMcxBuy(pendingRequest.symbol)} className="p-2 rounded bg-[#fef3c7] text-[#92400e] font-semibold">Check / retry pending order: {pendingRequest.symbol}</button>}
         {orderMsg && <div className="p-2 rounded bg-cyan-50 text-cyan-900 font-medium">{orderMsg}</div>}

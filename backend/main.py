@@ -1395,6 +1395,23 @@ async def get_daily_trading_report(
     return await report_agent.get_or_generate_report(date_str=target_date, user_id=user_id)
 
 
+@app.get("/api/reports/daily/observations")
+async def get_daily_trade_observations(
+    date: Optional[str] = Query(default=None),
+    market: str = Query(default="ALL"),
+    current_user: Optional[UserModel] = Depends(get_current_user),
+):
+    """Read-only evidence review; never fetches broker data or generates AI analysis."""
+    if current_user is None:
+        raise HTTPException(401, "Sign in required")
+    from trade_observation import daily_observations
+    target_date = date or datetime.now(tz=ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+    try:
+        return await daily_observations(current_user.id,target_date,market.upper())
+    except ValueError as exc:
+        raise HTTPException(400,"Invalid observation date or market") from exc
+
+
 @app.post("/api/reports/daily/generate")
 async def generate_daily_trading_report(
     req: Optional[ReportGenerateRequest] = None,

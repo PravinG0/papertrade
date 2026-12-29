@@ -17,7 +17,7 @@ from adaptive_memory import number, parse_time, prompt_with_memory
 from mcx_market import (IST, configured_mcx_bounds, historical_mcx_bounds, select_contracts,
     resolve_option_future_mapping, get_mcx_paper_state, place_mcx_paper_order, settle_mcx_positions, calculate_mcx_charges,
     ledger_key, _empty_mcx_ledger, mcx_ws_paper_data_allowed, MCX_SMALL_PROFILE,
-    activate_small_mcx_wallet, small_mcx_active, MCX_SMALL_DAILY_ENTRIES, MCX_SMALL_POSITION_MAX)
+    activate_small_mcx_wallet, small_mcx_active, MCX_SMALL_DAILY_ENTRIES, MCX_SMALL_POSITION_MAX, MCX_SMALL_TRADE_RISK)
 from analysis_readiness import require_analysis_frames, is_analysis_only, recorded_analysis_frames
 from quant_engine import validated_bars, frame_features, market_regime, validate_direction, option_validation
 from verdict_validation import validated_verdict
@@ -92,13 +92,7 @@ def risk_guard(data, contract, now, risk, *, max_trades, max_risk_pct, max_loss_
     if data.get('positions'):
         raise ValueError('MCX already has an open primary position')
     trades=data.get('trades',[])
-    if small_mcx_active(data):
-        # The common locked fill guard enforces all actual entries and fixed ₹700
-        # risk. Retain an operator's stricter positive daily auto count, if any.
-        actual_today=[t for t in trades if (d:=parse_time(t.get('entered_at'))) and d.date()==now.date()]
-        if max_trades and len(actual_today)>=min(max_trades,MCX_SMALL_DAILY_ENTRIES):
-            raise ValueError('MCX daily automatic trade cap reached')
-    else:
+    if not small_mcx_active(data):
         today=[t for t in trades if (d:=parse_time(t.get('entered_at'))) and d.date()==now.date() and t.get('source')=='AI']
         if max_trades and len(today)>=max_trades:
             raise ValueError('MCX daily automatic trade cap reached')
@@ -117,6 +111,34 @@ def risk_guard(data, contract, now, risk, *, max_trades, max_risk_pct, max_loss_
     recent=sorted(closed,key=lambda t:parse_time(t['closed_at']),reverse=True)[:3]
     if len(recent)==3 and all(t.get('exit_reason')=='STOP_LOSS_HIT' for t in recent) and now-parse_time(recent[0]['closed_at'])<timedelta(hours=1):
         raise ValueError('MCX consecutive-loss cooldown active')
+
+
+def validate_primary_judge(snapshot, verdict, confidence):
+    """Explicit activated commodity paper profile: Judge owns strategy, not safety."""
+    from quant_engine import VERSION
+    frames=snapshot.get('timeframes') or {}
+    quality=snapshot.get('data_quality') or {}
+    checks={
+        'data_quality':not (is_analysis_only(snapshot) or quality.get('mode')=='RECORDED_TEST' or
+                                  (quality and quality.get('status')!='FULL')),
+        'judge_proposal':verdict in ('BUY CE','BUY PE'),
+        'valid_confidence':number(confidence) is not None and 1<=number(confidence)<=10,
+        'data':snapshot.get('data_status') in ('live','cached') and snapshot.get('spot_fresh') is True and
+               snapshot.get('session_active') is True and (number(snapshot.get('spot_price')) or 0)>0,
+        'completed_frames':all((number((frames.get(f) or {}).get('last_start')) or 0)>0 and
+                    (number((frames.get(f) or {}).get('count')) or 0)>=50 and
+                    (frames.get(f) or {}).get('quality','FULL')=='FULL' for f in FRAMES),
+        'exact_mapping':snapshot.get('option_mapping_verified') is True,
+    }
+    messages={'data_quality':'Partial or invalid market data: analysis only; trade execution blocked.',
+              'judge_proposal':'Judge returned NO TRADE or invalid verdict.',
+              'valid_confidence':'Judge conviction metadata missing or invalid.',
+              'data':'Validated live futures/candle data and active exchange session required.',
+              'completed_frames':'Validated completed candles for every required timeframe are missing.',
+              'exact_mapping':'Option expiry to exact futures mapping has not been verified.'}
+    reasons=[messages[k] for k,passed in checks.items() if not passed]
+    return {'version':VERSION,'policy':'mcx-judge-paper-v1','eligible':not reasons,'reasons':reasons,
+            'checks':checks,'regime':market_regime(frames)}
 
 
 async def gemini_json(role, context, memory):
@@ -269,8 +291,9 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
     bull,bear=await parallel_agents(lambda: agent('Bull',snap,mem),lambda: agent('Bear',snap,mem))
     judge=await bounded(lambda: agent('Judge',{'market':snap,'bull':bull,'bear':bear},mem),ROLE_TIMEOUT_SECONDS,name="judge_sec")
     verdict,confidence,strike,entry,sl,target=validated_verdict(judge)
-    quant=validate_direction(snap,verdict,confidence)
-    if not mapped:
+    research_quant=validate_direction(snap,verdict,confidence)
+    quant=validate_primary_judge(snap,verdict,confidence) if active_profile else research_quant
+    if not mapped and not active_profile:
         quant['reasons'].append('Option expiry to exact futures mapping has not been verified.')
     if missing:
         quant['reasons'].append('One or more timeframes unavailable.')
@@ -279,12 +302,22 @@ async def build_debate(user_id, future, expiry, *, agent=gemini_json):
     elif active_profile and verdict in ('BUY CE','BUY PE') and not any(c['strike']==strike and c['option_type']==verdict[-2:] for c in mcx_candidates):
         quant['reasons'].append('MCX NO TRADE: Judge did not select an observed affordable exact contract.')
     quant['eligible']=not quant['reasons']
-    return {'id':uuid.uuid4().hex,'timestamp':now.isoformat(),'future':fut.symbol,'expiry':expiry,
+    # Store descriptive metadata only after agents and verdict validation.
+    # Uses the same completed bars already in memory, no fresh data/AI reads.
+    observed_5m={}
+    if not recorded:
+        try:
+            from trade_observation import cached_5m_observation
+            observed_5m=cached_5m_observation(five)
+        except Exception:
+            # Optional reporting metadata must never block a valid debate.
+            logger.warning("Saved MCX observation metadata unavailable",exc_info=True)
+    return {'observation_cached_5m':observed_5m,'id':uuid.uuid4().hex,'timestamp':now.isoformat(),'future':fut.symbol,'expiry':expiry,
         'spot_price':spot,'technical':frames['5m'],'bull':bull,'bear':bear,'judge':{'verdict':verdict,'confidence':confidence,
         'research_direction':judge.get('research_direction') if judge.get('research_direction') in ('BUY CE','BUY PE','NO_TRADE') else verdict,
         'recommended_strike':strike,'entry_price':entry,'stop_loss':sl,'target':target,'reasoning':str(judge.get('reasoning',''))[:4000]},
         'verdict':verdict if quant['eligible'] else 'NO_TRADE','recommended_strike':strike,
-        'quantitative_validation':quant,'market_snapshot':snap,'memory':memory,'auto_execution_enabled':(settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())}
+        'quantitative_validation':quant,'research_quantitative_validation':research_quant,'market_snapshot':snap,'memory':memory,'auto_execution_enabled':(settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())}
 
 
 def mcx_operator_ready():
@@ -379,7 +412,7 @@ async def _rollover_preflight(cfg, now):
 def _rollover_hold_reason(data, cfg, now):
     if data.get('positions') or data.get('pending_orders') or data.get('pending_position'):
         return 'MCX rollover waiting: resolve any open or pending paper position first.'
-    if not small_mcx_active(data) or cfg.get('lots')!=1 or not 1<=int(cfg.get('max_trades') or 0)<=MCX_SMALL_DAILY_ENTRIES:
+    if not small_mcx_active(data) or cfg.get('lots')!=1:
         return 'MCX rollover waiting: valid ₹5,000 paper profile and one-lot risk settings required.'
     if not mcx_operator_ready() or not session_active(now) or near_close(now):
         return 'MCX rollover waiting: operator verification or active calendar entry window unavailable.'
@@ -404,11 +437,11 @@ async def status(uid):
     if paused: wait='MCX temporarily paused for NIFTY-only testing until 15:30 IST.'
     elif cfg.get('enabled') and not calendar_valid:
         wait='MCX scheduling waiting: verified calendar validity ended or has not started.'
-    return {**cfg,'rollover_wait_reason':wait,'calendar_valid':calendar_valid,'execution_available':bool(not paused and calendar_valid and not _expiry_day_or_later(cfg,now) and mcx_operator_ready() and small_mcx_active(data) and configured_exact_mapping(cfg.get('future'),cfg.get('expiry'))),
+    return {**cfg,**({'max_trades':0} if small_mcx_active(data) else {}),'rollover_wait_reason':wait,'calendar_valid':calendar_valid,'execution_available':bool(not paused and calendar_valid and not _expiry_day_or_later(cfg,now) and mcx_operator_ready() and small_mcx_active(data) and configured_exact_mapping(cfg.get('future'),cfg.get('expiry'))),
         'wallet_profile':data.get('wallet_profile'), 'operator_verification':mcx_operator_ready(),
         'verified_mapping_pairs':verified_mapping_pairs() if mcx_operator_ready() else [],
         'open_position_count':len(data.get('positions',[])), 'closed_trade_count':len(data.get('trades',[])),
-        'profile_limits':{'initial_capital':5000,'max_position_cost':1500,'max_daily_risk':700,'max_daily_entries':3,'max_concurrent_positions':1},
+        'profile_limits':{'initial_capital':5000,'max_position_cost':1500,'max_trade_risk':700,'max_daily_risk':None,'max_daily_entries':0,'max_concurrent_positions':1,'continuous_virtual_test':True},
         'configured_mapping_present':configured_exact_mapping(cfg.get('future'),cfg.get('expiry')),
         'shadow_enabled':settings.MCX_SHADOW_ENABLED,'session_active':session_active(datetime.now(IST)) and not paused, 'temporarily_paused':paused,
         'last_debate':history[0] if history else None}
@@ -445,8 +478,7 @@ async def configure(uid, payload):
             raise ValueError('MCX automatic execution disabled until ₹5,000 paper profile is activated.')
         if small_mcx_active(data):
             if cfg['lots']!=1: raise ValueError('MCX ₹5,000 profile requires exactly one broker lot.')
-            if not 1<=cfg['max_trades']<=MCX_SMALL_DAILY_ENTRIES:
-                raise ValueError('MCX ₹5,000 profile maximum three actual entries per day.')
+            cfg['max_trades']=0  # continuous virtual profile; legacy daily setting is ignored
         if cfg['auto_execute'] and not _calendar_window_verified(datetime.now(IST)):
             raise ValueError('MCX automatic execution waits for the operator-verified calendar validity window.')
         if cfg['auto_execute'] and _expiry_day_or_later(cfg,datetime.now(IST)):
@@ -510,7 +542,49 @@ async def claim(uid, scheduled):
         return dict(cfg)
 
 
-async def execution_candidate(result,lots):
+class McxFillFreshnessExpired(ValueError):
+    """A known uncommitted primary paper intent may retry once from WS/cache."""
+
+
+def _verdict_current(result, now):
+    stamp=parse_time(result.get('timestamp'))
+    return bool(stamp and 0<=(now-stamp).total_seconds()<=180)
+
+
+def mcx_fill_freshness_errors(result, validation, now):
+    from config import settings
+    from quant_engine import snapshot_frames_current, snapshot_frame_freshness_errors
+    errors=[]
+    for label,key in (('option quote','quote_exchange_timestamp'),('exact futures quote','futures_exchange_timestamp')):
+        stamp=parse_time(validation.get(key))
+        if stamp is None:
+            errors.append(f'{label} exchange timestamp missing/invalid')
+        else:
+            age=(now-stamp).total_seconds()
+            max_age=settings.BROKER_QUOTE_MAX_AGE_SECONDS
+            if not 0<=age<=max_age:
+                errors.append(f'{label} exchange timestamp outside 0–{max_age:g}s ({age:.2f}s)')
+    snapshot=result.get('execution_market_snapshot') or result['market_snapshot']
+    if not snapshot_frames_current(snapshot,now,historical_mcx_bounds):
+        errors.extend(snapshot_frame_freshness_errors(snapshot,now,historical_mcx_bounds) or ['completed candles changed'])
+    return errors
+
+
+def assert_mcx_fill_current(result, validation, now):
+    if pause_active(now) or not session_active(now) or near_close(now) or _expiry_day_or_later(result,now):
+        raise ValueError('MCX entry window closed or option expired before fill')
+    if not _verdict_current(result,now):
+        raise ValueError('MCX original debate expired before fill')
+    if not mcx_operator_ready() or not configured_exact_mapping(result['future'],result['expiry']):
+        raise ValueError('MCX commodity verification or exact configured mapping missing.')
+    if not validation.get('eligible'):
+        raise ValueError('MCX executable quote validation not eligible')
+    errors=mcx_fill_freshness_errors(result,validation,now)
+    if errors:
+        raise McxFillFreshnessExpired('MCX execution data expired before wallet fill: '+'; '.join(errors))
+
+
+async def execution_candidate(result,lots,*,websocket_only=False):
     from config import settings
     from angel_service import angel_service as service
     from scrip_master import scrip_master
@@ -520,7 +594,7 @@ async def execution_candidate(result,lots):
     if verdict not in ('BUY CE','BUY PE'): raise ValueError('No eligible AI proposal')
     if not settings.MCX_SPECIFICATIONS_VERIFIED or not settings.MCX_CALENDAR_VERIFIED: raise ValueError('Commodity specifications and official calendar not verified')
     if not session_active(now) or near_close(now): raise ValueError('MCX entry window closed')
-    if not 0 <= (now-parse_time(result['timestamp'])).total_seconds() <= 180: raise ValueError('MCX debate expired')
+    if not _verdict_current(result,now): raise ValueError('MCX debate expired')
     contracts=scrip_master.mcx_contracts()
     if not resolve_option_future_mapping(contracts,result['expiry'],result['future'],settings.MCX_OPTION_FUTURE_MAP): raise ValueError('Verified option mapping required')
     matches=[c for c in contracts if c.expiry==result['expiry'] and c.strike==j['recommended_strike'] and c.option_type==verdict[-2:]]
@@ -537,14 +611,40 @@ async def execution_candidate(result,lots):
                 or quality.get('analysis_only') or quality.get('websocket_research_only')
                 or not mcx_ws_paper_data_allowed(fut,now)):
             raise ValueError('MCX WebSocket evidence is not verified for paper execution')
-    quotes=await service.get_token_quotes([('MCX',c.token),('MCX',fut.token)])
+    # A retry may read only the existing completed WS/cache and exact quote
+    # tokens; it never invokes contract discovery, historical REST or a model.
+    primary=(snapshot.get('small_capital_affordability') or {}).get('required_for_primary')
+    if websocket_only:
+        if not primary or not mcx_operator_ready() or not configured_exact_mapping(result['future'],result['expiry']):
+            raise ValueError('MCX freshness retry requires verified primary paper authorization.')
+        cached=await service.analysis_market_frames('CRUDEOIL',fut)
+        now=datetime.now(IST)
+        selected,frames,quality=require_analysis_frames(cached,now,historical_mcx_bounds,
+              research_only_ws=not mcx_ws_paper_data_allowed(fut,now),paper_ws=mcx_ws_paper_data_allowed(fut,now))
+        from quant_engine import complete_session_reference
+        _,ref,kind=complete_session_reference(selected['5m'],now,historical_mcx_bounds)
+        snapshot={**snapshot,'timeframes':frames,'data_quality':quality,'data_status':'cached',
+                  'candle_provenance':'mixed_observed_websocket' if any('websocket' in r.get('provenance','') for rows in selected.values() for r in rows) else 'broker_history',
+                  'vwap':ref,'session_reference':kind,'supertrend_direction':frames['5m'].get('supertrend'),
+                  'market_regime':market_regime(frames)}
+        if is_analysis_only(snapshot) or quality.get('status')!='FULL':
+            raise ValueError('MCX freshness retry requires complete current cached candles.')
+    quotes=await service.get_token_quotes([('MCX',c.token),('MCX',fut.token)],**({'websocket_only':True} if websocket_only else {}))
     q=quotes.get(c.token); fq=quotes.get(fut.token)
-    if not fq or not service._quote_is_current(fq,settings.BROKER_QUOTE_MAX_AGE_SECONDS): raise ValueError('Fresh futures quote required before execution')
-    result['rechecked_direction']=validate_direction({**result['market_snapshot'],'spot_price':float(fq['ltp'])},verdict,j['confidence'])
-    if not result['rechecked_direction']['eligible']: result['quantitative_validation']['eligible']=False
-    if not snapshot_frames_current(result['market_snapshot'],datetime.now(IST),historical_mcx_bounds): raise ValueError('One or more completed timeframe timestamps changed; run a new debate')
+    if not fq or not service._quote_is_current(fq,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
+        raise McxFillFreshnessExpired('Fresh exact MCX futures quote unavailable before execution')
+    if not q or not service._quote_is_current(q,settings.BROKER_QUOTE_MAX_AGE_SECONDS):
+        raise McxFillFreshnessExpired('Fresh MCX option quote unavailable before execution')
     if abs(float(fq['ltp'])/result['spot_price']-1)>.0025: raise ValueError('Futures moved materially since debate; run a new debate')
-    if not q or not service._quote_is_current(q,settings.BROKER_QUOTE_MAX_AGE_SECONDS): raise ValueError('Fresh MCX option quote required')
+    updated={**snapshot,'spot_price':float(fq['ltp'])}
+    if not snapshot_frames_current(updated,datetime.now(IST),historical_mcx_bounds):
+        from quant_engine import snapshot_frame_freshness_errors
+        raise McxFillFreshnessExpired('MCX completed candles changed before execution: '+'; '.join(snapshot_frame_freshness_errors(updated,datetime.now(IST),historical_mcx_bounds)))
+    result['research_rechecked_direction']=validate_direction(updated,verdict,j['confidence'])
+    result['rechecked_direction']=validate_primary_judge(updated,verdict,j['confidence']) if primary else result['research_rechecked_direction']
+    if not result['rechecked_direction']['eligible']: result['quantitative_validation']['eligible']=False
+    if websocket_only:
+        result['execution_market_snapshot']=updated
     book=q.get('depth') or {}; bid=number((book.get('buy') or [{}])[0].get('price'));ask=number((book.get('sell') or [{}])[0].get('price'))
     if not ask or not bid or not 0<bid<=ask: raise ValueError('MCX two-sided quote required')
     # Prices snapped conservatively to contract tick; no inferred lot size.
@@ -554,7 +654,7 @@ async def execution_candidate(result,lots):
     futures_stamp=service._parse_exchange_quote_time(fq)
     validation['quote_exchange_timestamp']=stamp.isoformat() if stamp else None
     validation['futures_exchange_timestamp']=futures_stamp.isoformat() if futures_stamp else None
-    if (result['market_snapshot'].get('small_capital_affordability') or {}).get('required_for_primary'):
+    if primary:
         premium=ask*c.lot_size*lots
         if premium+calculate_mcx_charges(premium,premium)['total_charges']>MCX_SMALL_POSITION_MAX:
             validation['reasons'].append('MCX NO TRADE: actual lot plus estimated charges exceeds ₹1,500 position cap.')
@@ -563,6 +663,10 @@ async def execution_candidate(result,lots):
             validation['reasons'].append('MCX NO TRADE: fresh bid has already reached the planned stop.')
             validation['eligible']=False
 
+    if validation['eligible']:
+        errors=mcx_fill_freshness_errors(result,validation,datetime.now(IST))
+        if errors:
+            raise McxFillFreshnessExpired('MCX execution evidence became stale before wallet: '+'; '.join(errors))
     return c,ask,sl,target,validation
 
 
@@ -588,15 +692,28 @@ async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
             result['execution']={'status':'BLOCKED','reason':'; '.join(result['quantitative_validation'].get('reasons',[])) or 'MCX NO TRADE: independent market/capital validation failed.'}
         elif settings.MCX_SHADOW_ENABLED or (scheduled and cfg['auto_execute'] and (settings.MCX_AUTO_EXECUTION_ENABLED and automatic_execution_verified())):
             try:
-                c,entry,sl,target,validation=await execution_candidate(result,cfg['lots'])
+                may_retry=bool(scheduled and cfg['auto_execute'] and mcx_operator_ready() and
+                    configured_exact_mapping(result['future'],result['expiry']) and
+                    (result['market_snapshot'].get('small_capital_affordability') or {}).get('required_for_primary'))
+                retry_used=False
+                async def retry_candidate(exc):
+                    nonlocal retry_used
+                    if not may_retry or retry_used: raise exc
+                    retry_used=True
+                    result['fill_freshness']={'retry_count':1,'first_error':str(exc),'source':'websocket_only'}
+                    return await execution_candidate(result,cfg['lots'],websocket_only=True)
+                try:
+                    c,entry,sl,target,validation=await execution_candidate(result,cfg['lots'])
+                except McxFillFreshnessExpired as exc:
+                    c,entry,sl,target,validation=await retry_candidate(exc)
                 result['option_validation']=validation
                 if not validation['eligible'] or not result['quantitative_validation']['eligible']:
                     result['verdict']='NO_TRADE'
                     result['execution']={'status':'BLOCKED','reason':'; '.join(result['quantitative_validation'].get('reasons',[])+validation.get('reasons',[])) or 'Independent validation rejected the proposal'}
                 live_cfg=(await read(ledger_key(uid,'paper'),_empty_mcx_ledger)).get('ai_config',{})
-                if settings.MCX_SHADOW_ENABLED and 0 < sl < entry < target and (not scheduled or live_cfg.get('generation')==cfg['generation']):
+                if settings.MCX_SHADOW_ENABLED and not retry_used and 0 < sl < entry < target and (not scheduled or live_cfg.get('generation')==cfg['generation']):
                     for ledger in ('champion','challenger'):
-                        if ledger=='challenger' and not (result['quantitative_validation']['eligible'] and validation['eligible']): continue
+                        if ledger=='challenger' and not (result.get('research_quantitative_validation',result['quantitative_validation'])['eligible'] and result.get('research_rechecked_direction',result['quantitative_validation'])['eligible'] and validation['eligible']): continue
                         try:
                             def shadow_guard(data):
                                 if len(data.get('positions',[]))>=20: raise ValueError('Research concurrency cap')
@@ -611,16 +728,29 @@ async def run(uid, *, future=None, expiry=None, scheduled=False, claimed=None):
                             raise ValueError('MCX configured pair changed or option series reached expiry day.')
                         if not mcx_operator_ready() or not configured_exact_mapping(result['future'],result['expiry']):
                             raise ValueError('MCX commodity verification or exact configured mapping missing.')
-                        stamps=[parse_time(validation.get(k)) for k in ('quote_exchange_timestamp','futures_exchange_timestamp')]
-                        if any(not t or not 0<=(now-t).total_seconds()<=settings.BROKER_QUOTE_MAX_AGE_SECONDS for t in stamps):
-                            raise ValueError('MCX executable quote expired before wallet lock.')
-                        from quant_engine import snapshot_frames_current
-                        if not snapshot_frames_current(result['market_snapshot'],now,historical_mcx_bounds):
-                            raise ValueError('MCX completed candles changed before wallet lock.')
                         risk_guard(data,c,now,validation['metrics']['net_risk'],max_trades=cfg['max_trades'],
                             max_risk_pct=settings.MCX_MAX_RISK_PCT,max_loss_pct=settings.MCX_MAX_DAILY_LOSS_PCT,generation=cfg['generation'])
-                    result['execution']=await place_mcx_paper_order(uid,c,cfg['lots'],entry,sl,target,datetime.now(IST),debate_id=result['id'],guard=auto_guard,projected_risk=validation['metrics']['net_risk'])
+                        assert_mcx_fill_current(result,validation,now)
+                        return now
+                    def before_commit():
+                        assert_mcx_fill_current(result,validation,datetime.now(IST))
+                    async def fill():
+                        return await place_mcx_paper_order(uid,c,cfg['lots'],entry,sl,target,datetime.now(IST),
+                            debate_id=result['id'],guard=auto_guard,projected_risk=validation['metrics']['net_risk'],
+                            before_commit=before_commit)
+                    try:
+                        result['execution']=await fill()
+                    except McxFillFreshnessExpired as exc:
+                        c,entry,sl,target,validation=await retry_candidate(exc)
+                        result['option_validation']=validation
+                        if not validation['eligible'] or not result['quantitative_validation']['eligible']:
+                            raise ValueError('; '.join(validation.get('reasons',[])+result['quantitative_validation'].get('reasons',[])) or 'MCX revalidation rejected the proposal')
+                        result['execution']=await fill()
+                    if retry_used:
+                        result['fill_freshness']['outcome']=result['execution']['status']
             except ValueError as exc:
+                if result.get('fill_freshness'):
+                    result['fill_freshness']['outcome']='BLOCKED'
                 result['verdict']='NO_TRADE';result['execution']={'status':'BLOCKED','reason':str(exc)}
         return result
     except asyncio.TimeoutError as exc:
@@ -651,7 +781,7 @@ async def monitor_once(tick_monitor=None):
     active=session_active(now)
     if active: await service.ensure_contracts()
     contracts=scrip_master.mcx_contracts() if active else []
-    work=[]; tokens=set()
+    work=[]; tokens=set(); due_tokens=set()
     for ledger in ('paper','champion','challenger'):
         for key in await keys(f'mcx-{ledger}:'):
             uid=int(key.split(':')[1]); state=await get_mcx_paper_state(uid,ledger=ledger)
@@ -662,6 +792,7 @@ async def monitor_once(tick_monitor=None):
                 positions=(await get_mcx_paper_state(uid,ledger=ledger))['positions']
             work.append((uid,ledger,positions))
             tokens.update(str(p['token']) for p in positions if exact_contract(p,contracts,now))
+            due_tokens.update(str(p['token']) for p in positions if p.get('exit_intent') and exact_contract(p,contracts,now))
     if tick_monitor: tick_monitor.refresh(work)
     if not active: return
     # Bounded broker requests. Each position uses a fresh executable bid, not stale LTP.
@@ -669,6 +800,12 @@ async def monitor_once(tick_monitor=None):
     for start in range(0,len(tokens),50):
         pairs=[('MCX',t) for t in sorted(tokens)[start:start+50]]
         service.stream.watch(pairs,priority=True)
+        quotes.update(await service.get_token_quotes(pairs,priority=True,websocket_only=True))
+    # Routine MTM never uses REST. Only a known durable exit intent or due
+    # square-off may recover executable bids via scoped REST fallback.
+    missing_due=sorted(due_tokens-set(quotes))
+    for start in range(0,len(missing_due),50):
+        pairs=[('MCX',t) for t in missing_due[start:start+50]]
         quotes.update(await service.get_token_quotes(pairs,priority=True))
     for uid,ledger,positions in work:
         bids={}; ids=set()

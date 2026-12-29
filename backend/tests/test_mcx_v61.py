@@ -16,10 +16,11 @@ def storage(monkeypatch):
     import copy
     data={};lock=asyncio.Lock()
     @asynccontextmanager
-    async def edit(key,default):
+    async def edit(key,default,*,before_commit=None):
         async with lock:
             value=copy.deepcopy(data.get(key,default()))
             yield value
+            if before_commit: before_commit()
             data[key]=value
     async def read(key,default): return copy.deepcopy(data.get(key,default()))
     monkeypatch.setattr(mcx_storage,'edit',edit)

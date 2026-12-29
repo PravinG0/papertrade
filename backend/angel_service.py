@@ -486,7 +486,7 @@ class AngelService:
 
     # ── Spot Indices ─────────────────────────────────────────────────────────
 
-    async def get_spot_indices(self) -> list[dict[str, Any]]:
+    async def get_spot_indices(self, *, websocket_only=False) -> list[dict[str, Any]]:
         """Fetch real-time spot indices quotes for NIFTY, BANKNIFTY, FINNIFTY, SENSEX (+ India VIX)."""
         now = time.time()
         exchange_tokens: dict[str, list[str]] = {"NSE": ["99926017"], "BSE": []}  # 99926017 = India VIX
@@ -500,7 +500,8 @@ class AngelService:
         fetched = await self.get_token_quotes(
             [(e, t) for e, toks in exchange_tokens.items() for t in toks],
             ttl=300.0 if not self._nse_is_open() else 4.0,
-            allow_closed=True,
+            allow_closed=not websocket_only,
+            **({"websocket_only": True} if websocket_only else {}),
         )
         vix_item = fetched.get("99926017")
         if vix_item and float(vix_item.get("ltp") or 0) > 0:
@@ -589,10 +590,10 @@ class AngelService:
             "source": "simulated",
         }
 
-    async def get_spot_price(self, symbol: str = "NIFTY") -> float:
+    async def get_spot_price(self, symbol: str = "NIFTY", *, websocket_only=False) -> float:
         """Fetch spot price for a given index symbol."""
         sym_norm = normalize_index_symbol(symbol)
-        spots = await self.get_spot_indices()
+        spots = await self.get_spot_indices(**({"websocket_only": True} if websocket_only else {}))
         for s in spots:
             if s["symbol"] == sym_norm:
                 if s.get("ltp") and s.get("source") == "live":
@@ -852,7 +853,7 @@ class AngelService:
     _MCX_MINUTE_RETRY_SECONDS = 15 * 60
     _MCX_MINUTE_RETRY_MAX_SLOTS = 800
 
-    def _mcx_minute_plan(self, key, rows, now, bounds, *, allow_observed):
+    def _mcx_minute_plan(self, key, rows, now, bounds, *, allow_observed, pending_slots=()):
         """Plan only actual gap slots and prune local cooldowns by exact key."""
         from completed_cache import missing_confirmation_window
         clock=time.monotonic()
@@ -863,7 +864,7 @@ class AngelService:
         deferred={slot for (series,slot) in retry if series==key}
         plan=missing_confirmation_window(rows,now,'ONE_MINUTE',bounds,
                  allow_observed=allow_observed,known_history_only=True,
-                 newest_minute_gap=True,deferred_slots=deferred)
+                 newest_minute_gap=True,deferred_slots=deferred|set(pending_slots))
         for slot in deferred-plan['missing_slots']:
             retry.pop((key,slot),None)
         return plan
@@ -1021,9 +1022,8 @@ class AngelService:
                         (precise_mcx and self._allows_observed_analysis(sym_norm,contract)))
         if precise_history:
             from completed_cache import missing_confirmation_window
-            if mcx_minute:
-                plan=self._mcx_minute_plan(cache_key,prev_entry[1] if prev_entry else [],now_dt,bounds_fn,
-                                          allow_observed=allow_observed)
+            if precise_mcx:
+                prev_entry,plan=self._mcx_ws_recovery_plan(cache_key,angel_interval,contract,now_dt,allow_observed)
             elif precise_nifty and allow_observed:
                 prev_entry,plan=self._nifty_ws_recovery_plan(cache_key,angel_interval,now_dt)
             else:
@@ -1132,7 +1132,21 @@ class AngelService:
                             payload.update(fromdate=from_date,todate=to_date)
                         requested_at=time.time()
                         return True
-                    ws_check = recheck_nifty if precise_nifty and allow_observed else None
+                    def recheck_mcx():
+                        nonlocal prev_entry,target_slots,targeted_gap,from_date,to_date,requested_at
+                        prev_entry,latest_plan=self._mcx_ws_recovery_plan(cache_key,angel_interval,contract,datetime.now(IST),allow_observed)
+                        target_slots=latest_plan['slots']
+                        if not target_slots:
+                            logger.info('MCX_HISTORICAL_SKIPPED timeframe=%s reason=websocket_filled_or_completion_pending',angel_interval)
+                            return False
+                        targeted_gap=not latest_plan['seed']
+                        from_date=latest_plan['from'].strftime('%Y-%m-%d %H:%M')
+                        to_date=latest_plan['to'].strftime('%Y-%m-%d %H:%M')
+                        payload.update(fromdate=from_date,todate=to_date)
+                        requested_at=time.time()
+                        return True
+                    ws_check = (recheck_nifty if precise_nifty and allow_observed else
+                                recheck_mcx if precise_mcx and allow_observed else None)
                     if ws_check is not None and not ws_check():
                         return self._cache_meta(prev_entry[1] if prev_entry else [])
                     self._last_candle_ts = time.time()
@@ -1556,10 +1570,13 @@ class AngelService:
         return out
 
     async def get_option_quote(
-        self, underlying: str, strike: float, option_type: str, expiry: Optional[str] = None
+        self, underlying: str, strike: float, option_type: str, expiry: Optional[str] = None, *, websocket_only=False
     ) -> Optional[dict[str, Any]]:
         """Fresh live quote (symbol, ltp, bid, ask, lot size) for one contract; None if unavailable/stale."""
-        await self.ensure_contracts()
+        if websocket_only and not scrip_master.is_loaded:
+            return None
+        if not websocket_only:
+            await self.ensure_contracts()
         name = normalize_index_symbol(underlying)
         exps = scrip_master.expiries(name)
         if not exps:
@@ -1570,7 +1587,7 @@ class AngelService:
         c = scrip_master.contract(name, iso, int(strike), option_type.upper())
         if not c:
             return None
-        q = (await self.get_token_quotes([(c.exchange, c.token)], ttl=1.0)).get(c.token)
+        q = (await self.get_token_quotes([(c.exchange, c.token)], ttl=1.0, **({"websocket_only": True} if websocket_only else {}))).get(c.token)
         ok, exch_dt, age_sec = self._is_quote_valid_and_fresh(c.token, q, max_age_seconds=10.0)
         if not ok or not q:
             return None
@@ -1605,6 +1622,7 @@ class AngelService:
         strikes_count: int,
         lot_size: int,
         t_years: float,
+        *, websocket_only=False,
     ) -> Optional[list[dict[str, Any]]]:
         """Build option-chain rows from real Angel One quotes. None => fall back to simulation."""
         all_strikes = scrip_master.strikes(sym_norm, expiry_iso)
@@ -1628,7 +1646,8 @@ class AngelService:
         quotes = await self.get_token_quotes(
             [(c.exchange, c.token) for c in contracts.values()],
             ttl=300.0 if not self._nse_is_open() else 4.0,
-            allow_closed=True,
+            allow_closed=not websocket_only,
+            **({"websocket_only": True} if websocket_only else {}),
         )
         if not quotes:
             return None
@@ -1742,13 +1761,17 @@ class AngelService:
         strikes_count: int = 10,
         expiry: Optional[str] = None,
         override_spot: Optional[float] = None,
+        *, websocket_only=False,
     ) -> dict[str, Any]:
         """Option chain with real Angel One prices/OI when live, Black-Scholes simulation otherwise."""
         sym_norm = normalize_index_symbol(symbol)
         spec = INDEX_CONFIG.get(sym_norm, INDEX_CONFIG["NIFTY"])
         step = spec["strike_step"]
 
-        await self.ensure_contracts()
+        if websocket_only and not scrip_master.is_loaded:
+            raise ValueError("Exact contract mapping unavailable for WebSocket-only revalidation.")
+        if not websocket_only:
+            await self.ensure_contracts()
         lot_size = scrip_master.lot_size(sym_norm) or spec["lot_size"]
 
         replaying = override_spot is not None and override_spot > 0
@@ -1757,9 +1780,9 @@ class AngelService:
             spot = float(override_spot)
         else:
             try:
-                spot = await self.get_spot_price(sym_norm)
+                spot = await self.get_spot_price(sym_norm, **({"websocket_only": True} if websocket_only else {}))
             except ValueError:
-                if self._nse_is_open():
+                if websocket_only or self._nse_is_open():
                     raise
                 indices = await self.get_spot_indices()
                 match = next(
@@ -1805,12 +1828,13 @@ class AngelService:
 
         if not replaying and selected_expiry and scrip_master.is_loaded:
             chain_rows = await self._live_chain_rows(
-                sym_norm, selected_expiry["date"], spot, strikes_count, lot_size, t_years)
+                sym_norm, selected_expiry["date"], spot, strikes_count, lot_size, t_years,
+                **({"websocket_only": True} if websocket_only else {}))
             if chain_rows:
                 data_source = "closed" if (spot_closed or not self._nse_is_open()) else "live"
                 atm_strike = next((r["strike"] for r in chain_rows if r["is_atm"]), atm_strike)
 
-        if not chain_rows and not replaying and (self.is_configured() or not settings.ALLOW_SIMULATED_TRADING):
+        if not chain_rows and not replaying and (websocket_only or self.is_configured() or not settings.ALLOW_SIMULATED_TRADING):
             raise ValueError(f"Fresh option chain unavailable for {sym_norm}.")
         if not chain_rows:
             exp_suffix = selected_expiry["date"].replace("-", "")[2:] if selected_expiry else "261120"
@@ -1890,7 +1914,7 @@ class AngelService:
         update('1h',aggregate_candles(five,60,bounds))
         update('1d',aggregate_candles(five,1440,bounds))
 
-    def _nifty_pending_ws_slot(self,interval,now):
+    def _pending_ws_slot(self,symbol,contract,interval,now):
         """Defer only an interval whose last minute is awaiting a closing tick.
 
         The next exchange tick finalizes or rejects the minute in StreamCandles.
@@ -1900,7 +1924,7 @@ class AngelService:
         from completed_cache import MINUTES
         if interval=='ONE_DAY':
             return set()  # daily close is not bracketed by an in-session following tick
-        ex,tok,bounds=self._market_identity('NIFTY')
+        ex,tok,bounds=self._market_identity(symbol,contract)
         key=(ex,tok)
         if not (self.stream.enabled and self.stream.connected and key in self.stream.active):
             return set()
@@ -1920,6 +1944,27 @@ class AngelService:
         finish=min(slot+step,end)
         # Only the last minute of this aggregate may still become complete.
         return {slot} if minute+60==finish and partial['last']<finish else set()
+
+    def _nifty_pending_ws_slot(self,interval,now):
+        return self._pending_ws_slot('NIFTY',None,interval,now)
+
+    def _mcx_ws_recovery_plan(self,cache_key,interval,contract,now,allow_observed=True):
+        """Exact future: merge WS observations and defer only genuine pending closure."""
+        from completed_cache import missing_confirmation_window
+        ex,tok,bounds=self._market_identity('CRUDEOIL',contract)
+        if allow_observed and self.stream.completed_observations.closed.get((ex,tok)):
+            self._merge_observed_market_frames('CRUDEOIL',contract,now)
+        entry=self._completed_candles.get(cache_key) or self._last_valid_candles.get(cache_key)
+        pending=self._pending_ws_slot('CRUDEOIL',contract,interval,now) if allow_observed else set()
+        rows=entry[1] if entry else []
+        if interval=='ONE_MINUTE':
+            plan=self._mcx_minute_plan(cache_key,rows,now,bounds,allow_observed=allow_observed,pending_slots=pending)
+        else:
+            plan=missing_confirmation_window(rows,now,interval,bounds,allow_observed=allow_observed,
+                                             known_history_only=True,deferred_slots=pending)
+        if pending and not plan['seed'] and not plan['slots']:
+            logger.info('MCX_HISTORICAL_DEFERRED timeframe=%s reason=websocket_completion_pending',interval)
+        return entry,plan
 
     def _nifty_ws_recovery_plan(self,cache_key,interval,now):
         """Refresh memory from the WS buffer before deciding the exact REST gap."""
@@ -2125,23 +2170,24 @@ class AngelService:
                                   allow_observed=self._allows_observed_analysis(symbol,contract))
         readiness_map = {r['timeframe']: r for r in self.historical_readiness(symbol, contract, execution_only=not mcx_future)}
         results={}
-        # A small NIFTY minute gap can also make its containing 5m/15m/1h
-        # candles look missing. Repair the actual 1m constituents first when
-        # eligible, then re-plan each higher frame from refreshed aggregates.
-        # Do not alter MCX, large cold seeds, retry intervals or broker holds.
+        # Small minute gaps make containing higher frames look missing. Repair
+        # the exact constituents first, then re-plan from validated aggregates.
+        # Keep cold seeds, existing retry intervals and broker holds.
         nifty_ws = self._allows_nifty_paper_ws(symbol,contract)
+        mcx_ws = mcx_future and self._allows_observed_analysis(symbol,contract)
         def recovery_priority(frame):
             missing=readiness_map[frame]['missing']
             small_gap=0 < missing <= 15
-            return (0 if nifty_ws and frame=='1m' and small_gap else 1,
+            return (0 if (nifty_ws or mcx_ws) and frame=='1m' and small_gap else 1,
                     0 if small_gap else 1, self._series_backfill_attempts.get(keys[frame],0))
         for frame in sorted(FRAME_SPANS, key=recovery_priority):
             row=readiness_map[frame]
             key=keys[frame]
             if row['status']=='READY' and (not (self._allows_nifty_paper_ws(symbol,contract) or mcx_future) or not row['missing']): continue
             if len(results)>=2 or time.time()<self._candle_cooldown_until: break
-            if self._allows_nifty_paper_ws(symbol,contract):
-                _,plan=self._nifty_ws_recovery_plan(key,FRAME_INTERVALS[frame],datetime.now(IST))
+            if nifty_ws or mcx_ws:
+                _,plan=(self._nifty_ws_recovery_plan(key,FRAME_INTERVALS[frame],datetime.now(IST)) if nifty_ws else
+                        self._mcx_ws_recovery_plan(key,FRAME_INTERVALS[frame],contract,datetime.now(IST)))
                 if not plan['seed'] and not plan['slots']:
                     # Pending WS finalization is not a recovery attempt. In
                     # particular do not consume the existing per-frame retry.

@@ -140,7 +140,7 @@ async def test_actual_scheduled_paper_fill_after_rollover_preserves_caps(storage
     freeze(monkeypatch);ready(monkeypatch);mock_master(monkeypatch)
     storage['mcx-paper:1']=state()
     cfg=await mcx_ai.claim(1,True)
-    build=AsyncMock(return_value={'id':'rolled-debate','verdict':'BUY CE','future':FEBF,'expiry':FEB,
+    build=AsyncMock(return_value={'id':'rolled-debate','timestamp':NOW.isoformat(),'verdict':'BUY CE','future':FEBF,'expiry':FEB,
         'market_snapshot':{},'quantitative_validation':{'eligible':True,'reasons':[]}})
     monkeypatch.setattr(mcx_ai,'build_debate',build)
     monkeypatch.setattr(mcx_ai,'execution_candidate',AsyncMock(return_value=(FEB_CE,10,8,16,

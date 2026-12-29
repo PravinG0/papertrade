@@ -256,8 +256,9 @@ def mcx_technical_summary(candles: list[dict], spot: float) -> dict:
 MCX_SMALL_PROFILE = "small_capital_5000"
 MCX_SMALL_INITIAL = 5000.
 MCX_SMALL_POSITION_MAX = 1500.
-MCX_SMALL_DAILY_RISK = 700.
-MCX_SMALL_DAILY_ENTRIES = 3
+MCX_SMALL_TRADE_RISK = 700.
+# Compatibility export; zero means unlimited entries for this virtual profile.
+MCX_SMALL_DAILY_ENTRIES = 0
 
 
 def small_mcx_active(data):
@@ -311,7 +312,6 @@ def activate_small_mcx_wallet(data, now, *, clear_closed_history=False):
 
 def small_mcx_entry_guard(data, now, entry, sl, target, qty, projected_risk):
     """Hard profile limits shared by real paper fills from manual + auto routes."""
-    from adaptive_memory import parse_time
     from risk_budget import long_risk
     if not small_mcx_active(data):
         return
@@ -332,21 +332,10 @@ def small_mcx_entry_guard(data, now, entry, sl, target, qty, projected_risk):
             raise ValueError('Invalid projected MCX paper risk')
         if all_in>MCX_SMALL_POSITION_MAX:
             raise ValueError('MCX NO TRADE: actual lot plus estimated charges exceeds ₹1,500 position cap.')
-        if all_in>cash:
-            raise ValueError('MCX ₹5,000 wallet: insufficient cash including estimated charges.')
-        # Count actual entries, including manual fills, even when historic profile
-        # entries occurred earlier today. Losses cannot be reset by profile migration.
-        trades=data.get('trades',[])
-        entries=[t for t in trades if (d:=parse_time(t.get('entered_at'))) and d.date()==now.date()]
-        profile=data['wallet_profile']
-        carry=profile.get('safety_carryover_date')==now.date().isoformat()
-        if len(entries)+(int(profile.get('prior_day_entries',0)) if carry else 0)>=MCX_SMALL_DAILY_ENTRIES:
-            raise ValueError('MCX ₹5,000 wallet: maximum three actual entries per day.')
-        losses=sum(max(0.,-float(t.get('net_pnl') or 0)) for t in trades
-                   if (d:=parse_time(t.get('closed_at'))) and d.date()==now.date())
-        if carry: losses+=float(profile.get('prior_day_losses',0))
-        if not math.isfinite(losses+risk) or losses+risk>MCX_SMALL_DAILY_RISK:
-            raise ValueError('MCX ₹5,000 wallet: daily ₹700 emergency projected risk budget exceeded.')
+        # Continuous virtual test ledger: allow signed paper cash and record each fill.
+        # Fixed per-position and per-trade loss risk remain independent of cash.
+        if risk>MCX_SMALL_TRADE_RISK:
+            raise ValueError('MCX ₹5,000 wallet: per-trade ₹700 projected risk budget exceeded.')
     except (TypeError,OverflowError,KeyError) as exc:
         raise ValueError('Invalid MCX paper risk inputs') from exc
 
@@ -413,7 +402,7 @@ async def place_mcx_paper_order(
     stop_loss: float,
     target: float,
     now: datetime,
-    *, ledger="paper", debate_id=None, guard=None, request_id=None, fingerprint=None, projected_risk=None,
+    *, ledger="paper", debate_id=None, guard=None, request_id=None, fingerprint=None, projected_risk=None, before_commit=None,
 ) -> dict:
     """Execute an isolated MCX CRUDEOIL option BUY CE/PE paper trade."""
     import uuid
@@ -441,7 +430,9 @@ async def place_mcx_paper_order(
         raise ValueError("Invalid rounded price or quantity")
     cost = round(entry_price * qty, 2)
 
-    async with edit(ledger_key(user_id, ledger), _empty_mcx_ledger) as data:
+    # Only scheduled primary paper execution supplies this callback.
+    opts={'before_commit':before_commit} if before_commit is not None else {}
+    async with edit(ledger_key(user_id, ledger), _empty_mcx_ledger, **opts) as data:
         previous = manual_order_response(data, request_id, fingerprint)
         if previous is not None:
             return previous
@@ -454,9 +445,11 @@ async def place_mcx_paper_order(
                 raise ValueError('MCX NO TRADE: entry, stop and target must match the exact broker contract tick.')
             small_mcx_entry_guard(data,now,entry_price,stop_loss,target,qty,projected_risk)
         if guard:
-            guard(data)
+            guard_time=guard(data)
+            if isinstance(guard_time,datetime):
+                now=guard_time
         cash = float(data.get("cash_balance", 1000000.0))
-        if cost > cash:
+        if not (ledger=='paper' and small_mcx_active(data)) and cost > cash:
             raise ValueError(f"Insufficient MCX paper cash (need ₹{cost:.2f}, available ₹{cash:.2f}).")
         pos = {
             "id": f"MCX-{uuid.uuid4().hex[:8].upper()}",

@@ -39,7 +39,7 @@ def invalidate_cache(key: str | None = None) -> None:
 
 
 @asynccontextmanager
-async def edit(key, default):
+async def edit(key, default, *, before_commit=None):
     from sqlalchemy import text
     from database import AppKVModel, async_session_factory, is_sqlite
     # SQLite tests serialize writers with _sqlite_lock + BEGIN IMMEDIATE;
@@ -60,6 +60,15 @@ async def edit(key, default):
                 db.add(AppKVModel(key=key,value=value))
             else:
                 row.value = value
+            # Auto paper fills can expire while the ledger write is staged.
+            # Flush first and run their synchronous, no-I/O final check before commit.
+            if before_commit is not None:
+                await db.flush()
+                try:
+                    before_commit()
+                except Exception:
+                    await db.rollback()
+                    raise
             await db.commit()
             if not is_sqlite:
                 _remember(str(key), value)

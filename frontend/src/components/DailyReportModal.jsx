@@ -19,6 +19,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { getDailyReport, generateDailyReport } from '../api';
+import TradeObservationPanel from './TradeObservationPanel';
 
 export default function DailyReportModal({ isOpen, onClose }) {
   const [reportDate, setReportDate] = useState(() => {
@@ -273,6 +274,7 @@ export default function DailyReportModal({ isOpen, onClose }) {
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <TradeObservationPanel market="NIFTY" date={reportDate} key={reportDate} />
           {error && (
             <div className="p-3 bg-rose-950/80 border border-rose-600 text-rose-200 rounded-xl text-xs flex items-center gap-2">
               <AlertTriangle size={15} className="shrink-0 text-rose-400" />

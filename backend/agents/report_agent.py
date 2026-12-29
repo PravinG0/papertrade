@@ -246,6 +246,16 @@ class ReportAgent:
             "note": "Recorded outcomes only; explanations are hypotheses unless supported by evidence. No automatic strategy changes.",
         }
 
+        # Observation-only evidence enriches the existing report without a new
+        # model call or any change to the adaptive-memory prompt/strategy.
+        from trade_observation import NOTE, nifty_observations
+        try:
+            ai_analysis["observed_entry_review"] = {
+                "note":NOTE, "trades":await nifty_observations(user_id,target_date,trades=trades)
+            }
+        except Exception:
+            logger.warning("Saved entry observation evidence unavailable",exc_info=True)
+            ai_analysis["observed_entry_review"] = {"note":"Saved observation evidence unavailable; no market values inferred.", "trades":None}
         # 5. Build presentation Markdown report
         markdown_report = self._build_markdown_report(metrics, trades, ai_analysis)
 
@@ -600,6 +610,14 @@ class ReportAgent:
             for reason, row in observed["by_exit_reason"].items():
                 md.append(f"- {reason}: {row['count']} trade(s), net ₹{row['net_pnl']:,.2f}")
             md.append(observed["note"])
+
+        review = ai_analysis.get("observed_entry_review")
+        if review:
+            from trade_observation import observation_markdown
+            if review.get("trades") is None:
+                md.append(review["note"])
+            else:
+                md.extend(observation_markdown(review["trades"]))
 
         # Key Lessons Learned
         md.append("## 💡 Key Lessons Learned & Actionable Takeaways")

@@ -74,10 +74,9 @@ async def test_auto_config_requires_activation_verification_mapping_and_caps(sto
     monkeypatch.setattr(settings,'MCX_SPECIFICATIONS_VERIFIED',True)
     with pytest.raises(ValueError,match='exact operator'): await mcx_ai.configure(1,{**config,'future':'WRONG'})
     with pytest.raises(ValueError,match='exactly one'): await mcx_ai.configure(1,{**config,'lots':2})
-    with pytest.raises(ValueError,match='maximum three'): await mcx_ai.configure(1,{**config,'max_trades':0})
-    state=await mcx_ai.configure(1,config)
+    state=await mcx_ai.configure(1,{**config,'max_trades':0})
     assert state['enabled'] and state['auto_execute'] and state['execution_available']
-    assert state['max_trades']==3
+    assert state['max_trades']==0 and state['profile_limits']['max_trade_risk']==700
 
 @pytest.mark.asyncio
 async def test_real_paper_fill_and_cash_history_strict_caps(storage,monkeypatch):
@@ -99,11 +98,12 @@ async def test_real_paper_fill_and_cash_history_strict_caps(storage,monkeypatch)
         await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,8,16,NOW,projected_risk=260)
     result=await mcx_market.settle_mcx_positions(1,{CONTRACT.token:8},now=NOW)
     assert result['settled']==1
-    with pytest.raises(ValueError,match='₹700'):
-        await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,5,20,NOW,projected_risk=560)
+    # Cumulative loss no longer blocks an independently valid paper risk.
+    await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,5,20,NOW,projected_risk=560)
+    await mcx_market.settle_mcx_positions(1,{CONTRACT.token:5},now=NOW)
     state=await mcx_market.get_mcx_paper_state(1)
     assert state['cash_balance']==pytest.approx(5000+state['realized_pnl'],abs=.01)
-    assert len(state['trades'])==1 and not state['positions']
+    assert len(state['trades'])==2 and not state['positions']
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['allowed','stale','expired-futures','wrong-map','partial','unaffordable','stopped','legacy'])
@@ -120,7 +120,7 @@ async def test_scheduled_mcx_uses_actual_locked_paper_entry(storage,monkeypatch,
     if case=='wrong-map': monkeypatch.setattr(settings,'MCX_OPTION_FUTURE_MAP','{}')
     quote_stamp=(NOW-timedelta(seconds=60) if case=='stale' else NOW).isoformat()
     future_stamp=(NOW-timedelta(seconds=60) if case=='expired-futures' else NOW).isoformat()
-    fake={'id':'fresh-debate','verdict':'BUY PE','future':FUTURE,'expiry':CONTRACT.expiry,
+    fake={'id':'fresh-debate','timestamp':NOW.isoformat(),'verdict':'BUY PE','future':FUTURE,'expiry':CONTRACT.expiry,
           'market_snapshot':{'data_quality':{'status':'PARTIAL','analysis_only':True}} if case=='partial' else {},
           'quantitative_validation':{'eligible':True,'reasons':[]}}
     monkeypatch.setattr(mcx_ai,'build_debate',AsyncMock(return_value=fake))
@@ -156,15 +156,13 @@ async def test_confirmed_closed_history_reset_is_idempotent_and_preserves_safety
     assert wallet['wallet_profile']['prior_day_entries']==1
     assert wallet['wallet_profile']['prior_day_losses']==150
     assert storage['mcx-paper:2']==storage['mcx-champion:1']==previous
-    with pytest.raises(ValueError,match='₹700'):
-        await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,5,20,NOW,projected_risk=560)
-    for step in range(2):
+    await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,5,20,NOW,projected_risk=560)
+    await mcx_market.settle_mcx_positions(1,{CONTRACT.token:5},now=NOW)
+    for step in range(3):
         await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,9,15,NOW,projected_risk=160)
         await mcx_market.settle_mcx_positions(1,{CONTRACT.token:16},now=NOW)
-    with pytest.raises(ValueError,match='maximum three'):
-        await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,9,15,NOW,projected_risk=160)
     await mcx_ai.configure(1,{'wallet_profile':PROFILE,'clear_closed_trade_history':True})
-    assert len(storage['mcx-paper:1']['trades'])==2
+    assert len(storage['mcx-paper:1']['trades'])==4
 
 @pytest.mark.asyncio
 async def test_reset_refuses_unclosed_history(storage,monkeypatch):
@@ -173,3 +171,116 @@ async def test_reset_refuses_unclosed_history(storage,monkeypatch):
     with pytest.raises(ValueError,match='unresolved'):
         await mcx_ai.configure(1,{'wallet_profile':PROFILE,'clear_closed_trade_history':True})
     assert storage['mcx-paper:1']==previous
+
+@pytest.mark.asyncio
+async def test_mcx_continuous_virtual_balance_preserves_risk_and_legacy_cash(storage,monkeypatch):
+    freeze(monkeypatch)
+    await mcx_ai.configure(1,{'wallet_profile':PROFILE})
+    for i in range(12):
+        fill=await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,4,20,NOW,projected_risk=650)
+        assert fill['status']=='FILLED'
+        await mcx_market.settle_mcx_positions(1,{CONTRACT.token:4},now=NOW)
+    state=await mcx_market.get_mcx_paper_state(1)
+    assert len(state['trades'])==12 and state['cash_balance']<0
+    assert state['cash_balance']==pytest.approx(5000+state['realized_pnl'],abs=.01)
+    with pytest.raises(ValueError,match='₹700'):
+        await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,3,20,NOW,projected_risk=750)
+    assert len((await mcx_market.get_mcx_paper_state(1))['trades'])==12
+    legacy={**mcx_market._empty_mcx_ledger(),'cash_balance':0}
+    storage['mcx-paper:2']=legacy
+    with pytest.raises(ValueError,match='Insufficient MCX paper cash'):
+        await mcx_market.place_mcx_paper_order(2,CONTRACT,1,10,4,20,NOW,projected_risk=650)
+    storage['mcx-champion:1']=legacy
+    with pytest.raises(ValueError,match='Insufficient MCX paper cash'):
+        await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,4,20,NOW,ledger='champion',projected_risk=650)
+
+def test_primary_judge_keeps_data_and_mapping_checks_not_direction_votes():
+    snap={'data_quality':{'status':'FULL'}, 'timeframes':{f:{'direction':'BEARISH','count':200,'last_start':100} for f in mcx_ai.FRAMES},
+          'spot_fresh':True,'session_active':True,'data_status':'cached','spot_price':100,'option_mapping_verified':True,
+          'supertrend_direction':'BEARISH'}
+    assert mcx_ai.validate_primary_judge(snap,'BUY CE',6)['eligible']
+    assert not mcx_ai.validate_direction(snap,'BUY CE',6)['eligible']
+    for override in ({'option_mapping_verified':False},{'data_quality':{'status':'PARTIAL'}},{'spot_fresh':False},{'timeframes':{}},{'session_active':False}):
+        assert not mcx_ai.validate_primary_judge({**snap,**override},'BUY CE',6)['eligible']
+    assert not mcx_ai.validate_primary_judge(snap,'NO_TRADE',6)['eligible']
+
+@pytest.mark.asyncio
+async def test_mcx_monitor_uses_only_ws_mtm_and_rest_for_due_exit(storage,monkeypatch):
+    freeze(monkeypatch);operator(monkeypatch)
+    await mcx_ai.configure(1,{'wallet_profile':PROFILE})
+    fill=await mcx_market.place_mcx_paper_order(1,CONTRACT,1,10,4,20,NOW,projected_risk=650)
+    pid=fill['position']['id']
+    import angel_service,scrip_master
+    from unittest.mock import Mock
+    service=angel_service.angel_service
+    monkeypatch.setattr(service,'ensure_contracts',AsyncMock(return_value=True))
+    monkeypatch.setattr(scrip_master.scrip_master,'mcx_contracts',lambda:[CONTRACT])
+    monkeypatch.setattr(mcx_ai,'keys',AsyncMock(side_effect=lambda prefix:[k for k in storage if k.startswith(prefix)]))
+    monkeypatch.setattr(service.stream,'watch',Mock())
+    quotes=AsyncMock(return_value={})
+    monkeypatch.setattr(service,'get_token_quotes',quotes)
+    monkeypatch.setattr(service,'_quote_is_current',lambda q,age:True)
+    monkeypatch.setattr(service,'_parse_exchange_quote_time',lambda q:NOW)
+    await mcx_ai.monitor_once()
+    assert quotes.await_count==1 and quotes.call_args.kwargs['websocket_only'] is True
+    state=await mcx_market.get_mcx_paper_state(1)
+    assert state['positions'][0]['quote_stale'] is True and state['positions'][0]['ltp']==10
+    p=storage['mcx-paper:1']['positions'][0]
+    p['exit_intent']={'reason':'STOP_LOSS_HIT','observed_at':NOW.isoformat(),'observed_price':4.,'symbol':CONTRACT.symbol}
+    quote={'ltp':4.,'depth':{'buy':[{'price':4.}],'sell':[{'price':4.1}]}}
+    quotes.reset_mock(side_effect=True)
+    quotes.side_effect=[{}, {str(CONTRACT.token):quote}]
+    await mcx_ai.monitor_once()
+    assert quotes.await_count==2
+    assert quotes.await_args_list[0].kwargs['websocket_only'] is True
+    assert not quotes.await_args_list[1].kwargs.get('websocket_only',False)
+    assert quotes.await_args_list[1].args[0]==[('MCX',str(CONTRACT.token))]
+    state=await mcx_market.get_mcx_paper_state(1)
+    assert not state['positions'] and state['trades'][0]['id']==pid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario',['stale_lock','stale_commit','stale_retry','risk','expired_verdict'])
+async def test_scheduled_freshness_retry_is_once_and_uncommitted(storage,monkeypatch,scenario):
+    freeze(monkeypatch);operator(monkeypatch)
+    await mcx_ai.configure(1,{'wallet_profile':PROFILE})
+    await mcx_ai.configure(1,{'enabled':True,'auto_execute':True,'future':FUTURE,'expiry':CONTRACT.expiry})
+    cfg=await mcx_ai.claim(1,True)
+    fake={'id':'retry-debate','timestamp':(NOW-timedelta(seconds=181 if scenario=='expired_verdict' else 0)).isoformat(),
+          'verdict':'BUY PE','future':FUTURE,'expiry':CONTRACT.expiry,
+          'market_snapshot':{'small_capital_affordability':{'required_for_primary':True}},
+          'quantitative_validation':{'eligible':True,'reasons':[]}}
+    monkeypatch.setattr(mcx_ai,'build_debate',AsyncMock(return_value=fake))
+    seen=[]
+    def candidate(stale=False,entry=10):
+        return (CONTRACT,entry,8,16,{'eligible':True,'reasons':[],'metrics':{'net_risk':750 if scenario=='risk' else 260},
+              'quote_exchange_timestamp':(NOW-timedelta(seconds=60) if stale else NOW).isoformat(),
+              'futures_exchange_timestamp':NOW.isoformat()})
+    async def execute_candidate(result,lots,**kwargs):
+        seen.append(kwargs)
+        return candidate(stale=(scenario=='stale_retry' or scenario=='stale_lock' and not kwargs),
+                         entry=10.1 if kwargs.get('websocket_only') else 10)
+    monkeypatch.setattr(mcx_ai,'execution_candidate',execute_candidate)
+    calls=0
+    def current(*args):
+        nonlocal calls
+        calls+=1
+        return calls != 2 if scenario=='stale_commit' else True
+    monkeypatch.setattr('quant_engine.snapshot_frames_current',current)
+    result=await mcx_ai.run(1,scheduled=True,claimed=cfg)
+    state=await mcx_market.get_mcx_paper_state(1)
+    if scenario in ('stale_lock','stale_commit'):
+        assert result['execution']['status']=='FILLED'
+        assert result['fill_freshness']['retry_count']==1
+        assert result['fill_freshness']['outcome']=='FILLED'
+        assert seen==[{}, {'websocket_only':True}]
+        assert len(state['positions'])==1 and state['positions'][0]['entry_price']==10.1
+        assert state['cash_balance']==3990.
+        assert len([e for e in storage['mcx-paper:1']['wallet_events'] if e['event']=='ENTRY'])==1
+    else:
+        assert result['execution']['status']=='BLOCKED'
+        assert not state['positions'] and state['cash_balance']==5000.
+        assert seen==([{}, {'websocket_only':True}] if scenario=='stale_retry' else [{}])
+        assert not [e for e in storage['mcx-paper:1']['wallet_events'] if e['event']=='ENTRY']
+        if scenario=='stale_retry':
+            assert result['fill_freshness']['outcome']=='BLOCKED'

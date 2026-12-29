@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import api from '../api';
+import TradeObservationPanel from './TradeObservationPanel';
 import { todayIST } from '../utils/tradeDates';
 import { usePageVisible, mcxPollInterval } from '../utils/pollingPolicy';
 
@@ -623,7 +624,7 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false, res
     <div className="space-y-4 text-ink">
       <section className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2 text-sm">
         <h3 className="font-bold">₹5,000 MCX Paper Wallet</h3>
-        <p className="text-xs text-slate-600">MCX-only. One exact broker lot, maximum ₹1,500 position cost including estimated charges; maximum three actual entries/day, one open position and ₹700 daily projected loss cap. Simulated only; stops do not guarantee the maximum loss.</p>
+        <p className="text-xs text-slate-600">MCX-only. One exact broker lot, maximum ₹1,500 position cost including estimated charges; one open position and ₹700 projected risk per trade. No daily entry or loss cap for the continuous paper test; virtual cash may become negative. Simulated only; stops do not guarantee the maximum loss.</p>
         {profileActive ? <p className="text-emerald-700 font-medium">₹5,000 profile active. {status.wallet_profile.closed_history_cleared ? 'Old closed MCX paper trade history cleared.' : 'Historic closed trades retained.'}</p> : status && (
           <div className="space-y-2">
             <p>One-time activation changes only this signed-in MCX paper wallet. Current closed MCX paper trades: {status.closed_trade_count}. NIFTY, MCX candle data, debate history and research ledgers are unchanged.</p>
@@ -711,7 +712,7 @@ export default function McxDebatePanel({ future, expiry, marketOpen = false, res
           </label>
           <label className="text-[11px] font-semibold text-slate-700">
             Daily Trade Cap
-            <input className={field} type="number" min={profileActive ? "1" : "0"} max={profileActive ? "3" : "100"} value={cap} onChange={(e) => setCap(Number(e.target.value))} />
+            {profileActive ? <p className="py-2 text-slate-700">Unlimited (paper)</p> : <input className={field} type="number" min="0" max="100" value={cap} onChange={(e) => setCap(Number(e.target.value))} />}
           </label>
           <div className="flex gap-2">
             {status?.enabled && (
@@ -958,6 +959,7 @@ export function McxHistory({ paper }) {
         </table>
       </div>
 
+      <TradeObservationPanel market="MCX" />
       <h3 className="font-bold text-ink">Daily realized reports</h3>
       {(paper?.daily_reports || [])
         .filter((r) => (!from || r.date >= from) && (!to || r.date <= to))
