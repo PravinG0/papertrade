@@ -204,7 +204,9 @@ def missing_confirmation_window(rows, now, interval, bounds, *, allow_observed=F
         # exists (or an empty seed is deferred), repair newest actual gaps.
         newest=bool(valid or deferred_slots)
     else:
-        eligible=missing
+        # For NIFTY a fresh, still-provisional WebSocket interval is not yet
+        # a confirmed gap. A deferred slot must not expand adjacent requests.
+        eligible=missing-set(deferred_slots)
         newest=False
     run=[]
     for slot in reversed(expected) if newest else expected:
