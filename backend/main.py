@@ -187,7 +187,9 @@ async def _periodic_mtm_loop() -> None:
                 if live_feed:
                     if _is_market_open():
                         await angel_service.ensure_contracts()
-                        quotes_dict.update(await angel_service.executable_prices(list(paper_engine.active_positions.values())))
+                        # Routine MTM is WebSocket-only. Missing quotes mark the position stale;
+                        # durable exit intents and explicit execution still use fresh executable recovery.
+                        quotes_dict.update(await angel_service.executable_prices(list(paper_engine.active_positions.values()), websocket_only=True))
                         quotes_dict.update(await angel_service.executable_prices(list(paper_engine.active_orders.values()), entering=True))
                 elif settings.ALLOW_SIMULATED_TRADING:
                     spots = await angel_service.get_spot_indices()

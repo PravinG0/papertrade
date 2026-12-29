@@ -9,12 +9,12 @@ def long_risk(entry, stop, qty, fees):
     effective=min(entry,stop)
     return (entry-effective)*qty+fees(entry*qty,effective*qty)
 
-def budget_rejection(cfg,risk,open_risk,daily_pnl,reward,confidence,*,require_min_confidence=True):
+def budget_rejection(cfg,risk,open_risk,daily_pnl,reward,confidence,*,require_min_confidence=True,enforce_daily_loss=True):
     if not all(math.isfinite(float(v)) for v in (risk,open_risk,daily_pnl,reward,confidence)) or risk<=0:
         return 'Invalid risk evidence.'
     if risk>float(cfg['max_risk_per_trade_inr']): return 'Per-trade risk budget exceeded.'
     if risk+open_risk>float(cfg['max_open_risk_inr']): return 'Aggregate open risk budget exceeded.'
-    if max(0,-daily_pnl)+risk+open_risk>float(cfg['max_daily_loss_inr']): return 'Projected daily loss budget exceeded.'
+    if enforce_daily_loss and max(0,-daily_pnl)+risk+open_risk>float(cfg['max_daily_loss_inr']): return 'Projected daily loss budget exceeded.'
     if require_min_confidence and float(confidence)<float(cfg['min_confidence']): return 'Configured minimum confidence not met.'
     if not require_min_confidence and not 1<=float(confidence)<=10: return 'Invalid Judge conviction metadata.'
     if reward/risk<float(cfg['min_net_rr']): return 'Configured net reward/risk not met.'

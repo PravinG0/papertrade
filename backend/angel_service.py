@@ -403,10 +403,11 @@ class AngelService:
                 "rest_fallback_enabled": settings.BROKER_REST_FALLBACK,
                 "quote_max_age_seconds": settings.BROKER_QUOTE_MAX_AGE_SECONDS}
 
-    async def get_token_quotes(self, items: list[tuple[str, str]], ttl: float = 4.0, *, priority=False, allow_closed: bool = False) -> dict[str, dict[str, Any]]:
+    async def get_token_quotes(self, items: list[tuple[str, str]], ttl: float = 4.0, *, priority=False, allow_closed: bool = False, websocket_only: bool = False) -> dict[str, dict[str, Any]]:
         """Stream first, bounded paced REST recovery only for missing fresh quotes.
         Legacy callers return a token-keyed map; refuse ambiguous tokens across exchanges.
         When allow_closed=True and NSE is closed, also accept real broker closing quotes for display.
+        websocket_only excludes REST cache and recovery for routine open-position MTM.
         """
         self._ensure_loop()
         items = list(dict.fromkeys((str(ex).upper(), str(tok)) for ex, tok in items if tok))
@@ -428,7 +429,7 @@ class AngelService:
                 effective_max_age = 7 * 86400 if ex_closed_ok else max_age
                 ex_ttl = max(ttl, 300.0) if ex_closed_ok else max(min(ttl, 10.0), 2.0)
                 q = self.stream.get(ex, tok, max_age=max_age) if self.stream.enabled else None
-                if q is None:
+                if q is None and not websocket_only:
                     cached = self._rest_quote_cache.get((ex, tok))
                     if (
                         cached
@@ -450,11 +451,11 @@ class AngelService:
                     missing.append((ex,tok))
             return missing
         missing = lookup()
-        if missing and self.stream.enabled and self.stream.connected:
+        if missing and not websocket_only and self.stream.enabled and self.stream.connected:
             # Give newly subscribed contracts a chance to receive their first tick.
             await asyncio.sleep(.25)
             missing = lookup()
-        if missing and (not self.stream.enabled or settings.BROKER_REST_FALLBACK):
+        if missing and not websocket_only and (not self.stream.enabled or settings.BROKER_REST_FALLBACK):
             async with self._fallback_lock:
                 missing = lookup()  # a concurrent reader may already have recovered them
                 now = time.time()
@@ -1518,7 +1519,7 @@ class AngelService:
                 out[sym] = round(float(q["ltp"]), 2)
         return out
 
-    async def executable_prices(self, legs, *, entering=False):
+    async def executable_prices(self, legs, *, entering=False, websocket_only=False):
         """Exact dated contract, executable side, verified exchange timestamp; no LTP fallback."""
         if not legs: return {}
         await self.ensure_contracts()
@@ -1531,7 +1532,7 @@ class AngelService:
             return {}
         tokens = list({(c.exchange,c.token) for c in pairs.values()})
         self.stream.watch(tokens, priority=True)
-        quotes = await self.get_token_quotes(tokens, priority=True)
+        quotes = await self.get_token_quotes(tokens, priority=True, **({"websocket_only": True} if websocket_only else {}))
         out = {}
         for leg in legs:
             c = pairs.get(leg['symbol'])

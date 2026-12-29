@@ -199,6 +199,6 @@ def execution_rejection(trades, auto_ids, now, symbol, strike, option_type, cap=
                 t.get('underlying') == symbol and number(t.get('strike')) == number(strike) and
                 t.get('option_type') == option_type):
             return f'Repeat-strike cooldown: {symbol} {strike:g} {option_type} stopped out within {cooldown_minutes} minutes.'
-    if fills >= cap:
+    if cap is not None and fills >= cap:
         return f'Daily auto-trade cap reached ({fills}/{cap}, IST session).'
     return None

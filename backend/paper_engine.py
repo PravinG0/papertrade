@@ -488,8 +488,10 @@ class PaperEngine:
                 async with async_session_factory() as session:
                     port = await self._get_or_create_portfolio(session, uid)
                     cash_balance = port.cash_balance
+                    from small_capital import continuous_nifty_paper
+                    continuous_paper = continuous_nifty_paper(port.initial_capital, underlying, side)
 
-                if required_margin > cash_balance:
+                if required_margin > cash_balance and not continuous_paper:
                     order_record["status"] = "REJECTED"
                     order_record["reject_reason"] = f"Insufficient margin. Required: ₹{required_margin:.2f}, Available: ₹{cash_balance:.2f}"
                     return order_record
@@ -582,7 +584,8 @@ class PaperEngine:
                 if old: return old
             # The fresh ₹5,000 main wallet uses the prior isolated strategy's
             # tighter capital caps; all existing execution guards still apply.
-            from small_capital import CAPITAL, main_wallet_entry_rejection
+            from small_capital import CAPITAL, main_wallet_entry_rejection, continuous_nifty_paper
+            continuous_paper = continuous_nifty_paper(port.initial_capital, order["underlying"], side)
             reason = None
             if port.initial_capital == CAPITAL:
                 from sqlalchemy import or_, func
@@ -594,10 +597,10 @@ class PaperEngine:
                         func.substr(PaperTradeModel.created_at,1,10)>=cutoff,
                         func.substr(PaperTradeModel.closed_at,1,10)>=cutoff)))).all()
                 reason=main_wallet_entry_rejection(order=order,fill_price=fill_price,cash=port.cash_balance,
-                    existing_rows=existing,now=now,fee_fn=lambda b,s: calculate_trade_charges(b,s,underlying=order['underlying'])['total_charges'])
+                    existing_rows=existing,now=now,fee_fn=lambda b,s: calculate_trade_charges(b,s,underlying=order['underlying'])['total_charges'],continuous_paper=continuous_paper)
             if not reason and settings.CLOUD_PRODUCTION and not (ai_evidence and ai_evidence.get('auto_executed')):
                 from adaptive_store import guard_manual_fill
-                reason = await guard_manual_fill(session, uid, {**order, 'fill_price': fill_price})
+                reason = await guard_manual_fill(session, uid, {**order, 'fill_price': fill_price},continuous_paper=continuous_paper)
             if reason:
                 rejected = {**order, 'status':'REJECTED', 'reject_reason':reason}
                 if require_pending:
@@ -642,7 +645,7 @@ class PaperEngine:
                     if not nifty_policy:
                         reason = trend_rejection(snap, order["option_type"], settings.AUTO_TREND_THRESHOLD_PCT)
                     if not reason:
-                        reason = await guard_auto_fill(session, uid, {**order, "fill_price":fill_price, "confidence":ai_evidence.get("confidence")}, nifty_judge_policy=nifty_policy)
+                        reason = await guard_auto_fill(session, uid, {**order, "fill_price":fill_price, "confidence":ai_evidence.get("confidence")}, nifty_judge_policy=nifty_policy, continuous_paper=continuous_paper)
                 if reason:
                     return {**order, "status": "REJECTED", "reject_reason": reason}
             # BUY pays the premium; SELL blocks the same amount as margin. Both are released on
@@ -652,7 +655,7 @@ class PaperEngine:
                 return {**order, "status": "REJECTED", "reject_reason": "Pending order already filled or cancelled."}
             if pending is not None:
                 await session.delete(pending)
-            if not math.isfinite(fill_price) or fill_price <= 0 or order_cost > port.cash_balance:
+            if not math.isfinite(fill_price) or fill_price <= 0 or (order_cost > port.cash_balance and not continuous_paper):
                 order["status"] = "REJECTED"
                 order["reject_reason"] = "Invalid fill price or insufficient available balance."
                 if require_pending:

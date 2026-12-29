@@ -48,7 +48,7 @@ async def retrieve_memory(user_id, snapshot, now=None):
         + summarize_trades(extended) + '\nObserved confidence bands (not predicted probabilities): ' + str(calibration))
 
 
-async def guard_auto_fill(db, user_id, order, now=None, *, nifty_judge_policy=False):
+async def guard_auto_fill(db, user_id, order, now=None, *, nifty_judge_policy=False, continuous_paper=False):
     """Called inside the paper engine's fill lock, before any wallet changes.
 
     Counts new durable provenance and older executed debates by their actual fill date.
@@ -96,7 +96,7 @@ async def guard_auto_fill(db, user_id, order, now=None, *, nifty_judge_policy=Fa
     )
 
     # execution_rejection uses <=0 cap? If max_trades == 0 (no_count_limit), pass large cap so count-limit is bypassed while strike cooldown stays active.
-    effective_cap = 999999 if max_trades <= 0 else max_trades
+    effective_cap = None if continuous_paper else (999999 if max_trades <= 0 else max_trades)
     trade_dicts = [r.to_dict() for r in rows]
     rejection = execution_rejection(trade_dicts, auto_ids, now,
         order['underlying'], order['strike'], order['option_type'], effective_cap, strike_cd)
@@ -110,7 +110,7 @@ async def guard_auto_fill(db, user_id, order, now=None, *, nifty_judge_policy=Fa
     today_closed = [t for t in trade_dicts if t.get('status') == 'CLOSED' and str(t.get('closed_at') or t.get('exit_time') or '').startswith(today_iso)]
     daily_pnl = sum(float(t.get('realized_pnl') or 0) for t in today_closed)
     max_daily_loss = float(risk_cfg.get('max_daily_loss_inr', 0) or 0)
-    if max_daily_loss > 0 and daily_pnl <= -max_daily_loss:
+    if not continuous_paper and max_daily_loss > 0 and daily_pnl <= -max_daily_loss:
         return f'Daily loss limit reached (₹{abs(daily_pnl):.2f} >= ₹{max_daily_loss:.2f}).'
 
     active_count = (await db.execute(select(func.count(PaperTradeModel.id)).where(
@@ -134,7 +134,7 @@ async def guard_auto_fill(db, user_id, order, now=None, *, nifty_judge_policy=Fa
         entry = float(order['fill_price']); qty = int(order['quantity'])
         reward = (target-entry)*qty - calculate_trade_charges(entry*qty,target*qty,underlying=order['underlying'])['total_charges']
         rejection = budget_rejection(risk_cfg,risk,open_risk,daily_pnl,reward,order.get('confidence'),
-            require_min_confidence=not (nifty_judge_policy and order['underlying']=='NIFTY'))
+            require_min_confidence=not (nifty_judge_policy and order['underlying']=='NIFTY'), enforce_daily_loss=not continuous_paper)
         if rejection: return rejection
     except (ValueError,TypeError,KeyError,OverflowError):
         return 'Risk inputs missing or invalid; automatic fill blocked.'
@@ -151,7 +151,7 @@ async def guard_auto_fill(db, user_id, order, now=None, *, nifty_judge_policy=Fa
     return None
 
 
-async def guard_manual_fill(db, user_id, order, now=None):
+async def guard_manual_fill(db, user_id, order, now=None, *, continuous_paper=False):
     """Shared monetary budgets for manual fills, inside the portfolio lock.
 
     AI-only confidence and automatic trade counts do not apply to manual orders.
@@ -181,7 +181,7 @@ async def guard_manual_fill(db, user_id, order, now=None):
         today=[r for r in closed if (d:=parse_time(r.closed_at)) and d.date()==now.date()]
         pnl=sum(r.realized_pnl or 0 for r in today)
         reward=(target-entry)*qty-fees(entry*qty,target*qty,order['underlying'])
-        reason=budget_rejection(cfg,risk,opened,pnl,reward,cfg['min_confidence'])
+        reason=budget_rejection(cfg,risk,opened,pnl,reward,cfg['min_confidence'],enforce_daily_loss=not continuous_paper)
         if reason: return reason
         streak=int(cfg['max_consecutive_losses']); cooldown=int(cfg['loss_streak_cooldown_minutes'])
         ordered=sorted(today,key=lambda r:parse_time(r.closed_at))
