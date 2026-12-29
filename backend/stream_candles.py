@@ -4,6 +4,9 @@ Only tracked underlyings, complete observed intervals, no gap filling. REST wins
 from datetime import datetime, timedelta
 from completed_cache import IST
 import math
+import logging
+
+LOG = logging.getLogger(__name__)
 
 class StreamCandles:
     def __init__(self, max_gap=10, edge=2):
@@ -13,6 +16,12 @@ class StreamCandles:
         self.previous = {}
         self.closed = {}
         self.rejected = 0
+
+    def _reject(self, key, bucket, reason):
+        self.rejected += 1
+        if key[0] == 'MCX':
+            LOG.info('MCX_WS_MINUTE_REJECTED slot_ist=%s reason=%s',
+                     datetime.fromtimestamp(bucket, IST).isoformat(), reason)
 
     def track(self, key):
         self.keys.add(key)
@@ -46,36 +55,58 @@ class StreamCandles:
             self.reset(key); return
         prev = self.previous.get(key)
         if prev and ts < prev[0]: return
+        # On MCX a pair of adjacent feed observations with identical cumulative
+        # traded volume and LTP proves no intervening trade was observed. The
+        # boundary may be between those two ticks, not exactly +/- two seconds.
+        # Retain the existing maximum tick gap and never synthesize whole bars.
+        quiet_boundary = (volume is not None and volume > 0 and prev is not None and
+                          prev[1] == volume and prev[2] == p and
+                          0 <= ts-prev[0] <= self.max_gap)
         old = self.partial.get(key)
         if old and old['time'] != bucket:
             # A following tick must bracket the boundary; session-close minute is
             # recovered by REST, not invented from a missing closing tick.
             finish = old['time'] + 60
-            if (old['good'] and 0 <= ts-finish <= self.edge and
-                0 <= finish-old['last'] <= self.edge and ts-old['last'] <= self.max_gap):
+            bracketed = (0 <= ts-finish <= self.edge and
+                         0 <= finish-old['last'] <= self.edge)
+            proven_quiet = (quiet_boundary and bucket == finish and
+                            old['last'] < finish <= ts)
+            if (old['good'] and (bracketed or proven_quiet) and
+                ts-old['last'] <= self.max_gap):
                 row = {k:old[k] for k in ('time','open','high','low','close','volume')}
                 row['provenance'] = 'websocket_observed'
                 rows = self.closed.setdefault(key, [])
                 rows.append(row); del rows[:-2000]
-            else: self.rejected += 1
+            else: self._reject(key, old['time'], old.get('invalid_reason') or 'unconfirmed_closing_boundary')
             old = None
         if old is None:
             good = ts-bucket <= self.edge
+            invalid_reason = None if good else 'unconfirmed_opening_boundary'
             # MCX requires an observed pre-boundary volume baseline; never
             # assign session cumulative volume to the first observed minute.
             delta = 0.0
             if volume is not None:
-                good = good and bool(prev and prev[1] is not None and
+                baseline = bool(prev and prev[1] is not None and
                     0 <= bucket-prev[0] <= self.edge and ts-prev[0] <= self.max_gap and volume >= prev[1])
+                # A quiet pair spanning the opening boundary proves a zero
+                # volume increment there; it must originate in the same session.
+                quiet_open = (quiet_boundary and prev[0] >= start and
+                              bucket-60 <= prev[0] < bucket <= ts)
+                good = (good and baseline) or quiet_open
+                invalid_reason = None if good else 'unconfirmed_opening_volume_or_boundary'
                 if good: delta = volume-prev[1]
-            self.partial[key] = dict(time=bucket,open=p,high=p,low=p,close=p,volume=delta,last=ts,good=good)
+            self.partial[key] = dict(time=bucket,open=p,high=p,low=p,close=p,volume=delta,last=ts,good=good,invalid_reason=invalid_reason)
         else:
-            old['good'] &= ts-old['last'] <= self.max_gap
+            if ts-old['last'] > self.max_gap:
+                old['good'] = False
+                old['invalid_reason'] = old['invalid_reason'] or 'observed_tick_gap'
             if volume is not None:
-                if not prev or prev[1] is None or volume < prev[1]: old['good'] = False
+                if not prev or prev[1] is None or volume < prev[1]:
+                    old['good'] = False
+                    old['invalid_reason'] = old['invalid_reason'] or 'missing_or_reset_volume'
                 else: old['volume'] += volume-prev[1]
             old.update(high=max(old['high'],p),low=min(old['low'],p),close=p,last=ts)
-        self.previous[key] = (ts,volume)
+        self.previous[key] = (ts,volume,p)
 
     def rows(self,key):
         return [r.copy() for r in self.closed.get(key, [])]

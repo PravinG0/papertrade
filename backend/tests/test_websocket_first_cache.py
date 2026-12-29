@@ -415,3 +415,34 @@ async def test_shutdown_checkpoint_failed_save_keeps_dirty_flag(monkeypatch):
     monkeypatch.setattr(completed_cache,'save_series',AsyncMock(side_effect=RuntimeError('offline')))
     await svc.checkpoint_nifty_before_shutdown()
     assert key in svc._series_dirty and key not in svc._series_saving
+
+
+def test_mcx_unchanged_volume_and_price_prove_quiet_adjacent_boundary():
+    key=('MCX','123'); s=StreamCandles(); s.track(key)
+    # Both boundaries are bracketed by actual ordered observations but the
+    # first/last quote lands outside the narrow edge. No trade delta there.
+    s.ingest(key, quote(57, 101, 1000), bounds)
+    for sec in (63, 70, 80, 90, 100, 110, 117):
+        s.ingest(key, quote(sec, 101 if sec == 63 else 102,
+                            1000 if sec == 63 else 1005), bounds)
+    s.ingest(key, quote(123, 102, 1005), bounds)
+    row,=s.rows(key)
+    assert row['time']==int((START+timedelta(seconds=60)).timestamp())
+    assert row['volume']==5 and row['provenance']=='websocket_observed'
+    assert (row['open'],row['high'],row['low'],row['close'])==(101,102,101,102)
+
+@pytest.mark.parametrize('changed_price,changed_volume',[(True,False),(False,True),(True,True)])
+def test_mcx_ambiguous_boundary_still_missing(changed_price, changed_volume):
+    key=('MCX','123'); s=StreamCandles(); s.track(key)
+    s.ingest(key, quote(59,100,1000),bounds)
+    for sec in (60,65,75,85,95,105,115,117):
+        s.ingest(key, quote(sec,100,1000),bounds)
+    s.ingest(key, quote(123,101 if changed_price else 100,1001 if changed_volume else 1000),bounds)
+    assert not s.rows(key)
+
+def test_mcx_unchanged_quote_does_not_fabricate_missing_entire_minute():
+    key=('MCX','123'); s=StreamCandles(); s.track(key)
+    s.ingest(key, quote(59,100,1000),bounds)
+    s.ingest(key, quote(123,100,1000),bounds)
+    s.ingest(key, quote(183,100,1000),bounds)
+    assert not s.rows(key)

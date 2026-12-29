@@ -86,6 +86,8 @@ class BrokerStream:
         self.reconciled_bars=0
         self.observed_mismatches=0
         self.completed_observations=StreamCandles()
+        self.candle_watermarks={}
+        self.late_mcx_candle_frames=0
 
     def watch(self, pairs, persistent=False, priority=False):
         now=time.time()
@@ -112,18 +114,36 @@ class BrokerStream:
         if self.connected and q and fresh(q,max_age=max_age): return q.copy()
         return None
 
+    def _ingest_candle_observation(self, key, q):
+        if key not in self.completed_observations.keys:
+            return False
+        stamp=(q['_feed_epoch'],q['_sequence'])
+        if stamp <= self.candle_watermarks.get(key,(-1,-1)):
+            return False
+        from config import get_session_bounds
+        from mcx_market import configured_mcx_bounds
+        self.completed_observations.ingest(key,q,configured_mcx_bounds if key[0]=='MCX' else get_session_bounds)
+        self.candle_watermarks[key]=stamp
+        return True
+
     def ingest(self, raw):
         q=decode_packet(raw)
         key=(q['exchange'],q['symbolToken'])
-        if key not in self.active or not fresh(q,max_age=10): return False
+        if key not in self.active: return False
         previous=self.quotes.get(key)
         if previous and (q['_feed_epoch']<previous['_feed_epoch'] or (q['_feed_epoch']==previous['_feed_epoch'] and q['_sequence']<=previous['_sequence'])): return False
+        if not fresh(q,max_age=10):
+            # Delayed, ordered MCX packets can still establish historical
+            # event-time continuity. They must never feed live prices, stop
+            # checks, quote listeners or mark transport as fresh. This is a
+            # bounded historical acceptance window, not a REST grace timer.
+            if (key[0]=='MCX' and self.connected and fresh(q,max_age=120)
+                    and self._ingest_candle_observation(key,q)):
+                self.late_mcx_candle_frames+=1
+            return False
         self.quotes[key]=q
         self._observe_bars(key,q)
-        if key in self.completed_observations.keys:
-            from config import get_session_bounds
-            from mcx_market import configured_mcx_bounds
-            self.completed_observations.ingest(key,q,configured_mcx_bounds if key[0]=='MCX' else get_session_bounds)
+        self._ingest_candle_observation(key,q)
         for listener in tuple(self.tick_listeners):
             try: listener(key,q)
             except Exception: LOG.exception('Broker tick listener failed')
@@ -180,6 +200,7 @@ class BrokerStream:
                 'last_tick_age_seconds':round(time.time()-self.last_frame,2) if self.last_frame else None,
                 'p95_transport_seconds':round(samples[int((len(samples)-1)*.95)],3) if samples else None,
                 'stream_completed_observed':sum(map(len,self.completed_observations.closed.values())), 'stream_rejected_minutes':self.completed_observations.rejected,
+                'late_mcx_candle_frames':self.late_mcx_candle_frames,
                 'reconnects':self.reconnects,'error':self.error,'observed_bars_reconciled':self.reconciled_bars,'observed_ohlc_differences':self.observed_mismatches}
 
     async def _subscription(self, ws, keys, action):
@@ -225,6 +246,7 @@ class BrokerStream:
                             if removed: await self._subscription(ws,removed,0); self.active-=removed
                             for key in removed:
                                 self.completed_observations.reset(key)
+                                self.candle_watermarks.pop(key,None)
                                 self.quotes.pop(key,None)
                                 for k in list(self.bars):
                                     if k[0]==key: self.bars.pop(k,None)
@@ -257,11 +279,11 @@ class BrokerStream:
                 self.error=f'{type(exc).__name__}' + (f' HTTP {status}' if status else '')
                 self.reconnects+=1; LOG.warning('Broker feed reconnect: %s',self.error)
             finally:
-                self.connected=False; self.active.clear(); self.quotes.clear(); self.completed_observations.reset(); self.changed.set()
+                self.connected=False; self.active.clear(); self.quotes.clear(); self.completed_observations.reset(); self.candle_watermarks.clear(); self.changed.set()
             await asyncio.sleep(delay); delay=min(delay*2,60)
 
     async def close(self):
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task,return_exceptions=True)
-        self.connected=False; self.quotes.clear(); self.active.clear(); self.completed_observations.reset()
+        self.connected=False; self.quotes.clear(); self.active.clear(); self.completed_observations.reset(); self.candle_watermarks.clear()

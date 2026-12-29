@@ -295,3 +295,30 @@ async def test_nse_closed_mcx_open_exchange_specific_cache_and_reopen_invalidati
     reopen_res = await svc.get_token_quotes([("NSE", "99926000")], ttl=300.0, allow_closed=True)
     assert "99926000" not in reopen_res
     assert ("NSE", "99926000") not in svc._rest_quote_cache
+
+
+def test_mcx_delayed_ordered_candle_frames_are_history_only(monkeypatch):
+    import broker_stream
+    from datetime import datetime
+    stamp=datetime(2026,11,27,17,15,tzinfo=IST).timestamp()
+    monkeypatch.setattr(broker_stream.time,'time',lambda:stamp+130)
+    stream=BrokerStream(SimpleNamespace(is_configured=lambda:False),False)
+    key=('MCX','1234')
+    stream.connected=True; stream.active={key,('NFO','1234')}
+    stream.completed_observations.track(key)
+    called=[];stream.tick_listeners.append(lambda *v:called.append(v))
+    for sec in (59,60,65,75,85,95,105,115,119):
+        assert not stream.ingest(packet(ex=5,epoch=stamp+sec,seq=sec+1))
+    assert stream.late_mcx_candle_frames==9
+    # A repeat is not counted twice and the late inputs cannot create live quotes.
+    assert not stream.ingest(packet(ex=5,epoch=stamp+119,seq=120))
+    assert stream.late_mcx_candle_frames==9
+    assert stream.get(*key) is None and stream.ticks==0 and not called
+    assert not stream.ingest(packet(ex=2,epoch=stamp+119,seq=120))
+    assert stream.late_mcx_candle_frames==9
+    # Fresh boundary tick closes actual, ordered event-time history.
+    assert stream.ingest(packet(ex=5,epoch=stamp+120,seq=121))
+    row,=stream.completed_observations.rows(key)
+    assert row['time']==int(stamp+60) and row['provenance']=='websocket_observed'
+    assert stream.ticks==1 and len(called)==1
+    assert stream.late_mcx_candle_frames==9
