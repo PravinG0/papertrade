@@ -30,7 +30,7 @@ from sqlalchemy import select, update
 from config import require_active_index, get_session_bounds, normalize_index_symbol, settings, is_trading_day
 from database import AppKVModel, async_session_factory
 from debate_engine import debate_engine
-from debate_runtime import DEBATE_TIMEOUT_SECONDS
+from debate_runtime import NIFTY_DEBATE_TIMEOUT_SECONDS as DEBATE_TIMEOUT_SECONDS
 from paper_engine import paper_engine
 
 logger = logging.getLogger("debate_scheduler")

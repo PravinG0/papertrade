@@ -173,7 +173,7 @@ const _sleepAbortable = (ms, signal) => new Promise((resolve, reject) => {
 });
 
 export const runDebate = async (symbol = 'NIFTY', onProgress = null, options = {}) => {
-  const { signal = null, maxPollRetries = 8, deadlineMs = 135000 } = options || {};
+  const { signal = null, maxPollRetries = 8, deadlineMs = 240000 } = options || {};
   const requestId = (typeof crypto !== 'undefined' && crypto.randomUUID)
     ? crypto.randomUUID()
     : `req-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;

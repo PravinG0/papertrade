@@ -303,7 +303,7 @@ async def models_status() -> list[dict[str, Any]]:
     return out
 
 
-def _request_key(client, is_fallback, kwargs):
+def _request_key(client, is_fallback, kwargs, provider_timeout_seconds=18.0):
     # Dedupe only requests within the very same debate context; unrelated
     # users/jobs must never share generated answers or context.
     trace = _trace.get()
@@ -317,17 +317,17 @@ def _request_key(client, is_fallback, kwargs):
         payload = json.dumps(kwargs, default=encode, sort_keys=True, allow_nan=False)
     except (TypeError, ValueError):
         return None
-    return (asyncio.get_running_loop(), id(trace), id(client), is_fallback,
+    return (asyncio.get_running_loop(), id(trace), id(client), is_fallback, provider_timeout_seconds,
             hashlib.sha256(payload.encode()).digest())
 
 
-async def generate(client, *, is_fallback: bool = False, **kwargs):
-    key = _request_key(client, is_fallback, kwargs)
+async def generate(client, *, is_fallback: bool = False, provider_timeout_seconds: float = 18.0, **kwargs):
+    key = _request_key(client, is_fallback, kwargs, provider_timeout_seconds)
     if key is None:
-        return await _generate_once(client, is_fallback=is_fallback, **kwargs)
+        return await _generate_once(client, is_fallback=is_fallback, provider_timeout_seconds=provider_timeout_seconds, **kwargs)
     entry = _inflight.get(key)
     if entry is None or entry[0].done():
-        task = asyncio.create_task(_generate_once(client, is_fallback=is_fallback, **kwargs))
+        task = asyncio.create_task(_generate_once(client, is_fallback=is_fallback, provider_timeout_seconds=provider_timeout_seconds, **kwargs))
         entry = [task, 0]
         _inflight[key] = entry
     entry[1] += 1
@@ -344,7 +344,7 @@ async def generate(client, *, is_fallback: bool = False, **kwargs):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def _generate_once(client, *, is_fallback: bool = False, **kwargs):
+async def _generate_once(client, *, is_fallback: bool = False, provider_timeout_seconds: float = 18.0, **kwargs):
     global _global_cache
     model_name = str(kwargs.get("model") or settings.GEMINI_MODEL or "gemini-3.1-flash-lite")
     est_tok = estimated_input(kwargs.get("contents"), kwargs.get("config"))
@@ -378,13 +378,13 @@ async def _generate_once(client, *, is_fallback: bool = False, **kwargs):
                 if hasattr(client, "aio"):
                     response = await asyncio.wait_for(
                         client.aio.models.generate_content(**kwargs),
-                        timeout=18.0,
+                        timeout=provider_timeout_seconds,
                     )
                 else:
                     # Compatibility with synchronous test doubles.
                     response = await asyncio.wait_for(
                         asyncio.to_thread(client.models.generate_content, **kwargs),
-                        timeout=18.0,
+                        timeout=provider_timeout_seconds,
                     )
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             with measure("gemini_token_reconciliation_sec"):

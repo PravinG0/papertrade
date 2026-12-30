@@ -7,15 +7,15 @@ import vm from 'node:vm';
 // Load runDebate logic in isolation by evaluating the polling helper with a mock `api`
 const apiSrc = fs.readFileSync(path.resolve('src/api.js'), 'utf8');
 
-function buildRunner(mockApi) {
+function buildRunner(mockApi, timers = { Date, setTimeout, clearTimeout }) {
   // Extract from `_isTransientNetworkError` through `export const runDebate`
   const startIdx = apiSrc.indexOf('const _isTransientNetworkError');
   const endIdx = apiSrc.indexOf('export const getLatestDebate');
   assert.ok(startIdx !== -1 && endIdx > startIdx, 'runDebate block must exist in src/api.js');
   const slice = apiSrc.slice(startIdx, endIdx).replace(/export const runDebate/, 'const runDebate');
-  const wrapped = `(function(api, crypto, setTimeout, clearTimeout) {\n${slice}\nreturn { runDebate };\n})`;
+  const wrapped = `(function(api, crypto, setTimeout, clearTimeout, Date) {\n${slice}\nreturn { runDebate };\n})`;
   const fn = vm.runInThisContext(wrapped);
-  return fn(mockApi, globalThis.crypto, setTimeout, clearTimeout).runDebate;
+  return fn(mockApi, globalThis.crypto, timers.setTimeout, timers.clearTimeout, timers.Date).runDebate;
 }
 
 test('runDebate survives transient polling timeouts and completes with same job_id', async () => {
@@ -87,4 +87,33 @@ test('runDebate aborts cleanly when AbortSignal triggers', async () => {
     () => runDebate('NIFTY', () => {}, { signal: controller.signal, deadlineMs: 30000 }),
     (err) => err.name === 'AbortError',
   );
+});
+
+test('runDebate keeps the same job through the extended NIFTY backend window', async () => {
+  let now = 0;
+  let starts = 0;
+  let polls = 0;
+  const mockApi = {
+    async post(url) {
+      assert.equal(url, '/debate/start');
+      starts++;
+      return { data: { job_id: 'job-long', status: 'QUEUED' } };
+    },
+    async get(url) {
+      assert.equal(url, '/debate/job/job-long');
+      polls++;
+      return { data: now >= 224000
+        ? { status: 'COMPLETED', session: { id: 'slow-session' } }
+        : { status: 'RUNNING', stage: 'JUDGE_EVALUATING' } };
+    },
+  };
+  const runDebate = buildRunner(mockApi, {
+    Date: { now: () => now },
+    setTimeout: (fn, ms) => { now += ms; queueMicrotask(fn); return 1; },
+    clearTimeout: () => {},
+  });
+  const res = await runDebate('NIFTY');
+  assert.equal(res.data.id, 'slow-session');
+  assert.equal(starts, 1);
+  assert.ok(polls > 90 && now >= 224000 && now < 240000);
 });

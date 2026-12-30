@@ -42,7 +42,11 @@ from quant_engine import validated_bars, frame_features, market_regime, validate
 from config import get_session_bounds
 from paper_engine import calculate_trade_charges
 from adaptive_store import retrieve_memory
-from debate_runtime import DEBATE_TIMEOUT_SECONDS, ROLE_TIMEOUT_SECONDS, bounded, debate_context, measure, parallel_agents
+from debate_runtime import (
+    NIFTY_DEBATE_TIMEOUT_SECONDS as DEBATE_TIMEOUT_SECONDS,
+    NIFTY_ROLE_TIMEOUT_SECONDS as ROLE_TIMEOUT_SECONDS,
+    bounded, debate_context, measure, parallel_agents,
+)
 
 logger = logging.getLogger("debate_engine")
 IST = ZoneInfo("Asia/Kolkata")
@@ -599,6 +603,7 @@ class DebateEngine:
         bull_output, bear_output = await parallel_agents(
             lambda: self.bull_agent.analyze(snapshot, memory=memory),
             lambda: self.bear_agent.analyze(snapshot, memory=memory),
+            role_timeout=ROLE_TIMEOUT_SECONDS,
         )
         bb_sec = _t.monotonic() - t_bb
 
@@ -1056,7 +1061,7 @@ class DebateEngine:
             asyncio.create_task(self._persist_job_meta(job))
             try:
                 job["status"] = "RUNNING"
-                with debate_context(job["timings"]):
+                with debate_context(job["timings"], timeout=DEBATE_TIMEOUT_SECONDS):
                     session = await asyncio.wait_for(
                         self.run_debate(sym, user_id=user_id, progress_cb=on_progress),
                         timeout=DEBATE_TIMEOUT_SECONDS,

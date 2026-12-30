@@ -22,7 +22,10 @@ from adaptive_memory import prompt_with_memory
 from debate_schemas import BullAgentOutput, MarketSnapshot
 
 from gemini_gateway import can_use_model, generate as generate_gemini
-from debate_runtime import bounded, ATTEMPT_TIMEOUT_SECONDS
+from debate_runtime import (
+    bounded, NIFTY_ATTEMPT_TIMEOUT_SECONDS, NIFTY_PROVIDER_TIMEOUT_SECONDS,
+    NIFTY_ROLE_WORK_SECONDS,
+)
 
 logger = logging.getLogger("bull_agent")
 
@@ -94,7 +97,7 @@ class BullAgent:
         models_to_try = gemini_models_for_role("bull")
 
         if self._client:
-            role_deadline = time.monotonic() + 31.0
+            role_deadline = time.monotonic() + NIFTY_ROLE_WORK_SECONDS
             for idx, model_name in enumerate(models_to_try):
                 try:
                     if role_deadline - time.monotonic() < 3:
@@ -107,6 +110,7 @@ class BullAgent:
                     response = await bounded(
                         lambda: generate_gemini(self._client,
                             is_fallback=(idx > 0),
+                            provider_timeout_seconds=NIFTY_PROVIDER_TIMEOUT_SECONDS,
                             model=model_name,
                             contents=user_prompt,
                             config=genai_types.GenerateContentConfig(
@@ -116,7 +120,7 @@ class BullAgent:
                                 max_output_tokens=2048,
                             ),
                         ),
-                        min(ATTEMPT_TIMEOUT_SECONDS, remaining),
+                        min(NIFTY_ATTEMPT_TIMEOUT_SECONDS, remaining),
                         name=f"bull_{'fallback' if idx else 'primary'}_sec",
                     )
                     raw_text = response.text.strip()
