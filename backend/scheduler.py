@@ -44,7 +44,10 @@ SLOT_DATABASE_UNAVAILABLE = "DATABASE_UNAVAILABLE"
 SLOT_CLAIM_TIMEOUT = "CLAIM_TIMEOUT"
 
 SLOT_DELAY_SECONDS = 8          # run shortly after the candle closes
-EXEC_TIMEOUT_SECONDS = 30.0
+# Snapshot substeps alone have up to 34s of bounded network/cache work.
+# The existing freshness, verdict age and entry cutoff are independent.
+EXEC_TIMEOUT_SECONDS = 60.0
+EXEC_RECOVERY_TIMEOUT_SECONDS = 15.0
 MIN_CONFIDENCE_PCT = 70
 NO_NEW_ENTRY_AFTER = (15, 0)
 _KV_KEY = "scheduler"
@@ -520,6 +523,30 @@ class DebateScheduler:
             if pos.get("user_id") == self.user_id and pos.get("underlying") == session.symbol:
                 return await skip("a position in this index is already open")
 
+        started=time.monotonic()
+        session.execution_attempt={"status":"RUNNING","stage":"WAITING_EXECUTION_LOCK",
+                                   "started_at":datetime.now(IST).isoformat()}
+        async def recover(reason):
+            stage=(session.execution_attempt or {}).get("stage","UNKNOWN")
+            elapsed=round(time.monotonic()-started,2)
+            session.execution_attempt={**(session.execution_attempt or {}),"elapsed_sec":elapsed}
+            detail=f"{reason} at {stage} ({elapsed:g}s)"
+            logger.warning("NIFTY_EXECUTION_INTERRUPTED debate=%s %s",session.id,detail)
+            try:
+                state=await asyncio.wait_for(debate_engine.reconcile_execution_outcome(session,detail),
+                                             timeout=EXEC_RECOVERY_TIMEOUT_SECONDS)
+            except Exception as exc:
+                logger.warning("NIFTY_EXECUTION_RECONCILIATION_FAILED debate=%s %s",session.id,type(exc).__name__)
+                state="EXECUTED" if session.executed else "OUTCOME_UNCONFIRMED"
+                session.skip_reason=None
+                session.execution_attempt={**(session.execution_attempt or {}),"status":state,"failure_reason":detail}
+            if state=="EXECUTED":
+                self.status_text=f"Executed {verdict}: {session.exec_symbol} @ {session.exec_entry_price} (fill confirmed)"
+            elif state=="NOT_EXECUTED":
+                self.status_text=f"{verdict}: skipped - {detail}"
+            else:
+                self.status_text=f"{verdict}: execution outcome unconfirmed - no retry ({stage})"
+                self.last_error=self.status_text
         try:
             res = await asyncio.wait_for(
                 debate_engine.execute_verdict(
@@ -532,10 +559,14 @@ class DebateScheduler:
                 f"(SL {res.get('stop_loss')} / TGT {res.get('target')})"
             )
             logger.info("Auto-executed %s", self.status_text)
-        except asyncio.TimeoutError:
-            await skip("execution timed out")
+        except asyncio.TimeoutError as exc:
+            await recover(f"execution timed out: {exc}" if str(exc) else "execution timed out")
         except Exception as exc:
-            await skip(f"execution failed: {exc}")
+            stage=(session.execution_attempt or {}).get("stage","UNKNOWN")
+            if session.executed or stage in ("COMMITTING_FILL","COMMITTED_FILL","SAVING_DEBATE_LINK") or "durable fill" in str(exc):
+                await recover(f"execution interrupted: {exc}")
+            else:
+                await skip(f"execution failed: {exc}")
 
 
 class SchedulerRegistry:

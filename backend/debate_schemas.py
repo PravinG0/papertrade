@@ -189,6 +189,7 @@ class DebateSession(BaseModel):
     original_judge_proposal: Optional[dict[str, Any]] = None
     execution_validation: Optional[dict[str, Any]] = None
     skip_reason: Optional[str] = Field(default=None, description="Why a BUY verdict was not executed")
+    execution_attempt: Optional[dict[str, Any]] = Field(default=None, description="Observed execution stage and durable outcome")
     exec_entry_price: Optional[float] = Field(default=None, description="Live option price actually filled")
     exec_symbol: Optional[str] = Field(default=None, description="Exchange trading symbol of the traded option")
 

@@ -33,8 +33,8 @@ from debate_schemas import (
     ist_now_str,
 )
 from paper_engine import paper_engine
-from database import DebateRecordModel, PaperTradeModel, async_session_factory
-from sqlalchemy import select
+from database import AITradeEvidenceModel, DebateRecordModel, PaperTradeModel, async_session_factory
+from sqlalchemy import and_, select
 from config import compute_clamped_sl_target
 from adaptive_memory import session_price_reference, trend_rejection, parse_time
 from analysis_readiness import require_analysis_frames, is_analysis_only, recorded_analysis_frames
@@ -56,6 +56,35 @@ _HISTORY_FILE = Path(__file__).resolve().parent / "debate_sessions.json"
 
 class FillFreshnessExpired(ValueError):
     """A rejected, unfilled execution attempt may revalidate once from the stream."""
+
+
+def _linked_debate_query():
+    """Atomic fill evidence is authoritative; one read, no snapshot duplication."""
+    return select(DebateRecordModel.payload, AITradeEvidenceModel.auto_executed, PaperTradeModel).outerjoin(
+        AITradeEvidenceModel, and_(AITradeEvidenceModel.debate_id==DebateRecordModel.id,
+                                  AITradeEvidenceModel.user_id==DebateRecordModel.user_id)).outerjoin(
+        PaperTradeModel, and_(PaperTradeModel.id==AITradeEvidenceModel.position_id,
+                             PaperTradeModel.user_id==DebateRecordModel.user_id))
+
+
+def _apply_durable_fill(sess, trade, auto_executed):
+    if trade is None or trade.user_id!=sess.user_id:
+        return
+    sess.executed=True
+    sess.position_id=trade.id
+    sess.auto_executed=bool(auto_executed)
+    sess.exec_entry_price=trade.entry_price
+    sess.exec_symbol=trade.symbol
+    sess.skip_reason=None
+    # Never invent order_id; atomic evidence records the position ID instead.
+    if sess.execution_attempt:
+        sess.execution_attempt={**sess.execution_attempt,"status":"EXECUTED","stage":"DURABLE_FILL_CONFIRMED"}
+
+
+def _execution_stage(sess, stage, **extra):
+    sess.execution_attempt={**(sess.execution_attempt or {}),"stage":stage,
+                            "updated_at":datetime.now(IST).isoformat(),**extra}
+    logger.info("NIFTY_EXECUTION_STAGE debate=%s stage=%s",sess.id,stage)
 
 
 def _calc_indicators(candles: list[dict[str, Any]], spot: float) -> dict[str, Any]:
@@ -199,15 +228,14 @@ class DebateEngine:
         """Load past debates from the database (survives restarts / redeploys)."""
         try:
             async with async_session_factory() as session:
-                rows = (
-                    await session.execute(
-                        select(DebateRecordModel).order_by(DebateRecordModel.created_at.desc()).limit(200)
-                    )
-                ).scalars().all()
+                rows=(await session.execute(
+                    _linked_debate_query().order_by(DebateRecordModel.created_at.desc()).limit(200))).all()
             loaded: list[DebateSession] = []
-            for r in rows:
+            for payload,auto_flag,trade in rows:
                 try:
-                    loaded.append(DebateSession.model_validate(json.loads(r.payload)))
+                    item=DebateSession.model_validate(json.loads(payload))
+                    _apply_durable_fill(item,trade,auto_flag)
+                    loaded.append(item)
                 except Exception:
                     continue
             async with self._lock:
@@ -246,27 +274,30 @@ class DebateEngine:
         if user_id is None:
             return []  # sign in to keep a personal debate history
         async with async_session_factory() as session:
-            records = (await session.execute(select(DebateRecordModel.payload)
-                .where(DebateRecordModel.user_id == user_id)
-                .order_by(DebateRecordModel.created_at.desc(), DebateRecordModel.id.desc())
-                .offset(max(0, offset)).limit(max(1, min(limit, 100))))).scalars().all()
-        sessions = []
-        for payload in records:
+            records=(await session.execute(_linked_debate_query()
+                .where(DebateRecordModel.user_id==user_id)
+                .order_by(DebateRecordModel.created_at.desc(),DebateRecordModel.id.desc())
+                .offset(max(0,offset)).limit(max(1,min(limit,100))))).all()
+        sessions=[]
+        closed: dict[str, PaperTradeModel]={}
+        for payload,auto_flag,trade in records:
             try:
-                item = DebateSession.model_validate(json.loads(payload))
-                if item.user_id == user_id:
+                item=DebateSession.model_validate(json.loads(payload))
+                if item.user_id==user_id:
+                    _apply_durable_fill(item,trade,auto_flag)
+                    if trade is not None and trade.user_id==user_id:
+                        closed[trade.id]=trade
                     sessions.append(item)
-            except (ValueError, TypeError):
+            except (ValueError,TypeError):
                 logger.warning("Skipped unreadable debate history entry")
-        pos_ids = [x.position_id for x in sessions if x.position_id]
-        closed: dict[str, PaperTradeModel] = {}
+        pos_ids=[x.position_id for x in sessions if x.position_id and x.position_id not in closed]
         if pos_ids:
             try:
                 async with async_session_factory() as session:
                     rows = (
                         await session.execute(select(PaperTradeModel).where(PaperTradeModel.id.in_(pos_ids), PaperTradeModel.user_id == user_id))
                     ).scalars().all()
-                closed = {r.id: r for r in rows}
+                closed.update({r.id:r for r in rows})
             except Exception as exc:
                 logger.warning("Outcome lookup failed: %s", exc)
 
@@ -738,17 +769,17 @@ class DebateEngine:
         """Read the latest saved account session, independent of process cache."""
         if user_id is None:
             return None
-        stmt = select(DebateRecordModel.payload).where(DebateRecordModel.user_id == user_id)
+        stmt=_linked_debate_query().where(DebateRecordModel.user_id==user_id)
         if symbol:
-            stmt = stmt.where(DebateRecordModel.symbol == normalize_index_symbol(symbol))
-        stmt = stmt.order_by(DebateRecordModel.created_at.desc(), DebateRecordModel.id.desc()).limit(1)
+            stmt=stmt.where(DebateRecordModel.symbol==normalize_index_symbol(symbol))
+        stmt=stmt.order_by(DebateRecordModel.created_at.desc(),DebateRecordModel.id.desc()).limit(1)
         async with async_session_factory() as session:
-            payload = (await session.execute(stmt)).scalar_one_or_none()
-        if payload is None:
-            return None
-        result = DebateSession.model_validate(json.loads(payload))
-        if result.user_id != user_id:
-            return None
+            row=(await session.execute(stmt)).one_or_none()
+        if row is None: return None
+        payload,auto_flag,trade=row
+        result=DebateSession.model_validate(json.loads(payload))
+        if result.user_id!=user_id: return None
+        _apply_durable_fill(result,trade,auto_flag)
         return result
 
     def get_latest_debate(
@@ -858,9 +889,15 @@ class DebateEngine:
             if override_payload.get("option_type"):
                 opt_type = str(override_payload["option_type"]).upper()
 
+        trace=bool(auto and underlying=="NIFTY")
+        def progress(stage):
+            if trace: _execution_stage(session,stage)
         # Rebuild live context at execution, not only at debate creation.
         evidence_snapshot = session.market_snapshot
         if auto:
+            if trace:
+                _execution_stage(session,"REVALIDATING_WEBSOCKET_SNAPSHOT" if websocket_only else "BUILDING_EXECUTION_SNAPSHOT",
+                                 status="RUNNING",attempt=2 if websocket_only else 1)
             evidence_snapshot = await self.build_snapshot(underlying, **({"websocket_only": True} if websocket_only else {}))
             if getattr(evidence_snapshot, "data_status", "unknown") not in ("live", "cached"):
                 raise ValueError(
@@ -879,6 +916,7 @@ class DebateEngine:
         if lots <= 0 or opt_type not in ("CE", "PE"):
             raise ValueError("Invalid quantity or option type")
         # ── Live price for the exact contract ────────────────────────────
+        progress("EXACT_OPTION_QUOTE")
         quote = await angel_service.get_option_quote(underlying, strike, opt_type, expiry=session.market_snapshot.option_expiry, **({"websocket_only": True} if websocket_only else {}))
         if quote:
             if auto and quote.get("expiry") != session.market_snapshot.option_expiry:
@@ -946,10 +984,12 @@ class DebateEngine:
             if is_nifty_judge_paper_policy(underlying,session.quantitative_validation):
                 execution_snapshot["quant_policy"]=session.quantitative_validation["policy"]
                 execution_snapshot["all_agents_gemini"]=all(agent.analysis_source=="gemini" for agent in (session.bull,session.bear,judge))
+        progress("ENTERING_PAPER_WALLET")
         order_res = await paper_engine.place_order(order_req, user_id=user_id, ai_evidence={
             "debate_id": session.id, "auto_executed": auto,
             "snapshot": execution_snapshot, "confidence": judge.confidence,
             "verdict_timestamp": session.market_snapshot.timestamp if auto else None,
+            "progress":progress if trace else None,
         })
         if order_res.get("status") != "EXECUTED" or not order_res.get("position_id"):
             reason = order_res.get("reject_reason") or order_res.get("message") or "Order did not open a position."
@@ -965,6 +1005,7 @@ class DebateEngine:
         session.exec_entry_price = entry_price
         session.exec_symbol = order_symbol
         session.skip_reason = None
+        if trace: _execution_stage(session,"SAVING_DEBATE_LINK",status="EXECUTED")
         await self._persist(session)
 
         return {
@@ -978,8 +1019,41 @@ class DebateEngine:
             "order": order_res,
         }
 
+    async def reconcile_execution_outcome(self, sess: DebateSession, reason: str) -> str:
+        """A cancelled attempt is never retried here; check exact durable fill."""
+        if not sess.executed:
+            async with paper_engine._lock:
+                async with async_session_factory() as db:
+                    row=(await db.execute(select(AITradeEvidenceModel.auto_executed,PaperTradeModel).join(
+                        PaperTradeModel,and_(PaperTradeModel.id==AITradeEvidenceModel.position_id,
+                                             PaperTradeModel.user_id==AITradeEvidenceModel.user_id))
+                        .where(AITradeEvidenceModel.debate_id==sess.id,AITradeEvidenceModel.user_id==sess.user_id))).one_or_none()
+                if row:
+                    auto_flag,trade=row
+                    _apply_durable_fill(sess,trade,auto_flag)
+                    if trade.status=="ACTIVE" and trade.id not in paper_engine.active_positions:
+                        paper_engine.active_positions[trade.id]=trade.to_dict()
+        if sess.executed:
+            sess.skip_reason=None
+            _execution_stage(sess,"DURABLE_FILL_CONFIRMED",status="EXECUTED",recovery_reason=reason)
+            await self._persist(sess)
+            return "EXECUTED"
+        stage=(sess.execution_attempt or {}).get("stage")
+        if stage in ("COMMITTING_FILL","COMMITTED_FILL","SAVING_DEBATE_LINK"):
+            sess.skip_reason=None
+            _execution_stage(sess,stage,status="OUTCOME_UNCONFIRMED",failure_reason=reason)
+            await self._persist(sess)
+            return "OUTCOME_UNCONFIRMED"
+        await self.mark_skipped(sess,reason)
+        return "NOT_EXECUTED"
+
     async def mark_skipped(self, session: DebateSession, reason: str) -> None:
-        session.skip_reason = reason
+        if session.executed:
+            session.skip_reason=None
+        else:
+            session.skip_reason=reason
+            if session.execution_attempt:
+                session.execution_attempt={**session.execution_attempt,"status":"NOT_EXECUTED","failure_reason":reason}
         await self._persist(session)
 
     async def _persist_job_meta(self, job: dict[str, Any]) -> None:

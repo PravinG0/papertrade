@@ -408,6 +408,8 @@ class PaperEngine:
                     "(all positions are auto-squared-off at 15:15)."
                 ),
             }
+        progress = (ai_evidence or {}).get("progress")
+        if progress: progress("WAITING_WALLET_LOCK")
         async with self._lock:
             from replay_engine import replay_engine
             if replay_engine.is_replaying:
@@ -485,6 +487,7 @@ class PaperEngine:
                 fill_price = current_ltp if current_ltp > 0 else price
                 required_margin = round(fill_price * quantity, 2)
 
+                if progress: progress("READING_WALLET")
                 async with async_session_factory() as session:
                     port = await self._get_or_create_portfolio(session, uid)
                     cash_balance = port.cash_balance
@@ -576,9 +579,12 @@ class PaperEngine:
             "pnl_pct": 0.0,
         }
 
-        # Update wallet cash & used margin in SQLite DB
+        # Update wallet cash & used margin in DB
+        progress = (ai_evidence or {}).get("progress")
+        if progress: progress("LOCK_PORTFOLIO")
         async with async_session_factory() as session:
             port = await self._lock_portfolio(session, uid)
+            if progress: progress("RISK_AND_DUPLICATE_CHECKS")
             if not require_pending:
                 old=await prior_response(session,order.get('_idempotency_key'),order.get('_fingerprint'))
                 if old: return old
@@ -649,6 +655,12 @@ class PaperEngine:
             def freshness_rejection(fill_now):
                 if not self.entry_window_open():
                     return {**order, "status":"REJECTED", "reject_reason":"Market entry window closed before fill."}
+                # The scheduler's cutoff is 30 minutes before close, stricter
+                # than manual entry. Recheck it after the database wait, too.
+                if not settings.ALLOW_OFFHOURS_TRADING and order.get("underlying")=="NIFTY":
+                    span=get_session_bounds(fill_now)
+                    if not span or fill_now>=datetime.combine(fill_now.date(),span[1],IST)-timedelta(minutes=30):
+                        return {**order,"status":"REJECTED","reject_reason":"Session automatic-entry cutoff reached before fill."}
                 from quant_engine import fill_freshness_errors
                 evidence_snapshot = ai_evidence["snapshot"]
                 stale = fill_freshness_errors(evidence_snapshot, fill_now, get_session_bounds)
@@ -663,6 +675,7 @@ class PaperEngine:
                         return {**order, "status":"REJECTED", "reject_reason":"AI verdict expired before database fill."}
                 return None
             if fresh_required:
+                if progress: progress("PRE_WRITE_FRESHNESS")
                 fill_now = datetime.now(IST)
                 if rejection := freshness_rejection(fill_now):
                     return rejection
@@ -678,6 +691,7 @@ class PaperEngine:
                 await session.commit()
                 await self._notify_change(uid)
                 return order
+            if progress: progress("STAGING_WALLET_TRADE_EVIDENCE")
             before = port.cash_balance
             port.cash_balance = round(port.cash_balance - order_cost, 2)
             port.updated_at = fill_time
@@ -728,13 +742,38 @@ class PaperEngine:
             # trade is rolled back; it never enters the wallet or memory.
             if fresh_required:
                 await session.flush()
+                if progress: progress("FINAL_FRESHNESS")
                 if rejection := freshness_rejection(datetime.now(IST)):
                     await session.rollback()
                     return rejection
-            await session.commit()
+            if progress: progress("COMMITTING_FILL")
+            if fresh_required:
+                # Once the freshness-checked transaction starts committing,
+                # cancellation must drain it under the wallet lock. The DB
+                # driver/pool timeouts bound this already-started operation.
+                commit_task=asyncio.create_task(session.commit())
+                try:
+                    await asyncio.shield(commit_task)
+                except asyncio.CancelledError:
+                    while not commit_task.done():
+                        try: await asyncio.shield(commit_task)
+                        except asyncio.CancelledError: continue
+                        except Exception: break
+                    if not commit_task.cancelled() and commit_task.exception() is None:
+                        self.active_positions[pos_id]=position
+                        order.update(completed)
+                        if progress: progress("COMMITTED_FILL")
+                    else:
+                        logger.warning("Paper fill commit outcome uncertain for %s",ai_evidence["debate_id"])
+                    raise
+            else:
+                await session.commit()
+            # Publish confirmed state before async session cleanup can be
+            # interrupted after commitment.
+            self.active_positions[pos_id]=position
+            order.update(completed)
+            if progress: progress("COMMITTED_FILL")
 
-        self.active_positions[pos_id] = position
-        order.update(completed)
         await self._notify_change(uid)
         logger.info(
             "Order %s filled: %s %d qty %s @ ₹%.2f (user_id=%s)",
