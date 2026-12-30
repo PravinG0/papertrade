@@ -115,6 +115,12 @@ class AngelService:
         self._watch: dict[str, tuple[str, float]] = {}
         self._refresher: Optional[asyncio.Task] = None
         self.stream = BrokerStream(self, settings.BROKER_STREAM_ENABLED, settings.BROKER_STREAM_MAX_SUBSCRIPTIONS)
+        # Register the NIFTY candle accumulator before any subscription can
+        # receive ticks. Startup warmup deliberately waits before restoring
+        # history; that must not make us discard an otherwise complete minute.
+        # Tracking only registers an observation key, not a network request.
+        nifty = INDEX_CONFIG["NIFTY"]
+        self.stream.completed_observations.track((nifty["exchange"], str(nifty["token"])))
         self._rest_quote_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._fallback_lock = asyncio.Lock()
         self._quote_cooldown_until = 0.0

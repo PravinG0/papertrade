@@ -446,3 +446,68 @@ def test_mcx_unchanged_quote_does_not_fabricate_missing_entire_minute():
     s.ingest(key, quote(123,100,1000),bounds)
     s.ingest(key, quote(183,100,1000),bounds)
     assert not s.rows(key)
+
+
+@pytest.mark.asyncio
+async def test_nifty_startup_observes_first_feed_before_history_restore(monkeypatch):
+    import broker_stream
+    import completed_cache
+    monkeypatch.setattr(settings, 'WS_CANDLE_ANALYSIS_ENABLED', True)
+    svc = AngelService()
+    svc.stream.enabled = False
+    ex, tok, _ = svc._market_identity('NIFTY')
+    key = (ex, tok)
+    # No historical refresh or read has taken place yet. The feed may already
+    # be subscribed while the startup warmup loop is asleep.
+    assert not svc._series_restored
+    assert key in svc.stream.completed_observations.keys
+    assert not svc.stream.wanted
+    svc.stream.active.add(key)
+    svc.stream.connected = True
+    monkeypatch.setattr(broker_stream, 'decode_packet', lambda packet: packet)
+    monkeypatch.setattr(broker_stream, 'fresh', lambda *args, **kwargs: True)
+    for sec in (0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 59, 60):
+        assert svc.stream.ingest(dict(quote(sec, 100+sec), exchange=ex,
+                                      symbolToken=tok, _sequence=sec))
+    row, = svc.stream.completed_observations.rows(key)
+    assert row['time'] == int(START.timestamp())
+    assert row['open'] == 100 and row['close'] == 159
+    assert row['provenance'] == 'websocket_observed'
+    mock_load = AsyncMock(return_value=None)
+    monkeypatch.setattr(completed_cache, 'load_series', mock_load)
+    svc._fetch_candles_singleflight = AsyncMock(side_effect=AssertionError('No REST'))
+    await svc.refresh_market_cache('NIFTY', persist=False)
+    assert row in svc._market_rows('NIFTY')['1m']
+    svc._fetch_candles_singleflight.assert_not_awaited()
+
+
+def test_nifty_restart_midminute_never_promotes_partial_or_overwrites_history(caplog):
+    import logging
+    svc = AngelService()
+    ex, tok, _ = svc._market_identity('NIFTY')
+    key = (ex, tok)
+    stream = svc.stream.completed_observations
+    complete_minute(stream, key)
+    # A transport reset during the next minute discards it. An incoming
+    # post-reset feed cannot establish the missing opening boundary.
+    stream.ingest(key, quote(65), bounds)
+    with caplog.at_level(logging.INFO):
+        stream.reset()
+        for sec in (75, 80, 85, 90, 95, 100, 105, 110, 115, 119, 120):
+            stream.ingest(key, quote(sec), bounds)
+    assert [r['time'] for r in stream.rows(key)] == [int(START.timestamp())]
+    assert 'NIFTY_WS_PARTIAL_DISCARDED slot_ist=2026-11-30T09:16:00+05:30 reason=stream_reset' in caplog.text
+    assert 'NIFTY_WS_MINUTE_REJECTED slot_ist=2026-11-30T09:16:00+05:30 reason=unconfirmed_opening_boundary' in caplog.text
+
+
+def test_tracking_other_instruments_cannot_evict_persistent_nifty_candles():
+    svc = AngelService()
+    ex, tok, _ = svc._market_identity('NIFTY')
+    key = (ex, tok)
+    stream = svc.stream.completed_observations
+    complete_minute(stream, key)
+    for other in range(20):
+        stream.track(('NSE', str(other)))
+    assert len(stream.keys) == 8 and key in stream.keys
+    assert len(stream.rows(key)) == 1
+    assert stream.partial[key]['good']

@@ -3,10 +3,12 @@ Only tracked underlyings, complete observed intervals, no gap filling. REST wins
 """
 from datetime import datetime, timedelta
 from completed_cache import IST
+from config import INDEX_CONFIG
 import math
 import logging
 
 LOG = logging.getLogger(__name__)
+_NIFTY_KEY = (INDEX_CONFIG['NIFTY']['exchange'], str(INDEX_CONFIG['NIFTY']['token']))
 
 class StreamCandles:
     def __init__(self, max_gap=10, edge=2):
@@ -22,16 +24,29 @@ class StreamCandles:
         if key[0] == 'MCX':
             LOG.info('MCX_WS_MINUTE_REJECTED slot_ist=%s reason=%s',
                      datetime.fromtimestamp(bucket, IST).isoformat(), reason)
+        elif key == _NIFTY_KEY:
+            LOG.info('NIFTY_WS_MINUTE_REJECTED slot_ist=%s reason=%s',
+                     datetime.fromtimestamp(bucket, IST).isoformat(), reason)
 
     def track(self, key):
         self.keys.add(key)
         # Bound number of tracked futures/indices across contract rollover.
         if len(self.keys) > 8:
-            old = next(k for k in self.keys if k != key)
+            # NIFTY is a permanent underlying; transient futures/index
+            # tracking may not evict its accumulator and lose a minute.
+            old = next(k for k in self.keys if k != key and k != _NIFTY_KEY)
             self.keys.remove(old)
             for store in (self.partial, self.previous, self.closed): store.pop(old, None)
 
     def reset(self, key=None):
+        # A disconnect or unsubscribe can lose an in-progress minute even
+        # though the completed observation buffer is retained. Record the
+        # specific NIFTY slot, but do not promote that partial data to history.
+        if key is None or key == _NIFTY_KEY:
+            partial = self.partial.get(_NIFTY_KEY)
+            if partial:
+                LOG.info('NIFTY_WS_PARTIAL_DISCARDED slot_ist=%s reason=stream_reset',
+                         datetime.fromtimestamp(partial['time'], IST).isoformat())
         if key is None:
             self.partial.clear(); self.previous.clear()
         else:
