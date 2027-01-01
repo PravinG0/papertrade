@@ -1,0 +1,310 @@
+/**
+ * Isolated historical research engine. No live app, database, network or provider imports.
+ * All timestamps are 5-minute candle CLOSE times in explicit IST (+05:30).
+ * Quotes are observed at that timestamp, not inferred from OHLC. One long option lot only.
+ */
+export const ENGINE_VERSION = '1.0.0';
+export const LAB_CONFIG = Object.freeze({ initial_capital:5000, position_max:2000, preferred_position:1000, daily_risk_max:700, spread_max_pct:2, interval_minutes:5, entry_cutoff:'15:15', tick_size:0.05, adverse_ticks:1, fee_version:'papertrade-nifty-2026-04' });
+const IST = 19800000, STEP=300000, Q4_START='2026-10-01', Q4_END='2026-12-31';
+const inTargetQuarter=(timestamp)=>dateOf(timestamp)>=Q4_START&&dateOf(timestamp)<=Q4_END;
+const LIMITS={spot:10000,contracts:1000,optionBars:120000,decisions:50000,variants:8};
+const LIMITATIONS=[
+  'Historical results are hypothetical. No live brokerage execution, live wallet access, or auto-promotion.',
+  'Every fill uses imported exact-contract bid/ask and displayed quantity at a 5-minute close. Candle-only data yields SIGNAL_ONLY with no fill performance. Partial quote evidence yields observed-subset results and cannot select a candidate. One adverse tick and estimated charges do not guarantee actual fills.',
+  'Stops/targets are evaluated at observed 5-minute bid snapshots, not intrabar OHLC; this may miss intrabar movements and late fills can exceed planned loss. Missing position exit evidence stops that variant rather than inventing a liquidation.',
+  'The lab uses a conservative cash-constrained research wallet and gross-loss daily ₹700 risk budget; live continuous-paper deficit behavior and broker execution are not enabled here.',
+  'The fee schedule mirrors the current NIFTY paper model (2026-04 rates) as a fixed estimate; historical statutory costs may differ.',
+  'Only recorded point-in-time decisions are replayed. Importers must attest that model/decision evidence was generated without future data; file provenance and timestamps cannot prove authenticity.',
+  'Real partitions: October 2026 discovery, November comparison, December untouched holdout. Every imported date requires all 75 regular-session 5-minute closes (09:20–15:30 IST) for eligibility. Imported dates are not a claim of complete monthly coverage. Each stage has an independent ₹5,000 research wallet. Selection uses earlier partitions only.'
+];
+const num=(v)=>typeof v==='number'&&Number.isFinite(v);
+const pos=(v)=>num(v)&&v>0;
+const int=(v)=>Number.isInteger(v)&&v>0;
+const round=(v)=>Math.round((v+Number.EPSILON)*100)/100;
+function assert(ok,msg){if(!ok) throw new Error(msg);}
+function dateOf(t){return t.slice(0,10);}
+function timeOf(t){return t.slice(11,16);}
+function parseTime(t,label){
+  assert(typeof t==='string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\+05:30$/.test(t), `${label}: timestamp must use explicit IST +05:30`);
+  const n=Date.parse(t); assert(Number.isFinite(n),`${label}: invalid timestamp`);
+  assert(new Date(n+IST).toISOString().slice(0,19)===t.slice(0,19),`${label}: invalid calendar timestamp`);
+  return n;
+}
+function canonicalTime(n){const iso=new Date(n+IST).toISOString();return iso.slice(0,n%1000?23:19)+'+05:30';}
+function parseDate(d,label){assert(typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d),`${label}: invalid expiry/date`);parseTime(d+'T00:00:00+05:30',label); return d;}
+function parseBars(rows,label,{quote=false,expiry,targetQuarter=false}={}){
+  assert(Array.isArray(rows)&&rows.length>0,`${label}: nonempty bars required`);
+  let last=-Infinity; return rows.map((r,i)=>{
+    const name=`${label}[${i}]`;
+    assert(r&&typeof r==='object',`${name}: row must be an object`);
+    const ts=parseTime(r.timestamp,name); const timestamp=canonicalTime(ts);
+    assert(ts>last,`${name}: rows must be strictly chronological without duplicates`);last=ts;
+    assert(ts%STEP===0&&timeOf(timestamp)>='09:20'&&timeOf(timestamp)<='15:30',`${name}: expected completed 5-minute close from 09:20 to 15:30 IST`);
+    const dow=new Date(ts+IST).getUTCDay(); assert(dow!==0&&dow!==6,`${name}: weekend bars invalid for regular NIFTY replay`);
+    assert(!expiry||dateOf(timestamp)<=expiry,`${name}: option bar after exact contract expiry`);
+    assert(!targetQuarter||inTargetQuarter(timestamp),`${name}: observation outside agreed October–December 2026 period`);
+    const {open,high,low,close}=r;
+    assert([open,high,low,close].every(pos)&&high>=Math.max(open,close)&&low<=Math.min(open,close)&&high>=low,`${name}: invalid OHLC`);
+    const out={timestamp,open,high,low,close};
+    if(r.volume!=null){assert(num(r.volume)&&r.volume>=0,`${name}: invalid volume`);out.volume=r.volume;}
+    if(quote){
+      const oi=r.oi??r.open_interest;
+      if(oi!=null){assert(num(oi)&&oi>=0,`${name}: invalid OI`);assert(r.oi==null||r.open_interest==null||r.oi===r.open_interest,`${name}: conflicting OI fields`);out.oi=oi;}
+      for(const key of ['bid','ask','bid_qty','ask_qty']) if(r[key]!=null){
+        assert(key.endsWith('_qty')?Number.isInteger(r[key])&&r[key]>=0:pos(r[key]),`${name}: invalid ${key}`); out[key]=r[key];
+      }
+      assert(!(pos(out.bid)&&pos(out.ask)&&out.bid>out.ask),`${name}: crossed bid/ask`);
+    }
+    return out;
+  });
+}
+function safeDecisionProvenance(raw, fixture=false){
+  if(raw==null)return {source:fixture?'synthetic_fixture_test_only':'user_imported_recorded_decisions',authenticity:'unverified_import'};
+  assert(raw&&typeof raw==='object'&&!Array.isArray(raw),'decision_provenance must be an object');
+  const source=raw.source??'user_imported_recorded_decisions';
+  assert(['user_imported_recorded_decisions','isolated_gemini_historical_research'].includes(source),'Invalid decision_provenance source');
+  const clean={source,authenticity:'unverified_import'};
+  const secretLike=/(?:AIza[0-9A-Za-z_-]{20,}|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{10,}|(?:api[_ -]?key|access[_ -]?token|secret|password)\s*[:=]\s*\S+)/i;
+  const publicLabel=(v,max,pattern,label)=>{assert(typeof v==='string'&&v.length>0&&v.length<=max&&pattern.test(v)&&!secretLike.test(v),`Invalid ${label}`);return v;};
+  if(raw.runner!=null)clean.runner=publicLabel(raw.runner,80,/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/,'decision provenance runner');
+  if(raw.prompt_fingerprint!=null){assert(typeof raw.prompt_fingerprint==='string'&&/^[0-9a-f]{64}$/i.test(raw.prompt_fingerprint),'Invalid prompt fingerprint');clean.prompt_fingerprint=raw.prompt_fingerprint.toLowerCase();}
+  if(raw.models!=null){
+    assert(raw.models&&typeof raw.models==='object'&&!Array.isArray(raw.models),'Invalid provenance model map');clean.models={};
+    for(const role of ['bull','bear','judge'])if(raw.models[role]!=null)clean.models[role]=publicLabel(raw.models[role],120,/^gemini-[a-z0-9][a-z0-9.-]*$/i,`provenance ${role} model`);
+  }
+  if(raw.latency_assumption_seconds!=null){assert(Number.isInteger(raw.latency_assumption_seconds)&&raw.latency_assumption_seconds>=1&&raw.latency_assumption_seconds<=299,'Invalid provenance decision latency assumption');clean.latency_assumption_seconds=raw.latency_assumption_seconds;}
+  if(raw.variants!=null){
+    assert(Array.isArray(raw.variants)&&raw.variants.length<=LIMITS.variants,'Invalid provenance variants');const seen=new Set();
+    clean.variants=raw.variants.map(v=>{
+      assert(v&&typeof v==='object','Invalid provenance variant');
+      const id=publicLabel(v.id,80,/^[A-Za-z0-9][A-Za-z0-9_.-]*$/,'provenance variant id');assert(!seen.has(id),'Duplicate provenance variant id');seen.add(id);
+      assert(typeof v.judge_advice==='string'&&v.judge_advice.length<=800&&!secretLike.test(v.judge_advice),'Invalid provenance variant advice (max 800 characters; no credentials)');
+      return {id,judge_advice:v.judge_advice};
+    });
+  }
+  if(raw.selection_frozen_before_holdout!=null){assert(typeof raw.selection_frozen_before_holdout==='boolean','Invalid frozen selection marker');clean.selection_frozen_before_holdout=raw.selection_frozen_before_holdout;}
+  if(source==='isolated_gemini_historical_research')assert(clean.runner&&clean.prompt_fingerprint&&Object.keys(clean.models||{}).length===3&&clean.latency_assumption_seconds&&clean.variants?.length>=2&&typeof clean.selection_frozen_before_holdout==='boolean','Incomplete isolated Gemini decision provenance');
+  return clean;
+}
+/** Validate and normalize explicitly supplied data; throws useful errors, never fetches data. */
+export function validateDataset(raw,{allowFixture=false}={}){
+  assert(raw&&typeof raw==='object'&&!Array.isArray(raw),'Dataset must be a JSON object');
+  assert(raw.schema_version===1,'Unsupported dataset schema_version; expected 1');
+  assert(raw.provenance==='historical_exact_options'||(allowFixture&&raw.provenance==='synthetic_fixture'),'Explicit real historical_exact_options provenance required; synthetic fixtures are test-only');
+  assert(typeof raw.source==='string'&&raw.source.trim().length>0&&raw.source.length<=500,'Required source (nonempty, max 500 chars)');
+  assert(Array.isArray(raw.spot)&&raw.spot.length<=LIMITS.spot,'NIFTY spot input exceeds 10,000 bars or is missing');
+  const real=raw.provenance==='historical_exact_options';
+  const spot=parseBars(raw.spot,'spot',{targetQuarter:real});
+  partitionDates({provenance:raw.provenance,spot});
+  assert(Array.isArray(raw.contracts)&&raw.contracts.length>0&&raw.contracts.length<=LIMITS.contracts,'Exact option contracts required (max 1,000)');
+  const bySymbol=new Map(); let optionBarCount=0;
+  const contracts=raw.contracts.map((c,i)=>{
+    const label=`contracts[${i}]`; assert(c&&typeof c==='object',`${label}: invalid contract`);
+    const {symbol,strike,option_type,lot_size}=c; const expiry=parseDate(c.expiry,label);
+    assert(typeof symbol==='string'&&/^NIFTY[0-9][0-9A-Z_.-]*(?:CE|PE)$/.test(symbol)&&symbol.length<=80,`${label}: exact NIFTY option symbol required`);
+    assert(['CE','PE'].includes(option_type)&&symbol.endsWith(option_type)&&pos(strike)&&int(lot_size)&&lot_size<=5000,`${label}: strike, option type and actual lot size required`);
+    assert(!bySymbol.has(symbol),`${label}: duplicate contract symbol`);
+    assert(Array.isArray(c.bars),`${label}: missing bars`); optionBarCount+=c.bars.length; assert(optionBarCount<=LIMITS.optionBars,'Option input exceeds 120,000 bars');
+    const bars=parseBars(c.bars,label+'.bars',{quote:true,expiry,targetQuarter:real}); const out={symbol,expiry,strike,option_type,lot_size,bars}; bySymbol.set(symbol,out);return out;
+  });
+  const spotTimes=new Set(spot.map(b=>b.timestamp)); let lastDecision=-Infinity; const unique=new Set(); const variants=new Set();
+  const rawDecisions=raw.decisions??[]; assert(Array.isArray(rawDecisions)&&rawDecisions.length<=LIMITS.decisions,'Decision input exceeds 50,000 rows or is invalid');
+  const decisions=rawDecisions.map((d,i)=>{
+    const label=`decisions[${i}]`;assert(d&&typeof d==='object',`${label}: invalid decision`);
+    const decisionTime=parseTime(d.timestamp,label), available=parseTime(d.available_at,label+'.available_at');const timestamp=canonicalTime(decisionTime);
+    assert(!real||inTargetQuarter(canonicalTime(available)),`${label}: decision availability outside agreed October–December 2026 period`);
+    assert(decisionTime>=lastDecision,`${label}: decisions must be chronological`);lastDecision=decisionTime;
+    assert(spotTimes.has(timestamp),`${label}: decision must refer to an imported completed spot candle`);
+    assert(available>=decisionTime,`${label}: decision cannot be available before its evidence`);
+    assert(typeof d.variant_id==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(d.variant_id)&&!['constructor','__proto__','prototype'].includes(d.variant_id),`${label}: invalid variant_id`);
+    variants.add(d.variant_id);assert(variants.size<=LIMITS.variants,'Too many variants (max 8)');
+    const id=`${d.variant_id}|${timestamp}`;assert(!unique.has(id),`${label}: duplicate variant decision at timestamp`);unique.add(id);
+    assert(['BUY CE','BUY PE','NO_TRADE'].includes(d.verdict),`${label}: invalid verdict`);
+    const out={timestamp,variant_id:d.variant_id,verdict:d.verdict,available_at:canonicalTime(available)};
+    if(d.research_direction!=null){assert(['BUY CE','BUY PE','NO_TRADE'].includes(d.research_direction),`${label}: invalid research_direction`);out.research_direction=d.research_direction;}
+    if(d.verdict!=='NO_TRADE'){
+      const c=bySymbol.get(d.contract);assert(c&&c.option_type===d.verdict.slice(-2),`${label}: exact matching option contract required`);
+      assert(c.expiry>=dateOf(timestamp),`${label}: expired option contract`);
+      assert(pos(d.stop_loss)&&pos(d.target)&&d.stop_loss<d.target,`${label}: invalid stop or target`);
+      out.contract=d.contract;out.stop_loss=d.stop_loss;out.target=d.target;
+    }
+    if(d.confidence!=null){assert(num(d.confidence),`${label}: invalid confidence`);out.confidence=d.confidence;}
+    if(d.reasoning!=null){assert(typeof d.reasoning==='string'&&d.reasoning.length<=2000,`${label}: max 2,000 reasoning characters`);out.reasoning=d.reasoning;}
+    return out;
+  });
+  return {schema_version:1,provenance:raw.provenance,source:raw.source.trim(),decision_provenance:safeDecisionProvenance(raw.decision_provenance,raw.provenance==='synthetic_fixture'),spot,contracts,decisions};
+}
+/** Partition by complete date, independent of any verdict or price outcome. */
+export function partitionDates(raw){
+  const dates=[...new Set(raw.spot.map(b=>dateOf(b.timestamp)))].sort();assert(dates.length>=3,'At least three trading dates required');
+  if(raw.provenance==='historical_exact_options'){
+    assert(dates.every(d=>d>=Q4_START&&d<=Q4_END),'Real lab spot dates must fall in the agreed October–December 2026 period');
+    const split={discovery:dates.filter(d=>d.startsWith('2026-10-')),comparison:dates.filter(d=>d.startsWith('2026-11-')),holdout:dates.filter(d=>d.startsWith('2026-12-'))};
+    assert(Object.values(split).every(a=>a.length>0),'Real historical replay requires imported trading dates in October (discovery), November (comparison) and December (untouched holdout) 2026');
+    return split;
+  }
+  const n=dates.length, d=Math.max(1,Math.floor(n*.5)), c=Math.max(1,Math.min(n-d-1,Math.floor(n*.25)));
+  return {discovery:dates.slice(0,d),comparison:dates.slice(d,d+c),holdout:dates.slice(d+c)};
+}
+// Stable content fingerprint for resume identity, not an authenticity attestation.
+function stringify(v){if(v===null||typeof v!=='object')return JSON.stringify(v);if(Array.isArray(v))return '['+v.map(stringify).join(',')+']';return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stringify(v[k])).join(',')+'}';}
+function fingerprint(v){const s=stringify(v);let a=2166136261,b=0x9e3779b9;for(let i=0;i<s.length;i++){const n=s.charCodeAt(i);a=Math.imul(a^n,16777619);b=Math.imul(b^n,2246822519);}return (a>>>0).toString(16).padStart(8,'0')+(b>>>0).toString(16).padStart(8,'0');}
+export function estimateCharges(buy,sell){
+  const brokerage=40,stt=round(sell*0.0015),exchange=round((buy+sell)*0.0003553),sebi=round((buy+sell)*0.000001),stamp=round(buy*0.00003),gst=round((brokerage+exchange+sebi)*0.18);
+  return round(brokerage+stt+exchange+sebi+stamp+gst);
+}
+function hasQuoteSize(b){return !!(b&&pos(b.bid)&&pos(b.ask)&&b.bid<=b.ask&&Number.isInteger(b.bid_qty)&&b.bid_qty>=0&&Number.isInteger(b.ask_qty)&&b.ask_qty>=0);}
+function quoteEligibility(b,qty,side){
+  if(!b||!pos(b.bid)||!pos(b.ask)||b.bid>b.ask)return {status:'UNRESOLVED',reason:'missing or invalid observed bid/ask'};
+  const size=side==='BUY'?b.ask_qty:b.bid_qty;
+  if(!Number.isInteger(size)||size<0)return {status:'UNRESOLVED',reason:'missing displayed side quantity'};
+  const spread=100*(b.ask-b.bid)/((b.ask+b.bid)/2);
+  if(spread>LAB_CONFIG.spread_max_pct+1e-9)return {status:'REJECTED',reason:'observed spread exceeds 2%'};
+  if(size<qty)return {status:'REJECTED',reason:'insufficient displayed side quantity'};
+  return null;
+}
+function executionPrice(b,side){const tick=LAB_CONFIG.tick_size,price=side==='BUY'?b.ask:b.bid;return round(side==='BUY'?Math.ceil((price+tick*LAB_CONFIG.adverse_ticks-1e-8)/tick)*tick:Math.floor((price-tick*LAB_CONFIG.adverse_ticks+1e-8)/tick)*tick);}
+/** Coverage is evaluated only for actually imported dates, not for absent exchange sessions. */
+export function stageCoverage(dataset,dates){
+  const actual=new Set(dataset.spot.map(b=>b.timestamp));let missing=0,interiorMissing=0;const samples=[];
+  for(const date of dates){
+    const observed=dataset.spot.filter(b=>dateOf(b.timestamp)===date);
+    const first=observed[0]?.timestamp,last=observed.at(-1)?.timestamp;
+    for(let minute=9*60+20;minute<=15*60+30;minute+=5){
+      const t=`${date}T${String(Math.floor(minute/60)).padStart(2,'0')}:${String(minute%60).padStart(2,'0')}:00+05:30`;
+      if(!actual.has(t)){missing++;if(first&&last&&t>first&&t<last)interiorMissing++;if(samples.length<100)samples.push(t);}
+    }
+  }
+  const expected=75*dates.length,observed=expected-missing;
+  return {expected_spot_closes:expected,observed_spot_closes:observed,missing_spot_closes:missing,missing_interior_spot_closes:interiorMissing,spot_coverage_pct:expected?observed/expected:0,coverage_complete:missing===0,missing_spot_close_samples:samples};
+}
+/** Quote coverage counts actual supplied option observation rows, not a fabricated chain grid. */
+export function stageQuoteEvidence(dataset,dates){
+  const dateSet=new Set(dates);let option_observations=0,observed_quote_size_count=0;
+  for(const contract of dataset.contracts)for(const bar of contract.bars)if(dateSet.has(dateOf(bar.timestamp))){option_observations++;if(hasQuoteSize(bar))observed_quote_size_count++;}
+  const missing_quote_size_count=option_observations-observed_quote_size_count;
+  return {option_observations,observed_quote_size_count,missing_quote_size_count,evaluation_mode:observed_quote_size_count===0?'SIGNAL_ONLY':missing_quote_size_count>0?'OBSERVED_SUBSET':'QUOTE_BASED'};
+}
+function summarizeSignals(spot,decisions){
+  const counts={research_buy_ce:0,research_buy_pe:0,research_no_trade:0,research_unknown:0,executable_buy_ce:0,executable_buy_pe:0,executable_no_trade:0,decision_count:0,missing_decisions:0,opportunities:0};
+  for(const b of spot){if(timeOf(b.timestamp)>='15:10')continue;counts.opportunities++;const d=decisions.get(b.timestamp);if(!d){counts.missing_decisions++;continue;}counts.decision_count++;
+    const intent=d.research_direction;
+    counts[intent==='BUY CE'?'research_buy_ce':intent==='BUY PE'?'research_buy_pe':intent==='NO_TRADE'?'research_no_trade':'research_unknown']++;
+    counts[d.verdict==='BUY CE'?'executable_buy_ce':d.verdict==='BUY PE'?'executable_buy_pe':'executable_no_trade']++;
+  }
+  return {...counts,no_trade:counts.executable_no_trade};
+}
+function simulateVariant(dataset,dates,variant){
+  const coverage=stageCoverage(dataset,dates),quoteEvidence=stageQuoteEvidence(dataset,dates);
+  const dateSet=new Set(dates), decisions=new Map(dataset.decisions.filter(d=>d.variant_id===variant&&dateSet.has(dateOf(d.timestamp))).map(d=>[d.timestamp,d]));
+  const contracts=new Map(dataset.contracts.map(c=>[c.symbol,{...c,barMap:new Map(c.bars.map(b=>[b.timestamp,b]))}]));
+  const spot=dataset.spot.filter(b=>dateSet.has(dateOf(b.timestamp))),signals=summarizeSignals(spot,decisions);
+  if(quoteEvidence.evaluation_mode==='SIGNAL_ONLY'){
+    const events=spot.filter(b=>timeOf(b.timestamp)<'15:10'&&decisions.has(b.timestamp)).slice(0,500).map(b=>{const d=decisions.get(b.timestamp);return {timestamp:b.timestamp,status:'SIGNAL_ONLY',reason:d.research_direction??'Research direction not supplied',verdict:d.verdict,contract:d.contract??null};});
+    return {metrics:{initial_capital:null,ending_capital:null,trades:null,net_pnl:null,fees:null,win_rate:null,profit_factor:null,expectancy:null,max_drawdown:null,unresolved:null,rejected:null,...signals,...coverage,...quoteEvidence,complete:false},trades:[],events,events_truncated:signals.decision_count>500};
+  }
+  let equity=LAB_CONFIG.initial_capital, peak=equity,drawdown=0,fees=0,unresolved=0,rejected=0,missingQuoteEvidence=0,events=[],trades=[];
+  let position=null,pending=null,blocked=false,dailyLoss=0,day=null,previous=null;
+  const event=(timestamp,status,reason,extra={})=>{if(events.length<500)events.push({timestamp,status,reason,...extra});};
+  const fail=(timestamp,reason,extra={})=>{unresolved++;event(timestamp,'UNRESOLVED',reason,extra);blocked=true;};
+  for(const bar of spot){
+    const t=bar.timestamp,tms=Date.parse(t),newDay=dateOf(t);
+    if(newDay!==day){if(position){fail(t,'Prior session ended without an observed exit quote',{contract:position.contract.symbol});break;} if(pending){unresolved++;event(pending.timestamp,'UNRESOLVED','No next eligible close before session ended',{contract:pending.contract});} day=newDay;dailyLoss=0;pending=null;previous=null;}
+    if(position){
+      if(previous&&tms-Date.parse(previous)!==STEP){fail(t,'Gap in spot observations while position was open',{contract:position.contract.symbol});break;}
+      const q=position.contract.barMap.get(t);const qerr=quoteEligibility(q,position.quantity,'SELL');
+      if(qerr){if(qerr.status==='UNRESOLVED')missingQuoteEvidence++;fail(t,'Unresolved exit observation: '+qerr.reason,{contract:position.contract.symbol});break;}
+      const bid=q.bid,reason=bid<=position.stop?'STOP':bid>=position.target?'TARGET':timeOf(t)>=LAB_CONFIG.entry_cutoff?'TIME':null;
+      if(reason){
+        const price=executionPrice(q,'SELL');if(!pos(price)){fail(t,'Observed bid cannot support a positive adverse-tick exit',{contract:position.contract.symbol});break;}
+        const charge=estimateCharges(position.entry_price*position.quantity,price*position.quantity),net=round((price-position.entry_price)*position.quantity-charge);
+        equity=round(equity+net);peak=Math.max(peak,equity);drawdown=Math.max(drawdown,peak-equity);fees+=charge;dailyLoss+=Math.max(0,-net);
+        trades.push({variant_id:variant,contract:position.contract.symbol,expiry:position.contract.expiry,quantity:position.quantity,decision_at:position.decision_at,entry_at:position.entry_at,entry_price:position.entry_price,exit_at:t,exit_price:price,exit_reason:reason,net_pnl:net,fees:charge,all_in_cost:position.all_in_cost,planned_net_risk:position.planned_net_risk,entry_quote:position.entry_quote,exit_quote:{timestamp:t,bid:q.bid,ask:q.ask,bid_qty:q.bid_qty}});
+        event(t,'EXIT',reason,{contract:position.contract.symbol});position=null;
+      }
+    }
+    if(pending){
+      const d=pending;pending=null;
+      if(position){rejected++;event(t,'REJECTED','One position already open',{contract:d.contract});}
+      else if(tms-Date.parse(d.timestamp)!==STEP){unresolved++;event(d.timestamp,'UNRESOLVED','Next exact 5-minute spot close unavailable',{contract:d.contract});}
+      else if(Date.parse(d.available_at)>tms){rejected++;event(t,'REJECTED','Decision unavailable at next eligible quote',{contract:d.contract});}
+      else if(timeOf(t)>=LAB_CONFIG.entry_cutoff){rejected++;event(t,'REJECTED','Entry cutoff reached',{contract:d.contract});}
+      else {
+        const c=contracts.get(d.contract),q=c?.barMap.get(t),qty=c.lot_size,qerr=quoteEligibility(q,qty,'BUY');
+        if(qerr){if(qerr.status==='UNRESOLVED'){unresolved++;missingQuoteEvidence++;}else rejected++;event(t,qerr.status,'Entry: '+qerr.reason,{contract:d.contract});}
+        else {
+          const entry=executionPrice(q,'BUY'),cost=round(entry*qty+estimateCharges(entry*qty,entry*qty));
+          const risk=round((entry-d.stop_loss)*qty+estimateCharges(entry*qty,d.stop_loss*qty));
+          const reward=round((d.target-entry)*qty-estimateCharges(entry*qty,d.target*qty));
+          let reason=null;
+          if(!(0<d.stop_loss&&d.stop_loss<entry&&entry<d.target&&q.bid>d.stop_loss))reason='Invalid or already breached absolute stop/target';
+          else if(cost>LAB_CONFIG.position_max)reason='All-in cost exceeds ₹2,000';
+          else if(cost>equity)reason='Insufficient isolated research cash';
+          else if(!(risk>0&&risk<=LAB_CONFIG.daily_risk_max&&dailyLoss+risk<=LAB_CONFIG.daily_risk_max))reason='₹700 planned risk or daily gross-loss budget exceeded';
+          else if(reward<=0)reason='No positive estimated net reward after charges';
+          if(reason){rejected++;event(t,'REJECTED',reason,{contract:d.contract,estimated_total_cost:cost});}
+          else {position={contract:c,quantity:qty,decision_at:d.timestamp,entry_at:t,entry_price:entry,stop:d.stop_loss,target:d.target,all_in_cost:cost,planned_net_risk:risk,entry_quote:{timestamp:t,bid:q.bid,ask:q.ask,ask_qty:q.ask_qty}};event(t,'ENTRY','Observed next-close ask with adverse tick',{contract:d.contract,all_in_cost:cost});}
+        }
+      }
+    }
+    previous=t;
+    if(timeOf(t)>='15:10')continue; // next close must be strictly before 15:15
+    const d=decisions.get(t);
+    if(!d){event(t,'MISSING_DECISION','No recorded variant decision at this completed slot');continue;}
+    if(d.verdict==='NO_TRADE')continue;
+    if(position){rejected++;event(t,'REJECTED','Decision while an existing position is open',{contract:d.contract});continue;}
+    pending=d;
+  }
+  if(!blocked&&position)fail(previous||position.entry_at,'Data ended before an observed exit',{contract:position.contract.symbol});
+  if(!blocked&&pending){unresolved++;event(pending.timestamp,'UNRESOLVED','Data ended before next eligible close',{contract:pending.contract});}
+  const wins=trades.filter(t=>t.net_pnl>0),losses=trades.filter(t=>t.net_pnl<0),grossWins=wins.reduce((s,t)=>s+t.net_pnl,0),grossLoss=-losses.reduce((s,t)=>s+t.net_pnl,0);
+  const evaluation_mode=missingQuoteEvidence>0?'OBSERVED_SUBSET':quoteEvidence.evaluation_mode;
+  return {metrics:{initial_capital:LAB_CONFIG.initial_capital,ending_capital:equity,trades:trades.length,net_pnl:round(equity-LAB_CONFIG.initial_capital),fees:round(fees),win_rate:trades.length?wins.length/trades.length:null,profit_factor:grossLoss?grossWins/grossLoss:null,expectancy:trades.length?round((equity-LAB_CONFIG.initial_capital)/trades.length):null,max_drawdown:round(drawdown),unresolved,rejected,...signals,...coverage,...quoteEvidence,evaluation_mode,missing_required_quote_events:missingQuoteEvidence,complete:!blocked&&unresolved===0&&evaluation_mode==='QUOTE_BASED'&&(dataset.provenance==='synthetic_fixture'||coverage.coverage_complete)},trades,events,events_truncated:events.length>=500};
+}
+function eligibleResult(r){return r?.metrics?.complete&&r.metrics.evaluation_mode==='QUOTE_BASED'&&r.metrics.trades>0&&r.metrics.missing_decisions===0;}
+/** Freeze selection from discovery/comparison only. Never read holdout outcomes. */
+export function selectCandidate(discovery,comparison){
+  return Object.keys(discovery).filter(k=>eligibleResult(discovery[k])&&eligibleResult(comparison[k])).sort((a,b)=>comparison[b].metrics.net_pnl-comparison[a].metrics.net_pnl||comparison[a].metrics.max_drawdown-comparison[b].metrics.max_drawdown||a.localeCompare(b))[0]??null;
+}
+/** Replay a versioned dataset in independent research stages. `through:'comparison'` never runs holdout. */
+export function runLab(raw,{checkpoint=null,onProgress,through='holdout',allowFixture=false}={}){
+  assert(['comparison','holdout'].includes(through),'Invalid run stage');const dataset=validateDataset(raw,{allowFixture});assert(dataset.decisions.length>0,'No recorded decisions. Import genuine point-in-time decisions generated by the isolated runner; no model called by browser.');
+  const parts=partitionDates(dataset),coverage={discovery:stageCoverage(dataset,parts.discovery),comparison:stageCoverage(dataset,parts.comparison),holdout:stageCoverage(dataset,parts.holdout)},quoteEvidence={discovery:stageQuoteEvidence(dataset,parts.discovery),comparison:stageQuoteEvidence(dataset,parts.comparison),holdout:stageQuoteEvidence(dataset,parts.holdout)},trainingDates=new Set([...parts.discovery,...parts.comparison]);
+  const ids=[...new Set(dataset.decisions.filter(d=>trainingDates.has(dateOf(d.timestamp))).map(d=>d.variant_id))].sort();assert(ids.length>0,'No pre-holdout variant decisions');
+  const dataset_fingerprint=fingerprint(dataset),config_signature=fingerprint({config:LAB_CONFIG,through});
+  const tasks=[...ids.map(id=>({stage:'discovery',id})),...ids.map(id=>({stage:'comparison',id}))];
+  let results={},completed=0;
+  if(checkpoint){
+    assert(checkpoint.schema_version===1&&checkpoint.engine_version===ENGINE_VERSION&&checkpoint.dataset_fingerprint===dataset_fingerprint&&checkpoint.config_signature===config_signature,'Checkpoint does not match exact dataset, run mode and configuration');
+    assert(Number.isInteger(checkpoint.completed)&&checkpoint.completed>=0&&checkpoint.completed<=tasks.length+(through==='holdout'?1:0),'Invalid checkpoint progress');
+    assert(checkpoint.results&&typeof checkpoint.results==='object'&&checkpoint.integrity===fingerprint(checkpoint.results),'Checkpoint result integrity mismatch');
+    completed=checkpoint.completed;results=JSON.parse(JSON.stringify(checkpoint.results));
+    const expectedKeys=tasks.slice(0,Math.min(completed,tasks.length)).map(t=>`${t.stage}:${t.id}`);
+    if(completed>tasks.length)expectedKeys.push('holdout');
+    assert(stringify(Object.keys(results).sort())===stringify(expectedKeys.sort()),'Checkpoint has unexpected or missing completed results');
+  }
+  const total=tasks.length+(through==='holdout'?1:0);
+  function snapshot(){return {schema_version:1,engine_version:ENGINE_VERSION,dataset_fingerprint,config_signature,completed,results:JSON.parse(JSON.stringify(results)),integrity:fingerprint(results)};}
+  function progress(){onProgress?.({completed,total,checkpoint:snapshot()});}
+  for(let j=0;j<tasks.length;j++){
+    const {stage,id}=tasks[j],key=`${stage}:${id}`;
+    if(j<completed){
+      const verified=simulateVariant(dataset,parts[stage],id);
+      assert(stringify(results[key])===stringify(verified),'Checkpoint completed result does not match deterministic dataset replay');
+      results[key]=verified;continue;
+    }
+    results[key]=simulateVariant(dataset,parts[stage],id);completed=j+1;progress();
+  }
+  const stageMap=stage=>Object.fromEntries(ids.map(id=>[id,results[`${stage}:${id}`]]));
+  const discovery=stageMap('discovery'),comparison=stageMap('comparison');const selected_variant=selectCandidate(discovery,comparison);
+  let holdout={dates:parts.holdout,coverage:coverage.holdout,quote_evidence:quoteEvidence.holdout,evaluation_mode:quoteEvidence.holdout.evaluation_mode,selected_variant,metrics:null,trades:[],events:[],status:through==='comparison'?'NOT_RUN':!selected_variant?'BLOCKED_NO_COMPARABLE_CANDIDATE':'PENDING'};
+  if(through==='holdout'){
+    if(selected_variant){const run=simulateVariant(dataset,parts.holdout,selected_variant);holdout={...holdout,...run,evaluation_mode:run.metrics.evaluation_mode,status:run.metrics.complete&&run.metrics.missing_decisions===0?'COMPLETED':'INCOMPLETE'};}
+    if(completed>tasks.length){assert(stringify(results.holdout)===stringify(holdout),'Checkpoint holdout result does not match deterministic dataset replay');results.holdout=holdout;}
+    else {results.holdout=holdout;completed=total;progress();}
+  }
+  const stageMode=(stage,variants)=>Object.values(variants).some(r=>r.metrics.evaluation_mode==='OBSERVED_SUBSET')?'OBSERVED_SUBSET':quoteEvidence[stage].evaluation_mode;
+  const dMode=stageMode('discovery',discovery),cMode=stageMode('comparison',comparison),modes=[dMode,cMode,holdout.evaluation_mode];
+  const evaluation_mode=modes.every(m=>m==='SIGNAL_ONLY')?'SIGNAL_ONLY':modes.every(m=>m==='QUOTE_BASED')?'QUOTE_BASED':'OBSERVED_SUBSET';
+  return {schema_version:1,engine_version:ENGINE_VERSION,evaluation_mode,provenance:dataset.provenance,source:dataset.source,decision_provenance:dataset.decision_provenance,dataset_fingerprint,config:{...LAB_CONFIG},stages:{discovery:{dates:parts.discovery,coverage:coverage.discovery,quote_evidence:quoteEvidence.discovery,evaluation_mode:dMode,variants:discovery},comparison:{dates:parts.comparison,coverage:coverage.comparison,quote_evidence:quoteEvidence.comparison,evaluation_mode:cMode,variants:comparison},holdout},selected_variant,checkpoint:snapshot(),limitations:[...LIMITATIONS]};
+}

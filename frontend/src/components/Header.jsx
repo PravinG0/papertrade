@@ -17,6 +17,7 @@ import {
   LogIn,
   LogOut,
   ChevronDown,
+  FlaskConical,
 } from 'lucide-react';
 import sound from '../utils/audio';
 import { useAuth } from '../context/AuthContext';
@@ -348,6 +349,14 @@ export default function Header({
           <button onClick={() => setActiveTab('mcx')} className={`px-3 py-1.5 rounded-lg font-semibold ${activeTab === 'mcx' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'}`}>MCX Crude Oil</button>
 
         </div>
+        <a
+          href="/backtesting-lab"
+          className="ml-auto px-3 py-2 rounded-lg font-semibold text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-900 flex items-center gap-1.5 shrink-0"
+          title="Open the isolated historical research lab"
+        >
+          <FlaskConical size={14} />
+          <span>Backtesting Lab</span>
+        </a>
 
       </div>
     </header>
