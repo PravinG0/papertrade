@@ -38,6 +38,148 @@ from debate_runtime import (
 
 logger = logging.getLogger("judge_agent")
 
+
+def build_judge_entry_context(
+    snapshot: MarketSnapshot,
+    bull: Optional[BullAgentOutput] = None,
+    bear: Optional[BearAgentOutput] = None,
+) -> dict[str, Any]:
+    """Build compact, deterministic NIFTY entry-quality context strictly from supplied inputs.
+
+    No broker/network/DB/LLM calls, no synthetic quotes or Greeks, and no hard strategy vetoes.
+    Missing values are explicitly None (never invented).
+    """
+    from datetime import date, datetime
+    from adaptive_memory import number, parse_time
+    from config import get_session_bounds
+    from small_capital import POSITION_MAX, POSITION_PREFERRED
+
+    spot = number(snapshot.spot_price)
+    if spot is not None and spot <= 0:
+        spot = None
+
+    def _dist(level: Any) -> Optional[float]:
+        lv = number(level)
+        if spot is None or lv is None or lv <= 0:
+            return None
+        return round(spot - lv, 2)
+
+    # 1. Multi-timeframe alignment counts
+    tf_counts = {"BULLISH": 0, "BEARISH": 0, "NEUTRAL": 0, "UNKNOWN": 0}
+    for frame in ("1m", "5m", "15m", "1h", "1d"):
+        d = str((snapshot.timeframes or {}).get(frame, {}).get("direction") or "UNKNOWN").upper()
+        tf_counts[d if d in tf_counts else "UNKNOWN"] += 1
+
+    # 2. RSI / momentum relative to key averages & session reference
+    ema20 = number(snapshot.ema_20)
+    ema50 = number(snapshot.ema_50)
+    vwap = number(snapshot.vwap)
+    momentum = {
+        "rsi": round(float(snapshot.rsi), 2) if number(snapshot.rsi) is not None else None,
+        "spot_minus_ema20": _dist(ema20) if ema20 and ema20 > 0 else None,
+        "spot_minus_ema50": _dist(ema50) if ema50 and ema50 > 0 else None,
+        "spot_minus_session_ref": _dist(vwap) if vwap and vwap > 0 else None,
+        "session_ref_kind": snapshot.session_reference or "UNKNOWN",
+        "supertrend": snapshot.supertrend_direction or "UNAVAILABLE",
+        "cpr_width_type": snapshot.cpr_width_type or "UNAVAILABLE",
+        "atr": round(float(snapshot.atr), 2) if number(snapshot.atr) is not None else None,
+    }
+
+    # 3. Observed support/resistance proximity (signed spot - level; NOT confirmed S/R)
+    levels = {
+        "note": "observed_levels_not_proven_sr",
+        "spot_minus_put_oi_wall": _dist(snapshot.put_oi_wall),
+        "spot_minus_call_oi_wall": _dist(snapshot.call_oi_wall),
+        "spot_minus_day_low": _dist(snapshot.day_low),
+        "spot_minus_day_high": _dist(snapshot.day_high),
+        "spot_minus_cpr_bc": _dist(snapshot.cpr_bc),
+        "spot_minus_cpr_pivot": _dist(snapshot.cpr_pivot),
+        "spot_minus_cpr_tc": _dist(snapshot.cpr_tc),
+    }
+
+    # 4. Expiry & time-to-close context for theta/delta awareness
+    snap_dt = parse_time(snapshot.timestamp)
+    days_to_expiry: Optional[int] = None
+    mins_to_close: Optional[int] = None
+    if snapshot.option_expiry and snap_dt is not None:
+        try:
+            exp_date = date.fromisoformat(str(snapshot.option_expiry)[:10])
+            days_to_expiry = (exp_date - snap_dt.date()).days
+        except ValueError:
+            days_to_expiry = None
+    if snap_dt is not None:
+        bounds = get_session_bounds(snap_dt.date())
+        if bounds:
+            close_dt = datetime.combine(snap_dt.date(), bounds[1], snap_dt.tzinfo)
+            delta_min = (close_dt - snap_dt).total_seconds() / 60.0
+            if delta_min >= 0:
+                mins_to_close = int(round(delta_min))
+    expiry_ctx = {
+        "option_expiry": snapshot.option_expiry or None,
+        "calendar_days_to_expiry": days_to_expiry,
+        "minutes_to_session_close": mins_to_close,
+        "theta_delta_note": (
+            "UNAVAILABLE" if days_to_expiry is None
+            else ("same_day_expiry_high_theta_gamma" if days_to_expiry <= 0
+                  else ("near_expiry_elevated_theta" if days_to_expiry <= 2 else "multi_day_expiry"))
+        ),
+    }
+
+    # 5. Supplied affordable contract moneyness, spread, liquidity/depth & budget suitability
+    contracts = []
+    for c in (snapshot.affordable_contracts or [])[:8]:
+        if not isinstance(c, dict):
+            continue
+        ot = str(c.get("option_type") or "").upper()
+        strike = number(c.get("strike"))
+        bid = number(c.get("bid"))
+        ask = number(c.get("ask"))
+        cost = number(c.get("estimated_total_cost"))
+        spread = number(c.get("spread_pct"))
+        if spread is None and bid is not None and ask is not None and 0 < bid <= ask:
+            spread = round(100.0 * (ask - bid) / ((ask + bid) / 2.0), 3)
+        otm_pts: Optional[float] = None
+        otm_pct: Optional[float] = None
+        if spot is not None and strike is not None and ot in ("CE", "PE"):
+            otm_pts = round((strike - spot) if ot == "CE" else (spot - strike), 2)
+            otm_pct = round(100.0 * otm_pts / spot, 3)
+        depth_top = c.get("depth_top")
+        has_depth = isinstance(depth_top, dict) and bool(depth_top.get("buy") or depth_top.get("sell"))
+        ask_qty = number(c.get("ask_qty"))
+        budget_fit = (
+            None if cost is None
+            else ("within_preferred" if cost <= POSITION_PREFERRED
+                  else ("within_max" if cost <= POSITION_MAX else "over_max"))
+        )
+        contracts.append({
+            "symbol": c.get("symbol"),
+            "ot": ot or None,
+            "strike": strike,
+            "otm_pts": otm_pts,
+            "otm_pct": otm_pct,
+            "bid": bid,
+            "ask": ask,
+            "spread_pct": spread,
+            "est_cost": round(cost, 2) if cost is not None else None,
+            "budget_fit": budget_fit,
+            "depth_supplied": has_depth,
+            "ask_qty": int(ask_qty) if ask_qty is not None and ask_qty > 0 else None,
+        })
+
+    return {
+        "mtf_alignment": {"regime": snapshot.market_regime or "UNKNOWN", **tf_counts},
+        "momentum": momentum,
+        "level_proximity": levels,
+        "expiry_context": expiry_ctx,
+        "contracts": contracts,
+        "conviction_gap": (
+            (bull.confidence - bear.confidence)
+            if bull is not None and bear is not None
+            else None
+        ),
+        "friction_note": "weigh_net_rr_after_round_trip_charges_and_bid_ask_spread",
+    }
+
 _JUDGE_SYSTEM_PROMPT = """\
 You are the CHIEF RISK OFFICER (CRO) and HEAD OF DERIVATIVES DESK for an institutional Indian index options trading fund.
 You are evaluating an adversarial debate between a BULL strategist (advocating Call CE) and a BEAR strategist (advocating Put PE) based on real-time market data for NIFTY / BANK NIFTY.
@@ -47,6 +189,7 @@ You are evaluating an adversarial debate between a BULL strategist (advocating C
 2. Separate directional judgment from portfolio risk. Do not invent market data or use confidence as a probability. Note missing data.
 3. For a trade select an actual affordable contract from the supplied list, using its observed ask as entry. Provide a market-based positive stop below entry and target above entry. Do not force an arbitrary loss or profit target. The independent validation layer checks current executable quotes, lot budget, fees and portfolio risk.
 4. If no affordable contract is supplied, give NO_TRADE with a research_direction of BUY CE, BUY PE, or NO_TRADE based only on the evidence. Do not invent a contract or option price. In recorded analysis always use research_direction and NO_TRADE.
+5. Entry-quality review (advisory, not a hard veto — you retain final BUY CE / BUY PE / NO_TRADE authority): weigh (a) multi-timeframe alignment vs conflict across available frames, (b) RSI/momentum and chase/exhaustion context relative to EMA/VWAP, (c) proximity to observed OI walls, day high/low, and CPR levels with confirmation/bounce risk (levels are observed, not proven S/R), (d) days to expiry and minutes to close for theta decay and delta responsiveness, (e) contract moneyness (deep OTM risk), bid/ask spread, displayed depth/liquidity (UNAVAILABLE if missing), and ₹1,000 preferred / ₹1,500 max budget suitability, and (f) expected net reward/risk after round-trip charges and spread drag. Avoid assuming hard universal RSI or OTM cutoffs; explain trade-offs briefly and choose NO_TRADE when risks outweigh edge.
 ## Output Requirements
 Use only supplied evidence; acknowledge missing or contradictory metrics. Keep each argument to one short sentence and avoid repetition. Return ONLY a valid JSON object matching this schema (no markdown fences, no text outside JSON):
 {
@@ -148,6 +291,8 @@ class JudgeAgent:
             user_prompt += "\nANALYSIS ONLY. For RECORDED_TEST, spot is the recorded candle close, not a current price; discuss historical evidence only. Do not invent unavailable indicators or treat missing evidence as confirmation. No executable trade. Judge must return NO_TRADE. Quality: " + json.dumps(snapshot.data_quality, default=str, separators=(",", ":"))
         if getattr(snapshot, "data_quality", {}).get("websocket_research_only"):
             user_prompt += "\nObserved WebSocket candles are valid research evidence, but not REST-confirmed: return NO_TRADE with a directional research_direction and clear reasoning; do not propose an executable contract."
+        if snapshot.symbol == "NIFTY":
+            user_prompt += "\nCompact entry-quality context (derived from supplied inputs only; null=UNAVAILABLE; advisory, not a hard veto): " + json.dumps(build_judge_entry_context(snapshot, bull, bear), separators=(",", ":"))
         user_prompt += "\nObserved affordable one-lot contracts (no invented prices): " + json.dumps(snapshot.affordable_contracts, separators=(",", ":"))
         user_prompt += f"\nSession open: {snapshot.day_open}; session price reference: {snapshot.session_reference}. If not VWAP, do not call it true VWAP."
 
