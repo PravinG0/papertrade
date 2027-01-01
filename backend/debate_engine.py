@@ -918,10 +918,21 @@ class DebateEngine:
         # ── Live price for the exact contract ────────────────────────────
         progress("EXACT_OPTION_QUOTE")
         quote = await angel_service.get_option_quote(underlying, strike, opt_type, expiry=session.market_snapshot.option_expiry, **({"websocket_only": True} if websocket_only else {}))
+        sim_result = None
         if quote:
             if auto and quote.get("expiry") != session.market_snapshot.option_expiry:
                 raise ValueError("Exact expiry mismatch during execution.")
-            entry_price = quote.get("ask") if auto else quote["ltp"]
+            lot_size_q = int(quote["lot_size"])
+            from order_integrity import simulate_executable_fill
+            sim_result = simulate_executable_fill(
+                quote, "BUY", max(1, lots) * lot_size_q,
+                now=datetime.now(IST),
+                max_age=settings.BROKER_QUOTE_MAX_AGE_SECONDS,
+                allow_partial=False,
+            )
+            if sim_result["status"] != "FILLED":
+                raise ValueError(f"Executable option quote unavailable ({sim_result['status']}: {sim_result.get('reject_reason')}).")
+            entry_price = sim_result["executable_price"] if auto else quote["ltp"]
             if not entry_price or not 0 < float(entry_price) < float("inf"):
                 raise ValueError("Valid executable option ask required.")
             order_symbol = quote["symbol"]
@@ -956,6 +967,20 @@ class DebateEngine:
                 datetime.now(IST), lambda buy,sell: calculate_trade_charges(buy,sell,underlying=underlying)['total_charges'],
                 settings.QUANT_MIN_NET_RR, settings.QUANT_MAX_SPREAD_PCT)
             opt_check["quote_exchange_timestamp"] = quote.get("exchange_timestamp") if quote else None
+            opt_check["receipt_timestamp"] = quote.get("receipt_timestamp") if quote else None
+            opt_check["quote_transport"] = quote.get("quote_transport") if quote else None
+            opt_check["expiry"] = quote.get("expiry") if quote else session.market_snapshot.option_expiry
+            opt_check["bid"] = quote.get("bid") if quote else None
+            opt_check["ask"] = quote.get("ask") if quote else None
+            opt_check["bid_qty"] = quote.get("bid_qty") if quote else None
+            opt_check["ask_qty"] = quote.get("ask_qty") if quote else None
+            opt_check["depth_supplied"] = bool(quote and quote.get("depth_top"))
+            opt_check["depth_top"] = quote.get("depth_top") if quote else None
+            opt_check["decision_price"] = sim_result["base_side_price"] if sim_result else entry_price
+            opt_check["base_side_price"] = sim_result["base_side_price"] if sim_result else None
+            opt_check["slippage_per_unit"] = sim_result["slippage_per_unit"] if sim_result else None
+            opt_check["levels_used"] = sim_result["levels_used"] if sim_result else None
+            opt_check["fill_simulation_status"] = sim_result["status"] if sim_result else None
             opt_check["validated_at"] = datetime.now(IST).isoformat()
             session.execution_validation = opt_check
             if not opt_check['eligible']:

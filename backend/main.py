@@ -1103,13 +1103,48 @@ async def place_paper_order(order: OrderCreateRequest, current_user: Optional[Us
             # Use the exchange trading symbol and the live Angel One price (not the client's guess)
             order_data["symbol"] = quote["symbol"]
             order_data["lot_size"] = quote["lot_size"]
-            bid, ask = float(quote.get("bid") or 0), float(quote.get("ask") or 0)
-            if not 0 < bid <= ask:
-                raise HTTPException(503, "Fresh two-sided executable option quote required.")
-            executable = ask if order_data["side"].upper() == "BUY" else bid
+            lots_req = max(1, int(order_data.get("lots") or 1))
+            qty_req = lots_req * int(quote["lot_size"])
+            from order_integrity import simulate_executable_fill, compact_execution_evidence
+            sim = simulate_executable_fill(
+                quote,
+                order_data["side"],
+                qty_req,
+                max_age=settings.BROKER_QUOTE_MAX_AGE_SECONDS,
+                allow_partial=False,
+            )
+            if sim["status"] != "FILLED":
+                raise HTTPException(
+                    503,
+                    f"Executable option quote unavailable ({sim['status']}: {sim.get('reject_reason')}).",
+                )
+            executable = sim["executable_price"]
             order_data["current_ltp"] = executable
             if order_data["order_type"].upper() == "MARKET":
                 order_data["price"] = executable
+            order_data["_execution_evidence"] = compact_execution_evidence(
+                symbol=quote["symbol"],
+                underlying=order_data.get("underlying", "NIFTY"),
+                expiry=quote.get("expiry"),
+                strike=order_data.get("strike"),
+                option_type=order_data.get("option_type"),
+                side=str(order_data["side"]).upper(),
+                quantity=qty_req,
+                lots=lots_req,
+                lot_size=int(quote["lot_size"]),
+                exchange_quote_timestamp=quote.get("exchange_timestamp"),
+                receipt_timestamp=quote.get("receipt_timestamp"),
+                quote_transport=quote.get("quote_transport"),
+                bid=quote.get("bid"),
+                ask=quote.get("ask"),
+                ltp=quote.get("ltp"),
+                depth=quote.get("depth_top"),
+                decision_price=sim["base_side_price"],
+                fill_price=executable,
+                base_side_price=sim["base_side_price"],
+                slippage_per_unit=sim["slippage_per_unit"],
+                charges_counted_once=True,
+            )
         elif angel_service.is_configured() or not settings.ALLOW_SIMULATED_TRADING:
             raise HTTPException(
                 status_code=503,
@@ -1164,11 +1199,39 @@ async def exit_paper_position(
     if not _is_market_open():
         raise HTTPException(409, "Market closed; position requires verified recovery.")
     await angel_service.ensure_contracts()
-    prices = await angel_service.executable_prices([position])
-    price = prices.get(pos_id)
-    if not price:
+    from order_integrity import simulate_executable_fill, compact_execution_evidence
+    quotes = await angel_service.executable_quotes([position])
+    q = quotes.get(pos_id)
+    if not q:
         raise HTTPException(503, "Fresh executable quote unavailable; position remains open.")
-    result = await paper_engine.exit_position(pos_id, exit_price=price, user_id=user_id)
+    exit_side = "SELL" if position.get("side", "BUY") == "BUY" else "BUY"
+    sim = simulate_executable_fill(q, exit_side, position["quantity"], max_age=settings.BROKER_QUOTE_MAX_AGE_SECONDS, allow_partial=False)
+    if sim["status"] != "FILLED":
+        raise HTTPException(503, f"Executable exit quote unavailable ({sim['status']}: {sim.get('reject_reason')}); position remains open.")
+    ev = compact_execution_evidence(
+        symbol=q.get("symbol") or position["symbol"],
+        underlying=position["underlying"],
+        expiry=q.get("expiry"),
+        strike=position.get("strike"),
+        option_type=position.get("option_type"),
+        side=exit_side,
+        quantity=position["quantity"],
+        lots=position.get("lots"),
+        lot_size=position.get("lot_size"),
+        exchange_quote_timestamp=q.get("exchange_timestamp"),
+        receipt_timestamp=q.get("receipt_timestamp"),
+        quote_transport=q.get("quote_transport"),
+        bid=q.get("bid"),
+        ask=q.get("ask"),
+        ltp=q.get("ltp"),
+        depth=q.get("depth_top"),
+        decision_price=sim["base_side_price"],
+        fill_price=sim["executable_price"],
+        base_side_price=sim["base_side_price"],
+        slippage_per_unit=sim["slippage_per_unit"],
+        charges_counted_once=True,
+    )
+    result = await paper_engine.exit_position(pos_id, exit_price=sim["executable_price"], user_id=user_id, exit_evidence=ev)
     if result.get("status") == "ERROR":
         raise HTTPException(status_code=404, detail=result.get("message"))
     return result
@@ -1193,13 +1256,43 @@ async def exit_all_paper_positions(current_user: Optional[UserModel] = Depends(g
     if replay_engine.is_replaying or not _is_market_open():
         raise HTTPException(409, "Live exits unavailable in replay or outside market hours.")
     await angel_service.ensure_contracts()
+    from order_integrity import simulate_executable_fill, compact_execution_evidence
     positions = [p for p in paper_engine.active_positions.values() if p.get('user_id') == user_id]
-    prices = await angel_service.executable_prices(positions)
+    quotes = await angel_service.executable_quotes(positions)
     results = []
     for p in positions:
         pid = p['id']
-        if pid in prices:
-            results.append(await paper_engine.exit_position(pid, exit_price=prices[pid], user_id=user_id))
+        q = quotes.get(pid)
+        if q:
+            exit_side = "SELL" if p.get("side", "BUY") == "BUY" else "BUY"
+            sim = simulate_executable_fill(q, exit_side, p["quantity"], max_age=settings.BROKER_QUOTE_MAX_AGE_SECONDS, allow_partial=False)
+            if sim["status"] != "FILLED":
+                results.append({'status':'ERROR','position_id':pid,'message':f"Executable exit quote unavailable ({sim['status']}: {sim.get('reject_reason')}); remains open."})
+                continue
+            ev = compact_execution_evidence(
+                symbol=q.get("symbol") or p["symbol"],
+                underlying=p["underlying"],
+                expiry=q.get("expiry"),
+                strike=p.get("strike"),
+                option_type=p.get("option_type"),
+                side=exit_side,
+                quantity=p["quantity"],
+                lots=p.get("lots"),
+                lot_size=p.get("lot_size"),
+                exchange_quote_timestamp=q.get("exchange_timestamp"),
+                receipt_timestamp=q.get("receipt_timestamp"),
+                quote_transport=q.get("quote_transport"),
+                bid=q.get("bid"),
+                ask=q.get("ask"),
+                ltp=q.get("ltp"),
+                depth=q.get("depth_top"),
+                decision_price=sim["base_side_price"],
+                fill_price=sim["executable_price"],
+                base_side_price=sim["base_side_price"],
+                slippage_per_unit=sim["slippage_per_unit"],
+                charges_counted_once=True,
+            )
+            results.append(await paper_engine.exit_position(pid, exit_price=sim["executable_price"], user_id=user_id, exit_evidence=ev))
         else:
             results.append({'status':'ERROR','position_id':pid,'message':'Fresh executable quote unavailable; remains open.'})
     closed=sum(r.get('status')=='SUCCESS' for r in results)

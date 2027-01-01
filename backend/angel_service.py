@@ -1539,8 +1539,8 @@ class AngelService:
                 out[sym] = round(float(q["ltp"]), 2)
         return out
 
-    async def executable_prices(self, legs, *, entering=False, websocket_only=False):
-        """Exact dated contract, executable side, verified exchange timestamp; no LTP fallback."""
+    async def executable_quotes(self, legs, *, entering=False, websocket_only=False):
+        """Exact dated contract quotes with verified exchange timestamp, bid/ask, depth if supplied; no LTP fallback."""
         if not legs: return {}
         await self.ensure_contracts()
         pairs = {}
@@ -1553,6 +1553,7 @@ class AngelService:
         tokens = list({(c.exchange,c.token) for c in pairs.values()})
         self.stream.watch(tokens, priority=True)
         quotes = await self.get_token_quotes(tokens, priority=True, **({"websocket_only": True} if websocket_only else {}))
+        from order_integrity import compact_depth
         out = {}
         for leg in legs:
             c = pairs.get(leg['symbol'])
@@ -1566,14 +1567,36 @@ class AngelService:
             if entered and (not stamp or stamp < entered): continue
             buy = (leg.get('side','BUY') == 'BUY') == entering
             book = q.get('depth') or {}
+            buy_levels = book.get('buy') or []
+            sell_levels = book.get('sell') or []
             try:
-                bid = float((book.get('buy') or [{}])[0].get('price') or 0)
-                ask = float((book.get('sell') or [{}])[0].get('price') or 0)
+                bid = float((buy_levels or [{}])[0].get('price') or 0)
+                ask = float((sell_levels or [{}])[0].get('price') or 0)
             except (ValueError, TypeError, OverflowError, AttributeError, IndexError):
                 continue
             if math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask:
-                out[leg.get('id') or leg.get('order_id') or leg['symbol']] = ask if buy else bid
+                bid_qty = int(buy_levels[0]['quantity']) if buy_levels and buy_levels[0].get('quantity') else None
+                ask_qty = int(sell_levels[0]['quantity']) if sell_levels and sell_levels[0].get('quantity') else None
+                out[leg.get('id') or leg.get('order_id') or leg['symbol']] = {
+                    'symbol': c.symbol,
+                    'expiry': getattr(c, 'expiry', None),
+                    'bid': round(bid, 2),
+                    'ask': round(ask, 2),
+                    'ltp': round(float(q['ltp']), 2) if q.get('ltp') is not None and math.isfinite(float(q['ltp'])) else None,
+                    'bid_qty': bid_qty,
+                    'ask_qty': ask_qty,
+                    'depth_top': compact_depth(book),
+                    'exchange_timestamp': stamp.isoformat() if stamp else None,
+                    'receipt_timestamp': q.get('receipt_timestamp'),
+                    'quote_transport': q.get('_transport'),
+                    'executable_price': ask if buy else bid,
+                }
         return out
+
+    async def executable_prices(self, legs, *, entering=False, websocket_only=False):
+        """Exact dated contract, executable side, verified exchange timestamp; no LTP fallback."""
+        quotes = await self.executable_quotes(legs, entering=entering, websocket_only=websocket_only)
+        return {k: v['executable_price'] for k, v in quotes.items()}
 
     async def get_option_quote(
         self, underlying: str, strike: float, option_type: str, expiry: Optional[str] = None, *, websocket_only=False
@@ -1598,16 +1621,27 @@ class AngelService:
         if not ok or not q:
             return None
         depth = q.get("depth") or {}
-        bid = float(((depth.get("buy") or [{}])[0]).get("price") or 0)
-        ask = float(((depth.get("sell") or [{}])[0]).get("price") or 0)
+        buy_levels = depth.get("buy") or []
+        sell_levels = depth.get("sell") or []
+        bid = float((buy_levels[0]).get("price") or 0) if buy_levels else 0.0
+        ask = float((sell_levels[0]).get("price") or 0) if sell_levels else 0.0
+        from order_integrity import compact_depth
+        depth_top = compact_depth(depth)
+        bid_qty = int(buy_levels[0]["quantity"]) if buy_levels and buy_levels[0].get("quantity") else None
+        ask_qty = int(sell_levels[0]["quantity"]) if sell_levels and sell_levels[0].get("quantity") else None
         return {
             "symbol": c.symbol,
             "expiry": c.expiry,
             "ltp": round(float(q["ltp"]), 2),
             "bid": round(bid, 2),
             "ask": round(ask, 2),
+            "bid_qty": bid_qty,
+            "ask_qty": ask_qty,
+            "depth_top": depth_top,
             "lot_size": c.lot_size,
             "exchange_timestamp": exch_dt.isoformat() if exch_dt else None,
+            "receipt_timestamp": q.get("receipt_timestamp"),
+            "quote_transport": q.get("_transport"),
             "quote_age_seconds": age_sec,
         }
 

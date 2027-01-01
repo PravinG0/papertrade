@@ -480,6 +480,7 @@ class PaperEngine:
                 "replay": bool(order_req.get("replay")),
                 "_idempotency_key":order_req.get('_idempotency_key'),
                 "_fingerprint":order_req.get('_fingerprint'),
+                "_execution_evidence":order_req.get('_execution_evidence'),
             }
 
             # Check execution
@@ -695,8 +696,37 @@ class PaperEngine:
             before = port.cash_balance
             port.cash_balance = round(port.cash_balance - order_cost, 2)
             port.updated_at = fill_time
+            entry_extra = {}
+            manual_ev = order.get('_execution_evidence')
+            ev = ((ai_evidence or {}).get("snapshot") or {}).get("execution_validation") if ai_evidence else None
+            if isinstance(manual_ev, dict):
+                entry_extra['execution_evidence'] = {**manual_ev, 'fill_price': round(fill_price, 2), 'charges_counted_once': True}
+            elif isinstance(ev, dict):
+                from order_integrity import compact_execution_evidence
+                entry_extra['execution_evidence'] = compact_execution_evidence(
+                    symbol=order['symbol'],
+                    underlying=order['underlying'],
+                    expiry=ev.get('expiry'),
+                    strike=order['strike'],
+                    option_type=order['option_type'],
+                    side=side,
+                    quantity=quantity,
+                    lots=order['lots'],
+                    lot_size=order['lot_size'],
+                    exchange_quote_timestamp=ev.get('quote_exchange_timestamp'),
+                    receipt_timestamp=ev.get('receipt_timestamp'),
+                    quote_transport=ev.get('quote_transport'),
+                    bid=ev.get('bid'),
+                    ask=ev.get('ask'),
+                    depth=ev.get('depth_top'),
+                    decision_price=ev.get('decision_price'),
+                    fill_price=fill_price,
+                    base_side_price=ev.get('base_side_price') if ev.get('base_side_price') is not None else (ev.get('ask') if side == 'BUY' else ev.get('bid')),
+                    slippage_per_unit=ev.get('slippage_per_unit'),
+                    charges_counted_once=True,
+                )
             wallet_event(session,pos_id,'ENTRY',uid,before,port.cash_balance,fill_time,
-                         symbol=order['symbol'],quantity=quantity,entry_price=fill_price,reserved_premium=order_cost)
+                         symbol=order['symbol'],quantity=quantity,entry_price=fill_price,reserved_premium=order_cost,**entry_extra)
 
             # Record active trade in SQLite DB
             db_trade = PaperTradeModel(
@@ -829,6 +859,8 @@ class PaperEngine:
         reason: str = "MANUAL_EXIT",
         user_id: Optional[int] = None,
         system: bool = False,
+        *,
+        exit_evidence: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Close an active paper trade position and persist trade outcome to DB.
 
@@ -836,9 +868,9 @@ class PaperEngine:
         system=True is for the engine's own exits (e.g. auto square-off).
         """
         async with self._lock:
-            return await self._settle_position(pos_id, exit_price, reason, user_id, system)
+            return await self._settle_position(pos_id, exit_price, reason, user_id, system, exit_evidence=exit_evidence)
 
-    async def _settle_position(self, pos_id, exit_price, reason, user_id, system=False):
+    async def _settle_position(self, pos_id, exit_price, reason, user_id, system=False, *, exit_evidence: Optional[dict[str, Any]] = None):
         """One settlement path for all exits; caller holds the process lock."""
         not_found = {"status": "ERROR", "message": f"Position {pos_id} not found or already closed."}
         cached = self.active_positions.get(pos_id)
@@ -890,9 +922,21 @@ class PaperEngine:
             trade.pnl_pct = round(realized / premium * 100, 2) if premium else 0.0
             before=port.cash_balance
             port.cash_balance = round(port.cash_balance + premium + realized, 2)
+            exit_extra = {'charges_counted_once': True}
+            if intent and data.get('state')=='EXIT_DUE':
+                exit_extra['trigger_price'] = data.get('observed_price')
+                exit_extra['trigger_timestamp'] = data.get('observed_at')
+            if isinstance(exit_evidence, dict):
+                exit_extra['exit_evidence'] = {
+                    **exit_evidence,
+                    'fill_price': exit_p,
+                    'trigger_price': exit_extra.get('trigger_price', exit_evidence.get('trigger_price')),
+                    'trigger_timestamp': exit_extra.get('trigger_timestamp', exit_evidence.get('trigger_timestamp')),
+                    'charges_counted_once': True,
+                }
             wallet_event(session,pos_id,'EXIT',uid,before,port.cash_balance,now,
                          symbol=trade.symbol,quantity=quantity,exit_price=exit_p,charges=charges,
-                         realized_pnl=realized,released_premium=premium,reason=reason)
+                         realized_pnl=realized,released_premium=premium,reason=reason,**exit_extra)
             if intent and data.get('state')=='EXIT_DUE':
                 data.update(state='SETTLED',settled_at=now,exit_price=exit_p)
                 intent.value=json.dumps(data,allow_nan=False)

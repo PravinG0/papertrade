@@ -85,9 +85,14 @@ class BrokerStream:
         self.observed_completed={}
         self.reconciled_bars=0
         self.observed_mismatches=0
+        self.recent_mismatches=[]
+        self._reconciled_mismatch_keys=set()
         self.completed_observations=StreamCandles()
         self.candle_watermarks={}
         self.late_mcx_candle_frames=0
+        self.dropped_out_of_order=0
+        self.dropped_stale=0
+        self.dropped_unsubscribed=0
 
     def watch(self, pairs, persistent=False, priority=False):
         now=time.time()
@@ -129,10 +134,15 @@ class BrokerStream:
     def ingest(self, raw):
         q=decode_packet(raw)
         key=(q['exchange'],q['symbolToken'])
-        if key not in self.active: return False
+        if key not in self.active:
+            self.dropped_unsubscribed+=1
+            return False
         previous=self.quotes.get(key)
-        if previous and (q['_feed_epoch']<previous['_feed_epoch'] or (q['_feed_epoch']==previous['_feed_epoch'] and q['_sequence']<=previous['_sequence'])): return False
+        if previous and (q['_feed_epoch']<previous['_feed_epoch'] or (q['_feed_epoch']==previous['_feed_epoch'] and q['_sequence']<=previous['_sequence'])):
+            self.dropped_out_of_order+=1
+            return False
         if not fresh(q,max_age=10):
+            self.dropped_stale+=1
             # Delayed, ordered MCX packets can still establish historical
             # event-time continuity. They must never feed live prices, stop
             # checks, quote listeners or mark transport as fresh. This is a
@@ -141,14 +151,17 @@ class BrokerStream:
                     and self._ingest_candle_observation(key,q)):
                 self.late_mcx_candle_frames+=1
             return False
+        rx_epoch=time.time()
+        q['_received_epoch']=rx_epoch
+        q['receipt_timestamp']=datetime.fromtimestamp(rx_epoch,timezone.utc).isoformat()
         self.quotes[key]=q
         self._observe_bars(key,q)
         self._ingest_candle_observation(key,q)
         for listener in tuple(self.tick_listeners):
             try: listener(key,q)
             except Exception: LOG.exception('Broker tick listener failed')
-        self.ticks+=1; self.last_frame=time.time()
-        self.latency_samples.append(max(0,self.last_frame-q['_feed_epoch']))
+        self.ticks+=1; self.last_frame=rx_epoch
+        self.latency_samples.append(max(0,rx_epoch-q['_feed_epoch']))
         self.latency_samples=self.latency_samples[-500:]
         self.changed.set()
         return True
@@ -173,21 +186,95 @@ class BrokerStream:
             else:
                 b['high']=max(b['high'],p); b['low']=min(b['low'],p); b['close']=p
 
+    def _record_ohlc_comparison(self, exchange, token, frame, observed, bar, source_label):
+        """Record signed (ws - broker) OHLC deltas without suppressing mismatches."""
+        diffs = {k: round(float(observed[k]) - float(bar[k]), 4) for k in ('open','high','low','close')}
+        has_diff = any(abs(v) > 0.000001 for v in diffs.values())
+        if not has_diff:
+            return False
+        dedup_key = (exchange, str(token), frame, int(observed['time']), source_label)
+        if dedup_key in self._reconciled_mismatch_keys:
+            return True
+        self._reconciled_mismatch_keys.add(dedup_key)
+        if len(self._reconciled_mismatch_keys) > 500:
+            self._reconciled_mismatch_keys = set(list(self._reconciled_mismatch_keys)[-250:])
+        self.observed_mismatches += 1
+        range_contained = (float(observed['high']) <= float(bar['high']) + 1e-6
+                           and float(observed['low']) >= float(bar['low']) - 1e-6)
+        entry = {
+            'exchange': exchange,
+            'token': str(token),
+            'timeframe': frame,
+            'time': int(observed['time']),
+            'time_ist': datetime.fromtimestamp(int(observed['time']), ZoneInfo('Asia/Kolkata')).isoformat(),
+            'source': source_label,
+            'broker_provenance': bar.get('provenance', 'rest'),
+            'open_diff': diffs['open'],
+            'high_diff': diffs['high'],
+            'low_diff': diffs['low'],
+            'close_diff': diffs['close'],
+            'range_contained': range_contained,
+            'cause_note': 'sampled_quote_vs_broker_ohlc_exact_packet_cause_unproven',
+        }
+        tick_meta = self.completed_observations.get_bar_meta((exchange, str(token)), int(observed['time']))
+        if tick_meta and frame == '1m':
+            entry['tick_meta'] = tick_meta
+        self.recent_mismatches.append(entry)
+        del self.recent_mismatches[:-50]
+        LOG.info(
+            'WS_OHLC_MISMATCH exch=%s token=%s tf=%s slot_ist=%s dO=%.2f dH=%.2f dL=%.2f dC=%.2f contained=%s src=%s',
+            exchange, token, frame, entry['time_ist'],
+            diffs['open'], diffs['high'], diffs['low'], diffs['close'], range_contained, source_label,
+        )
+        return True
+
     def reconcile_completed(self,exchange,token,interval,rows):
-        """Compare observed partial OHLC with authoritative REST; never promote observations."""
+        """Compare observed partial and StreamCandles OHLC with authoritative REST; never promote observations."""
         frame={'ONE_MINUTE':'1m','FIVE_MINUTE':'5m','FIFTEEN_MINUTE':'15m','ONE_HOUR':'1h','ONE_DAY':'1d'}.get(interval)
         if not frame: return
         key=((exchange,str(token)),frame)
-        official={r['time']:r for r in rows}
+        official={r['time']:r for r in rows if 'websocket' not in r.get('provenance','')}
         keep=[]
         for observed in self.observed_completed.get(key,[]):
             bar=official.get(observed['time'])
             if not bar: keep.append(observed); continue
             self.reconciled_bars+=1
-            if any(abs(observed[k]-bar[k])>0.000001 for k in ('open','high','low','close')):
-                self.observed_mismatches+=1
+            self._record_ohlc_comparison(exchange,str(token),frame,observed,bar,'provisional_stream_bar')
         if keep: self.observed_completed[key]=keep
         else: self.observed_completed.pop(key,None)
+        # Also validate completed StreamCandles observations (1m / bounded 5m aggregate) against supplied broker bars.
+        self.reconcile_cached_observations(exchange,token,interval,rows)
+
+    def reconcile_cached_observations(self, exchange, token, interval, broker_rows, max_bars=200):
+        """Bounded comparison of WS-derived StreamCandles against already-cached broker rows. Zero network calls."""
+        frame={'ONE_MINUTE':'1m','FIVE_MINUTE':'5m'}.get(interval)
+        if not frame or not broker_rows:
+            return {'compared': 0, 'mismatches': 0}
+        raw_1m = self.completed_observations.rows((exchange, str(token)))
+        if not raw_1m:
+            return {'compared': 0, 'mismatches': 0}
+        if frame == '1m':
+            ws_bars = raw_1m[-max_bars:]
+            src = 'websocket_observed'
+        else:
+            from completed_cache import aggregate_candles
+            from config import get_session_bounds
+            from mcx_market import configured_mcx_bounds
+            bounds = configured_mcx_bounds if exchange == 'MCX' else get_session_bounds
+            ws_bars = aggregate_candles(raw_1m, 5, bounds, source_minutes=1)[-max_bars:]
+            src = 'aggregated_websocket'
+        official = {r['time']: r for r in broker_rows[-max_bars:] if 'websocket' not in r.get('provenance','')}
+        compared = 0
+        mismatches = 0
+        for obs in ws_bars:
+            bar = official.get(obs['time'])
+            if not bar:
+                continue
+            compared += 1
+            self.reconciled_bars += 1
+            if self._record_ohlc_comparison(exchange, str(token), frame, obs, bar, src):
+                mismatches += 1
+        return {'compared': compared, 'mismatches': mismatches}
 
     def current_bar(self,exchange,token,frame):
         if not self.get(exchange,token): return None
@@ -200,8 +287,13 @@ class BrokerStream:
                 'last_tick_age_seconds':round(time.time()-self.last_frame,2) if self.last_frame else None,
                 'p95_transport_seconds':round(samples[int((len(samples)-1)*.95)],3) if samples else None,
                 'stream_completed_observed':sum(map(len,self.completed_observations.closed.values())), 'stream_rejected_minutes':self.completed_observations.rejected,
+                'stream_diagnostics':self.completed_observations.diagnostics(),
+                'dropped_out_of_order':self.dropped_out_of_order,
+                'dropped_stale':self.dropped_stale,
+                'dropped_unsubscribed':self.dropped_unsubscribed,
                 'late_mcx_candle_frames':self.late_mcx_candle_frames,
-                'reconnects':self.reconnects,'error':self.error,'observed_bars_reconciled':self.reconciled_bars,'observed_ohlc_differences':self.observed_mismatches}
+                'reconnects':self.reconnects,'error':self.error,'observed_bars_reconciled':self.reconciled_bars,'observed_ohlc_differences':self.observed_mismatches,
+                'recent_ohlc_mismatches':list(self.recent_mismatches[-10:])}
 
     async def _subscription(self, ws, keys, action):
         groups=defaultdict(lambda:defaultdict(list))

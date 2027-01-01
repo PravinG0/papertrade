@@ -134,12 +134,45 @@ class ExitMonitor:
                         if pid not in self.engine.active_positions: self.durable.pop(pid,None)
                     if not bounds or not bounds[0]<=now.time()<bounds[1] or not self.durable: continue
                     legs=[self.engine.active_positions[pid] for pid in self.durable if pid in self.engine.active_positions]
-                    quotes=await self.service.executable_prices(legs)
-                    for pid,price in quotes.items():
+                    from order_integrity import simulate_executable_fill, compact_execution_evidence
+                    quotes=await self.service.executable_quotes(legs)
+                    for pid,q in quotes.items():
                         data=self.durable.get(pid)
-                        if data:
+                        pos=self.engine.active_positions.get(pid)
+                        if data and pos:
+                            exit_side='SELL' if pos.get('side','BUY')=='BUY' else 'BUY'
+                            sim=simulate_executable_fill(q,exit_side,pos['quantity'],now=now,
+                                max_age=settings.BROKER_QUOTE_MAX_AGE_SECONDS,allow_partial=False)
+                            if sim['status']!='FILLED':
+                                LOG.info('NIFTY_EXIT_DEFERRED pos=%s status=%s reason=%s',pid,sim['status'],sim.get('reject_reason'))
+                                continue
+                            ev=compact_execution_evidence(
+                                symbol=q.get('symbol') or pos['symbol'],
+                                underlying=pos['underlying'],
+                                expiry=q.get('expiry'),
+                                strike=pos.get('strike'),
+                                option_type=pos.get('option_type'),
+                                side=exit_side,
+                                quantity=pos['quantity'],
+                                lots=pos.get('lots'),
+                                lot_size=pos.get('lot_size'),
+                                exchange_quote_timestamp=q.get('exchange_timestamp'),
+                                receipt_timestamp=q.get('receipt_timestamp'),
+                                quote_transport=q.get('quote_transport'),
+                                bid=q.get('bid'),
+                                ask=q.get('ask'),
+                                ltp=q.get('ltp'),
+                                depth=q.get('depth_top'),
+                                decision_price=sim['base_side_price'],
+                                fill_price=sim['executable_price'],
+                                base_side_price=sim['base_side_price'],
+                                slippage_per_unit=sim['slippage_per_unit'],
+                                trigger_price=data.get('observed_price'),
+                                trigger_timestamp=data.get('observed_at'),
+                                charges_counted_once=True,
+                            )
                             reason=data['reason'] if data['reason']!='SESSION_EXIT_DUE' else 'AUTO_SQUAREOFF_315PM'
-                            await self.engine.exit_position(pid,exit_price=price,reason=reason,user_id=data['user_id'],system=True)
+                            await self.engine.exit_position(pid,exit_price=sim['executable_price'],reason=reason,user_id=data['user_id'],system=True,exit_evidence=ev)
                 except asyncio.CancelledError: raise
                 except Exception:
                     self.errors+=1; LOG.exception('Exit monitor failed; durable intents retained')
