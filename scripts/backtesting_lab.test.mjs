@@ -124,3 +124,75 @@ test('isolated runner pauses at clean quota boundary, requires fresh measurement
     assert.equal(JSON.stringify(result).includes('TEST_ONLY_FAKE_KEY'),false);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('candle estimate adapter uses only observed same-time candidate close; no fabricated quote or future minute exposure',()=>{
+  const {dataset,t}=mockDataset();
+  dataset.evaluation_mode='CANDLE_ESTIMATE';dataset.minute_volume_unit='contracts_quantity';
+  for(const c of dataset.contracts){c.bars[0].volume=650;c.minute_bars=[['2026-02-02T09:22:00+05:30',999,999,999,999,650]];}
+  const snapshot=buildHistoricalSnapshot(dataset,t);
+  assert.equal(snapshot.evaluation_mode,'CANDLE_ESTIMATE');assert.equal(snapshot.affordable_contracts.length,0);
+  assert.equal(snapshot.estimated_candidate_contracts.length,2);
+  const cand=snapshot.estimated_candidate_contracts.find(c=>c.option_type==='CE');
+  assert.equal(cand.historical_close,20);assert.equal(cand.observed_volume,650);
+  assert.equal('bid' in cand,false);assert.equal('ask' in cand,false);
+  dataset.contracts[0].minute_bars[0][1]=888;
+  assert.deepEqual(buildHistoricalSnapshot(dataset,t),snapshot);
+  const judge={verdict:'NO_TRADE',research_direction:'BUY CE',contract_symbol:cand.symbol,recommended_strike:cand.strike,entry_price:20,stop_loss:16,target:25,confidence:7,reasoning:'mock research only'};
+  const d=decisionFromJudge(snapshot,judge,'baseline',30);
+  assert.equal(d.actual_verdict,'NO_TRADE');assert.equal(d.verdict,'BUY CE');assert.equal(d.research_direction,'BUY CE');
+  assert.equal(decisionFromJudge(snapshot,{...judge,entry_price:999},'baseline',30).verdict,'NO_TRADE');
+});
+
+test('estimated research phase only starts baseline February and blocks early comparison, stale quota and incomplete calendar; mocked provider',async()=>{
+  const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
+  const {runGeminiResearch}=await import('./backtesting_lab.mjs');
+  const {expectedSessionDates}=await import('../frontend/src/backtesting/engine.js');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'estimated-runner-test-'));
+  const keyFile=path.join(dir,'mock-key'),checkpointFile=path.join(dir,'checkpoint.json'),outputFile=path.join(dir,'result.json');
+  fs.writeFileSync(keyFile,'TEST_ONLY_FAKE_KEY_12345678901234567890',{mode:0o600});
+  const dates=expectedSessionDates();
+  const spots=dates.flatMap(date=>Array.from({length:75},(_,i)=>{const min=560+i*5,t=String(Math.floor(min/60)).padStart(2,'0')+':'+String(min%60).padStart(2,'0')+':00';return{timestamp:date+'T'+t+'+05:30',open:25000,high:25001,low:24999,close:25000};}));
+  const symbol='NIFTY28APR2625000CE';
+  const contracts=[{symbol,expiry:'2026-04-30',strike:25000,option_type:'CE',lot_size:65,bars:dates.map(date=>({timestamp:date+'T09:20:00+05:30',open:20,high:21,low:19,close:20,volume:650})),minute_bars:dates.map(date=>[date+'T09:22:00+05:30',20,24,19,23,650])}];
+  const raw={schema_version:1,provenance:'historical_exact_options',source:'TEST HARNESS ONLY — synthetic mocked provider observations, not real results',evaluation_mode:'CANDLE_ESTIMATE',minute_volume_unit:'contracts_quantity',spot:spots,contracts,decisions:[]};
+  let now=outside.getTime(),calls=[];
+  const fetchImpl=async(url,request)=>{
+    const body=JSON.parse(request.body),system=body.systemInstruction.parts[0].text,payload=JSON.parse(body.contents[0].parts[0].text);
+    const judge=url.includes(models.judge),snap=judge?payload.snapshot:payload;
+    calls.push({judge,t:snap.timestamp,hasCandidateAdvisory:system.includes('Predeclared lab-only candidate advisory'),estimate:snap.evaluation_mode});
+    const answer=judge?{verdict:'NO_TRADE',research_direction:'BUY CE',contract_symbol:symbol,recommended_strike:25000,entry_price:20,stop_loss:16,target:23,confidence:7,reasoning:'estimated mock'}:{confidence:7,strike:25000,thesis:'mocked role',arguments:['test only']};
+    return{ok:true,json:async()=>({candidates:[{content:{parts:[{text:JSON.stringify(answer)}]}}]})};
+  };
+  const c=(phase,variants)=>({...config(new Date(now)),research_phase:phase,discovery_reviewed:phase==='COMPARE_HOLDOUT',decision_latency_seconds:30,variants,max_total_requests:3,remaining_by_model:{[models.bull]:100,[models.judge]:100},reserve_by_model:{[models.bull]:1,[models.judge]:1}});
+  const baseline=[{id:'baseline',judge_advice:''}],candidate=[...baseline,{id:'candidate',judge_advice:'Review support risk.'}];
+  const opts={keyFile,checkpointFile,outputFile,fetchImpl,clock:()=>new Date(now),sleep:async(ms)=>{now+=ms;}};
+  try{
+    await assert.rejects(runGeminiResearch(raw,c('COMPARE_HOLDOUT',candidate),opts),/Complete baseline-only February/);assert.equal(calls.length,0);
+    await assert.rejects(runGeminiResearch(raw,c('DISCOVERY',candidate),opts),/Discovery requires baseline only/);assert.equal(calls.length,0);
+    await assert.rejects(runGeminiResearch({...raw,spot:spots.slice(1)},c('DISCOVERY',baseline),opts),/complete target spot calendar/);assert.equal(calls.length,0);
+    const first=c('DISCOVERY',baseline),paused=await runGeminiResearch(raw,first,opts);
+    assert.equal(paused.status,'PAUSED_QUOTA');assert.equal(paused.phase,'DISCOVERY');assert.equal(calls.length,3);
+    assert.ok(calls.every(x=>x.t.startsWith('2026-02')&&x.estimate==='CANDLE_ESTIMATE'&&!x.hasCandidateAdvisory));
+    const saved=JSON.parse(fs.readFileSync(checkpointFile,'utf8'));assert.equal(saved.decisions[0].actual_verdict,'NO_TRADE');assert.equal(saved.discovery_complete,false);
+    await assert.rejects(runGeminiResearch(raw,first,opts),/fresh provider quota measurement/);assert.equal(calls.length,3);
+    now+=1000;
+    await assert.rejects(runGeminiResearch(raw,c('COMPARE_HOLDOUT',candidate),opts),/Complete baseline-only February/);assert.equal(calls.length,3);
+    // Simulate a locally checkpointed completed synthetic baseline without
+    // thousands of fake provider calls. The runner must recompute discovery,
+    // not trust these flags alone, before the first March request.
+    const crypto=await import('node:crypto');
+    const writeState=(value)=>{const {integrity,...body}=value;value.integrity=crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex');fs.writeFileSync(checkpointFile,JSON.stringify(value));};
+    saved.discovery_complete=true;saved.discovery_eligible=true;writeState(saved);
+    await assert.rejects(runGeminiResearch(raw,c('COMPARE_HOLDOUT',candidate),opts),/February discovery evidence is incomplete/);assert.equal(calls.length,3);
+    const feb=spots.filter(b=>b.timestamp.startsWith('2026-02')&&b.timestamp.slice(11,16)<'15:10');
+    saved.decisions=feb.map((b,i)=>({timestamp:b.timestamp,available_at:b.timestamp.replace(':00+05:30',':30+05:30'),variant_id:'baseline',verdict:i===0?'BUY CE':'NO_TRADE',actual_verdict:'NO_TRADE',research_direction:i===0?'BUY CE':'NO_TRADE',...(i===0?{contract:symbol,stop_loss:16,target:23}:{}),confidence:7,reasoning:'test-only completed baseline'}));
+    writeState(saved);
+    now+=1000;
+    const march=await runGeminiResearch(raw,c('COMPARE_HOLDOUT',candidate),opts);
+    assert.equal(march.status,'PAUSED_QUOTA');assert.equal(calls.length,6);
+    assert.ok(calls.slice(3).every(x=>x.t.startsWith('2026-03')));
+    const frozen=JSON.parse(fs.readFileSync(checkpointFile,'utf8'));assert.deepEqual(frozen.frozen_variants,candidate);
+    now+=1000;
+    await assert.rejects(runGeminiResearch(raw,c('COMPARE_HOLDOUT',[...baseline,{id:'candidate',judge_advice:'Different after March started.'}]),opts),/Candidate variants frozen/);assert.equal(calls.length,6);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});

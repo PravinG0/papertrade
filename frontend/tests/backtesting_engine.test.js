@@ -173,3 +173,76 @@ test('known insufficient quantity remains an objective rejection, not missing ob
   const d=internalQuarterFixture();d.contracts[0].bars[1].ask_qty=1;const m=run(d).stages.discovery.variants.baseline.metrics;
   assert.equal(m.evaluation_mode,'QUOTE_BASED');assert.equal(m.unresolved,0);assert.equal(m.rejected,1);assert.equal(m.missing_required_quote_events,0);assert.equal(m.trades,1);
 });
+
+function candleFixture(){
+  const d=clone();d.evaluation_mode='CANDLE_ESTIMATE';d.minute_volume_unit='contracts_quantity';
+  d.decision_provenance={variants:[{id:'baseline',judge_advice:''},{id:'candidate_a',judge_advice:'Test-only alternative'}]};
+  d.decisions=d.decisions.filter(x=>x.timestamp.startsWith('2026-12-30')||x.variant_id==='baseline');
+  for(const x of d.decisions){if(x.timestamp.includes('09:20')){Object.assign(x,{verdict:'BUY CE',contract:d.contracts[0].symbol,stop_loss:15,target:23,available_at:x.timestamp.replace('09:20:00','09:20:30'),research_direction:'BUY CE',actual_verdict:'NO_TRADE'});}else{x.research_direction='NO_TRADE';}}
+  d.contracts[0].minute_bars=['2026-12-28','2026-12-29','2026-12-30','2026-12-31'].flatMap(day=>[
+    [day+'T09:21:00+05:30',1,1,1,1,1000], // overlaps publication: forbidden entry
+    [day+'T09:22:00+05:30',20,21,19,20,1000],
+    [day+'T09:23:00+05:30',20,24,19,23,1000],
+  ]);
+  return d;
+}
+test('candle estimate uses full next minute, separate hypothetical counts and frozen stage protocol',()=>{
+  const d=candleFixture(),r=runLab(d);
+  assert.equal(r.evaluation_mode,'CANDLE_ESTIMATED');
+  assert.deepEqual(Object.keys(r.stages.discovery.variants),['baseline']);assert.deepEqual(Object.keys(r.stages.comparison.variants),['baseline','candidate_a']);
+  assert.equal(r.selected_variant,'baseline');assert.equal(r.stages.holdout.status,'COMPLETED');
+  const trade=first(r);assert.equal(trade.entry_at,day+'T09:21:00+05:30');assert.equal(trade.entry_price,20.20);
+  assert.equal(trade.exit_at,day+'T09:23:00+05:30');assert.equal(trade.exit_price,22.75);assert.equal(trade.exit_reason,'TARGET');
+  assert.equal(trade.fees,estimateCharges(20.2*65,22.75*65));assert.equal(trade.estimated,true);assert.equal(trade.entry_quote,undefined);
+  assert.equal(training(r).metrics.executable_buy_ce,0);assert.equal(training(r).metrics.hypothetical_buy_ce,2);
+  assert.ok(training(r).metrics.complete);assert.equal(training(r).metrics.minute_observations,6);
+  const before=runLab(d,{through:'comparison'});assert.equal(before.stages.holdout.status,'NOT_RUN');assert.equal(before.selected_variant,r.selected_variant);
+});
+test('candle estimate stop first, adverse gap, missing/zero/insufficient minute and no lookahead',()=>{
+  let d=candleFixture(),row=d.contracts[0].minute_bars[2];row[1]=13;row[2]=24;row[3]=12;row[4]=20;
+  let r=runLab(d);assert.equal(first(r).exit_reason,'STOP');assert.equal(first(r).exit_price,12.85);assert.ok(first(r).net_pnl<0);
+  for(const volume of [0,64]){d=candleFixture();d.contracts[0].minute_bars[1][5]=volume;r=runLab(d);assert.ok(training(r).metrics.unresolved>0);assert.equal(r.selected_variant,null);}
+  d=candleFixture();d.contracts[0].minute_bars.splice(1,1);r=runLab(d);assert.equal(training(r).trades.length,1);assert.ok(training(r).events.some(e=>e.status==='UNRESOLVED'&&e.reason.includes('entry minute')));assert.equal(r.selected_variant,null);
+  d=candleFixture();d.contracts[0].minute_bars[2][5]=0;r=runLab(d);assert.equal(training(r).trades.length,0);assert.equal(training(r).metrics.complete,false);
+});
+test('candle estimate rejects bad minute convention, expiry, invalid stages, and resumes deterministically',()=>{
+  let d=candleFixture();delete d.minute_volume_unit;assert.throws(()=>validateDataset(d),/volume_unit/);
+  d=candleFixture();d.contracts[0].lot_size=75;assert.throws(()=>validateDataset(d),/lot of 65/);
+  d=candleFixture();d.contracts[0].expiry='2026-12-30';d.contracts[0].bars=d.contracts[0].bars.filter(b=>b.timestamp<'2026-12-31');assert.throws(()=>validateDataset(d),/minute after exact contract expiry/);
+  d=candleFixture();d.decisions.splice(1,0,{...d.decisions[0],variant_id:'candidate_a'});assert.throws(()=>validateDataset(d),/baseline decisions only/);
+  d=candleFixture();for(const x of d.decisions.filter(x=>x.timestamp.startsWith('2026-12-31')))x.variant_id='candidate_a';assert.throws(()=>runLab(d),/frozen selected variant/);
+  d=candleFixture();let cp;assert.throws(()=>runLab(d,{onProgress:p=>{cp=p.checkpoint;throw Error('pause')}}),/pause/);assert.deepEqual(runLab(d,{checkpoint:cp}),runLab(d));
+});
+
+test('candle data-only import previews coverage; replay requires decisions; cutoff uses actual minute',()=>{
+  let d=candleFixture();d.decisions=[];delete d.decision_provenance;
+  assert.equal(validateDataset(d).evaluation_mode,'CANDLE_ESTIMATE');assert.throws(()=>runLab(d),/No recorded decisions/);
+  d=candleFixture();const bars=d.contracts[0].minute_bars;
+  bars[2][2]=22;bars[2][4]=21;
+  const start=Date.parse(day+'T09:24:00+05:30'),end=Date.parse(day+'T15:15:00+05:30'),fill=[];
+  for(let ms=start;ms<=end;ms+=60000)fill.push([new Date(ms+19800000).toISOString().slice(0,19)+'+05:30',21,22,20,21,1000]);
+  bars.splice(3,0,...fill);let r=runLab(d);assert.equal(first(r).exit_reason,'TIME');assert.equal(first(r).exit_at,day+'T15:15:00+05:30');assert.equal(first(r).exit_price,20.75);
+  d.contracts[0].minute_bars=d.contracts[0].minute_bars.filter(x=>x[0]!==day+'T15:15:00+05:30');r=runLab(d);assert.equal(training(r).trades.length,0);assert.equal(training(r).metrics.unresolved,1);
+});
+
+test('candle estimate discovery-only baseline supports review before candidate declaration and cannot resume into later stage',()=>{
+  const d=candleFixture();d.decision_provenance.variants=[d.decision_provenance.variants[0]];
+  d.decisions=d.decisions.filter(x=>x.timestamp.startsWith('2026-12-28')||x.timestamp.startsWith('2026-12-29'));
+  let cp;const r=runLab(d,{through:'discovery',onProgress:p=>cp=p.checkpoint});
+  assert.equal(r.selected_variant,null);assert.ok(training(r).metrics.complete);assert.equal(r.stages.comparison.status,'NOT_RUN');assert.deepEqual(r.stages.comparison.variants,{});assert.equal(r.stages.holdout.status,'NOT_RUN');
+  assert.deepEqual(runLab(d,{through:'discovery',checkpoint:cp}),r);assert.throws(()=>runLab(d,{through:'comparison'}),/predeclared baseline and candidate/);
+  assert.throws(()=>runLab(clone(),{through:'discovery'}),/requires candle estimate/);
+  const next=candleFixture();assert.throws(()=>runLab(next,{through:'discovery'}),/exactly one baseline/);
+  assert.throws(()=>runLab(next,{through:'comparison',checkpoint:cp}),/does not match/);
+});
+
+
+test('minute evidence counts contract-session union, missing edges/whole days and distinct zero/sublot quantities',()=>{
+  const d=candleFixture();
+  d.contracts[0].minute_bars=d.contracts[0].minute_bars.filter(r=>r[0]!==day+'T09:22:00+05:30'&&!r[0].startsWith('2026-12-29'));
+  d.contracts[0].minute_bars[0][5]=0;d.contracts[0].minute_bars[1][5]=1;
+  const m=runLab(d).stages.discovery.quote_evidence;
+  assert.equal(m.contract_sessions,2);assert.equal(m.expected_minute_observations,750);assert.equal(m.minute_observations,2);
+  assert.equal(m.missing_minute_observations,748);assert.equal(m.minute_internal_gap_count,1);assert.equal(m.minute_edge_or_whole_session_gap_count,747);
+  assert.equal(m.minute_coverage_pct,2/750);assert.equal(m.zero_volume_minute_count,1);assert.equal(m.sublot_volume_minute_count,1);assert.equal(m.usable_volume_minute_count,0);
+});

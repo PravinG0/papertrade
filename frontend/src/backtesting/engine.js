@@ -1,9 +1,10 @@
+import {parseMinuteBars, simulateCandleVariant, candleEvidence} from './candleEstimate.js';
 /**
  * Isolated historical research engine. No live app, database, network or provider imports.
  * All timestamps are 5-minute candle CLOSE times in explicit IST (+05:30).
  * Quotes are observed at that timestamp, not inferred from OHLC. One long option lot only.
  */
-export const ENGINE_VERSION = '1.1.0';
+export const ENGINE_VERSION = '1.2.0';
 // NSE F&O normal calendar for the agreed period, including the Union Budget
 // Sunday session on 1 February 2026 (NSE/FAOP/72352).
 export const LAB_PERIOD = Object.freeze({start:'2026-02-01',end:'2026-04-30',label:'February–April 2026',stage_months:Object.freeze({discovery:'2026-02',comparison:'2026-03',holdout:'2026-04'}),special_sessions:Object.freeze(['2026-02-01']),holidays:Object.freeze(['2026-03-03','2026-03-26','2026-03-31','2026-04-03','2026-04-14']),calendar_version:'nse-fo-feb-apr-2026-FAOP72352'});
@@ -74,7 +75,7 @@ function parseBars(rows,label,{quote=false,expiry,targetPeriod=false}={}){
     return out;
   });
 }
-function safeDecisionProvenance(raw, fixture=false){
+function safeDecisionProvenance(raw, fixture=false, candle=false){
   if(raw==null)return {source:fixture?'synthetic_fixture_test_only':'user_imported_recorded_decisions',authenticity:'unverified_import'};
   assert(raw&&typeof raw==='object'&&!Array.isArray(raw),'decision_provenance must be an object');
   const source=raw.source??'user_imported_recorded_decisions';
@@ -99,7 +100,7 @@ function safeDecisionProvenance(raw, fixture=false){
     });
   }
   if(raw.selection_frozen_before_holdout!=null){assert(typeof raw.selection_frozen_before_holdout==='boolean','Invalid frozen selection marker');clean.selection_frozen_before_holdout=raw.selection_frozen_before_holdout;}
-  if(source==='isolated_gemini_historical_research')assert(clean.runner&&clean.prompt_fingerprint&&Object.keys(clean.models||{}).length===3&&clean.latency_assumption_seconds&&clean.variants?.length>=2&&typeof clean.selection_frozen_before_holdout==='boolean','Incomplete isolated Gemini decision provenance');
+  if(source==='isolated_gemini_historical_research')assert(clean.runner&&clean.prompt_fingerprint&&Object.keys(clean.models||{}).length===3&&clean.latency_assumption_seconds&&clean.variants?.length>=(candle?1:2)&&typeof clean.selection_frozen_before_holdout==='boolean','Incomplete isolated Gemini decision provenance');
   return clean;
 }
 /** Validate and normalize explicitly supplied data; throws useful errors, never fetches data. */
@@ -110,10 +111,13 @@ export function validateDataset(raw,{allowFixture=false}={}){
   assert(typeof raw.source==='string'&&raw.source.trim().length>0&&raw.source.length<=500,'Required source (nonempty, max 500 chars)');
   assert(Array.isArray(raw.spot)&&raw.spot.length<=LIMITS.spot,'NIFTY spot input exceeds 10,000 bars or is missing');
   const real=raw.provenance==='historical_exact_options';
+  const candle=raw.evaluation_mode==='CANDLE_ESTIMATE';
+  assert(raw.evaluation_mode==null||candle||raw.evaluation_mode==='QUOTE_BASED','Invalid evaluation_mode');
+  if(candle)assert(raw.minute_volume_unit==='contracts_quantity','Candle estimate requires declared minute_volume_unit contracts_quantity');
   const spot=parseBars(raw.spot,'spot',{targetPeriod:real});
   partitionDates({provenance:raw.provenance,spot});
   assert(Array.isArray(raw.contracts)&&raw.contracts.length>0&&raw.contracts.length<=LIMITS.contracts,'Exact option contracts required (max 2,500)');
-  const bySymbol=new Map(); let optionBarCount=0;
+  const bySymbol=new Map(); let optionBarCount=0, minuteCount=0;
   const contracts=raw.contracts.map((c,i)=>{
     const label=`contracts[${i}]`; assert(c&&typeof c==='object',`${label}: invalid contract`);
     const {symbol,strike,option_type,lot_size}=c; const expiry=parseDate(c.expiry,label);
@@ -121,7 +125,13 @@ export function validateDataset(raw,{allowFixture=false}={}){
     assert(['CE','PE'].includes(option_type)&&symbol.endsWith(option_type)&&pos(strike)&&int(lot_size)&&lot_size<=5000,`${label}: strike, option type and actual lot size required`);
     assert(!bySymbol.has(symbol),`${label}: duplicate contract symbol`);
     assert(Array.isArray(c.bars),`${label}: missing bars`); optionBarCount+=c.bars.length; assert(optionBarCount<=LIMITS.optionBars,'Option input exceeds 120,000 bars');
-    const bars=parseBars(c.bars,label+'.bars',{quote:true,expiry,targetPeriod:real}); const out={symbol,expiry,strike,option_type,lot_size,bars}; bySymbol.set(symbol,out);return out;
+    const bars=parseBars(c.bars,label+'.bars',{quote:true,expiry,targetPeriod:real}); const out={symbol,expiry,strike,option_type,lot_size,bars}; if(candle){
+      assert(lot_size===65, label+': candle estimate requires actual historical NIFTY lot of 65');
+      const minute_bars=c.minute_bars??[];assert(Array.isArray(minute_bars),label+': invalid minute_bars');minuteCount+=minute_bars.length;
+      assert(minuteCount<=1500000,'Minute input exceeds 1,500,000 rows');
+      out.minute_bars=parseMinuteBars(minute_bars,label,expiry,real,isExpectedSessionDate,parseTime,canonicalTime);
+    }
+    bySymbol.set(symbol,out);return out;
   });
   const spotTimes=new Set(spot.map(b=>b.timestamp)); let lastDecision=-Infinity; const unique=new Set(); const variants=new Set();
   const rawDecisions=raw.decisions??[]; assert(Array.isArray(rawDecisions)&&rawDecisions.length<=LIMITS.decisions,'Decision input exceeds 50,000 rows or is invalid');
@@ -137,6 +147,7 @@ export function validateDataset(raw,{allowFixture=false}={}){
     const id=`${d.variant_id}|${timestamp}`;assert(!unique.has(id),`${label}: duplicate variant decision at timestamp`);unique.add(id);
     assert(['BUY CE','BUY PE','NO_TRADE'].includes(d.verdict),`${label}: invalid verdict`);
     const out={timestamp,variant_id:d.variant_id,verdict:d.verdict,available_at:canonicalTime(available)};
+    if(candle){assert(d.actual_verdict==null||d.actual_verdict==='NO_TRADE',label+': actual executable verdict must be NO_TRADE for candle estimate');out.actual_verdict='NO_TRADE';}
     if(d.research_direction!=null){assert(['BUY CE','BUY PE','NO_TRADE'].includes(d.research_direction),`${label}: invalid research_direction`);out.research_direction=d.research_direction;}
     if(d.verdict!=='NO_TRADE'){
       const c=bySymbol.get(d.contract);assert(c&&c.option_type===d.verdict.slice(-2),`${label}: exact matching option contract required`);
@@ -148,7 +159,17 @@ export function validateDataset(raw,{allowFixture=false}={}){
     if(d.reasoning!=null){assert(typeof d.reasoning==='string'&&d.reasoning.length<=2000,`${label}: max 2,000 reasoning characters`);out.reasoning=d.reasoning;}
     return out;
   });
-  return {schema_version:1,provenance:raw.provenance,source:raw.source.trim(),decision_provenance:safeDecisionProvenance(raw.decision_provenance,raw.provenance==='synthetic_fixture'),spot,contracts,decisions};
+  if(candle&&decisions.length){
+    const parts=partitionDates({provenance:raw.provenance,spot});
+    const discovery=new Set(parts.discovery),holdout=new Set(parts.holdout);
+    const declared=raw.decision_provenance?.variants?.map(v=>v.id)??[];
+    assert(declared.includes('baseline'),'Candle estimates require predeclared baseline variant');
+    if(declared.length===1)assert(decisions.every(d=>discovery.has(dateOf(d.timestamp))),'Baseline-only discovery cannot contain March or April decisions');
+    assert(decisions.every(d=>declared.includes(d.variant_id)),'Undeclared candle estimate variant');
+    assert(decisions.every(d=>!discovery.has(dateOf(d.timestamp))||d.variant_id==='baseline'),'February accepts baseline decisions only');
+    assert(new Set(decisions.filter(d=>holdout.has(dateOf(d.timestamp))).map(d=>d.variant_id)).size<=1,'April accepts one frozen variant only');
+  }
+  return {schema_version:1,...(candle?{evaluation_mode:'CANDLE_ESTIMATE',minute_volume_unit:'contracts_quantity'}:{}),provenance:raw.provenance,source:raw.source.trim(),decision_provenance:safeDecisionProvenance(raw.decision_provenance,raw.provenance==='synthetic_fixture',candle),spot,contracts,decisions};
 }
 /** Partition by complete date, independent of any verdict or price outcome. */
 export function partitionDates(raw){
@@ -165,7 +186,18 @@ export function partitionDates(raw){
 }
 // Stable content fingerprint for resume identity, not an authenticity attestation.
 function stringify(v){if(v===null||typeof v!=='object')return JSON.stringify(v);if(Array.isArray(v))return '['+v.map(stringify).join(',')+']';return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stringify(v[k])).join(',')+'}';}
-function fingerprint(v){const s=stringify(v);let a=2166136261,b=0x9e3779b9;for(let i=0;i<s.length;i++){const n=s.charCodeAt(i);a=Math.imul(a^n,16777619);b=Math.imul(b^n,2246822519);}return (a>>>0).toString(16).padStart(8,'0')+(b>>>0).toString(16).padStart(8,'0');}
+function fingerprint(v){
+  // Stream the exact canonical serialization into the existing hash rather
+  // than building a second 60–100 MiB string for a large minute dataset.
+  let a=2166136261,b=0x9e3779b9;
+  const add=s=>{for(let i=0;i<s.length;i++){const n=s.charCodeAt(i);a=Math.imul(a^n,16777619);b=Math.imul(b^n,2246822519);}};
+  function walk(x){
+    if(x===null||typeof x!=='object'){add(JSON.stringify(x));return;}
+    if(Array.isArray(x)){add('[');for(let i=0;i<x.length;i++){if(i)add(',');walk(x[i]);}add(']');return;}
+    add('{');const keys=Object.keys(x).sort();for(let i=0;i<keys.length;i++){if(i)add(',');const k=keys[i];add(JSON.stringify(k));add(':');walk(x[k]);}add('}');
+  }
+  walk(v);return (a>>>0).toString(16).padStart(8,'0')+(b>>>0).toString(16).padStart(8,'0');
+}
 export function estimateCharges(buy,sell){
   const brokerage=40,stt=round(sell*0.0015),exchange=round((buy+sell)*0.0003553),sebi=round((buy+sell)*0.000001),stamp=round(buy*0.00003),gst=round((brokerage+exchange+sebi)*0.18);
   return round(brokerage+stt+exchange+sebi+stamp+gst);
@@ -205,6 +237,7 @@ export function stageCoverage(dataset,dates,stage){
 }
 /** Quote coverage counts actual supplied option observation rows, not a fabricated chain grid. */
 export function stageQuoteEvidence(dataset,dates){
+  if(dataset.evaluation_mode==='CANDLE_ESTIMATE')return candleEvidence(dataset,dates);
   const dateSet=new Set(dates);let option_observations=0,observed_quote_size_count=0;
   for(const contract of dataset.contracts)for(const bar of contract.bars)if(dateSet.has(dateOf(bar.timestamp))){option_observations++;if(hasQuoteSize(bar))observed_quote_size_count++;}
   const missing_quote_size_count=option_observations-observed_quote_size_count;
@@ -221,6 +254,7 @@ function summarizeSignals(spot,decisions){
 }
 function simulateVariant(dataset,dates,variant,stage){
   const coverage=stageCoverage(dataset,dates,stage),quoteEvidence=stageQuoteEvidence(dataset,dates);
+  if(dataset.evaluation_mode==='CANDLE_ESTIMATE')return simulateCandleVariant(dataset,dates,variant,coverage,quoteEvidence,LAB_CONFIG,estimateCharges,summarizeSignals);
   const dateSet=new Set(dates), decisions=new Map(dataset.decisions.filter(d=>d.variant_id===variant&&dateSet.has(dateOf(d.timestamp))).map(d=>[d.timestamp,d]));
   const contracts=new Map(dataset.contracts.map(c=>[c.symbol,{...c,barMap:new Map(c.bars.map(b=>[b.timestamp,b]))}]));
   const spot=dataset.spot.filter(b=>dateSet.has(dateOf(b.timestamp))),signals=summarizeSignals(spot,decisions);
@@ -286,18 +320,29 @@ function simulateVariant(dataset,dates,variant,stage){
   const evaluation_mode=missingQuoteEvidence>0?'OBSERVED_SUBSET':quoteEvidence.evaluation_mode;
   return {metrics:{initial_capital:LAB_CONFIG.initial_capital,ending_capital:equity,trades:trades.length,net_pnl:round(equity-LAB_CONFIG.initial_capital),fees:round(fees),win_rate:trades.length?wins.length/trades.length:null,profit_factor:grossLoss?grossWins/grossLoss:null,expectancy:trades.length?round((equity-LAB_CONFIG.initial_capital)/trades.length):null,max_drawdown:round(drawdown),unresolved,rejected,...signals,...coverage,...quoteEvidence,evaluation_mode,missing_required_quote_events:missingQuoteEvidence,complete:!blocked&&unresolved===0&&evaluation_mode==='QUOTE_BASED'&&(dataset.provenance==='synthetic_fixture'||coverage.coverage_complete)},trades,events,events_truncated:events.length>=500};
 }
-function eligibleResult(r){return r?.metrics?.complete&&r.metrics.evaluation_mode==='QUOTE_BASED'&&r.metrics.trades>0&&r.metrics.missing_decisions===0;}
+function eligibleResult(r){return r?.metrics?.complete&&['QUOTE_BASED','CANDLE_ESTIMATED'].includes(r.metrics.evaluation_mode)&&r.metrics.trades>0&&r.metrics.missing_decisions===0;}
 /** Freeze selection from discovery/comparison only. Never read holdout outcomes. */
 export function selectCandidate(discovery,comparison){
-  return Object.keys(discovery).filter(k=>eligibleResult(discovery[k])&&eligibleResult(comparison[k])).sort((a,b)=>comparison[b].metrics.net_pnl-comparison[a].metrics.net_pnl||comparison[a].metrics.max_drawdown-comparison[b].metrics.max_drawdown||a.localeCompare(b))[0]??null;
+  const estimate=discovery.baseline?.metrics?.evaluation_mode==='CANDLE_ESTIMATED';
+  if(estimate&&(!eligibleResult(discovery.baseline)||!eligibleResult(comparison.baseline)))return null;
+  return Object.keys(estimate?comparison:discovery).filter(k=>eligibleResult(estimate?discovery.baseline:discovery[k])&&eligibleResult(comparison[k])&&comparison[k].metrics.evaluation_mode===(estimate?'CANDLE_ESTIMATED':'QUOTE_BASED')).sort((a,b)=>comparison[b].metrics.net_pnl-comparison[a].metrics.net_pnl||comparison[a].metrics.max_drawdown-comparison[b].metrics.max_drawdown||a.localeCompare(b))[0]??null;
 }
 /** Replay a versioned dataset in independent research stages. `through:'comparison'` never runs holdout. */
 export function runLab(raw,{checkpoint=null,onProgress,through='holdout',allowFixture=false}={}){
-  assert(['comparison','holdout'].includes(through),'Invalid run stage');const dataset=validateDataset(raw,{allowFixture});assert(dataset.decisions.length>0,'No recorded decisions. Import genuine point-in-time decisions generated by the isolated runner; no model called by browser.');
+  assert(['discovery','comparison','holdout'].includes(through),'Invalid run stage');const dataset=validateDataset(raw,{allowFixture});
+  assert(dataset.decisions.length>0,'No recorded decisions. Import genuine point-in-time decisions generated by the isolated runner; no model called by browser.');
+  if(through==='discovery')assert(dataset.evaluation_mode==='CANDLE_ESTIMATE','Discovery-only mode requires candle estimate');
+  if(dataset.evaluation_mode==='CANDLE_ESTIMATE'){
+    const declared=dataset.decision_provenance.variants??[];
+    if(through==='discovery')assert(declared.length===1&&declared[0].id==='baseline','Discovery-only requires exactly one baseline');
+    else assert(declared.length>=2,'Comparison requires predeclared baseline and candidate variants');
+  }
   const parts=partitionDates(dataset),coverage={discovery:stageCoverage(dataset,parts.discovery,'discovery'),comparison:stageCoverage(dataset,parts.comparison,'comparison'),holdout:stageCoverage(dataset,parts.holdout,'holdout')},quoteEvidence={discovery:stageQuoteEvidence(dataset,parts.discovery),comparison:stageQuoteEvidence(dataset,parts.comparison),holdout:stageQuoteEvidence(dataset,parts.holdout)},trainingDates=new Set([...parts.discovery,...parts.comparison]);
-  const ids=[...new Set(dataset.decisions.filter(d=>trainingDates.has(dateOf(d.timestamp))).map(d=>d.variant_id))].sort();assert(ids.length>0,'No pre-holdout variant decisions');
+  const candle=dataset.evaluation_mode==='CANDLE_ESTIMATE';
+  const ids=(candle?dataset.decision_provenance.variants.map(v=>v.id):[...new Set(dataset.decisions.filter(d=>trainingDates.has(dateOf(d.timestamp))).map(d=>d.variant_id))]).sort();assert(ids.length>0,'No pre-holdout variant decisions');
   const dataset_fingerprint=fingerprint(dataset),config_signature=fingerprint({config:LAB_CONFIG,through});
-  const tasks=[...ids.map(id=>({stage:'discovery',id})),...ids.map(id=>({stage:'comparison',id}))];
+  const discoveryIds=candle?['baseline']:ids;
+  const tasks=[...discoveryIds.map(id=>({stage:'discovery',id})),...(through==='discovery'?[]:ids.map(id=>({stage:'comparison',id})))];
   let results={},completed=0;
   if(checkpoint){
     assert(checkpoint.schema_version===1&&checkpoint.engine_version===ENGINE_VERSION&&checkpoint.dataset_fingerprint===dataset_fingerprint&&checkpoint.config_signature===config_signature,'Checkpoint does not match exact dataset, run mode and configuration');
@@ -320,16 +365,21 @@ export function runLab(raw,{checkpoint=null,onProgress,through='holdout',allowFi
     }
     results[key]=simulateVariant(dataset,parts[stage],id,stage);completed=j+1;progress();
   }
-  const stageMap=stage=>Object.fromEntries(ids.map(id=>[id,results[`${stage}:${id}`]]));
-  const discovery=stageMap('discovery'),comparison=stageMap('comparison');const selected_variant=selectCandidate(discovery,comparison);
-  let holdout={dates:parts.holdout,coverage:coverage.holdout,quote_evidence:quoteEvidence.holdout,evaluation_mode:quoteEvidence.holdout.evaluation_mode,selected_variant,metrics:null,trades:[],events:[],status:through==='comparison'?'NOT_RUN':!selected_variant?'BLOCKED_NO_COMPARABLE_CANDIDATE':'PENDING'};
+  const stageMap=stage=>Object.fromEntries((stage==='discovery'?discoveryIds:through==='discovery'?[]:ids).map(id=>[id,results[`${stage}:${id}`]]));
+  const discovery=stageMap('discovery'),comparison=stageMap('comparison');const selected_variant=through==='discovery'?null:selectCandidate(discovery,comparison);
+  let holdout={dates:parts.holdout,coverage:coverage.holdout,quote_evidence:quoteEvidence.holdout,evaluation_mode:quoteEvidence.holdout.evaluation_mode,selected_variant,metrics:null,trades:[],events:[],status:through!=='holdout'?'NOT_RUN':!selected_variant?'BLOCKED_NO_COMPARABLE_CANDIDATE':'PENDING'};
   if(through==='holdout'){
-    if(selected_variant){const run=simulateVariant(dataset,parts.holdout,selected_variant,'holdout');holdout={...holdout,...run,evaluation_mode:run.metrics.evaluation_mode,status:run.metrics.complete&&run.metrics.missing_decisions===0?'COMPLETED':'INCOMPLETE'};}
+    if(selected_variant){if(candle)assert(dataset.decisions.filter(d=>parts.holdout.includes(dateOf(d.timestamp))).every(d=>d.variant_id===selected_variant),'April decisions do not match frozen selected variant');const run=simulateVariant(dataset,parts.holdout,selected_variant,'holdout');holdout={...holdout,...run,evaluation_mode:run.metrics.evaluation_mode,status:run.metrics.complete&&run.metrics.missing_decisions===0?'COMPLETED':'INCOMPLETE'};}
     if(completed>tasks.length){assert(stringify(results.holdout)===stringify(holdout),'Checkpoint holdout result does not match deterministic dataset replay');results.holdout=holdout;}
     else {results.holdout=holdout;completed=total;progress();}
   }
   const stageMode=(stage,variants)=>Object.values(variants).some(r=>r.metrics.evaluation_mode==='OBSERVED_SUBSET')?'OBSERVED_SUBSET':quoteEvidence[stage].evaluation_mode;
   const dMode=stageMode('discovery',discovery),cMode=stageMode('comparison',comparison),modes=[dMode,cMode,holdout.evaluation_mode];
-  const evaluation_mode=modes.every(m=>m==='SIGNAL_ONLY')?'SIGNAL_ONLY':modes.every(m=>m==='QUOTE_BASED')?'QUOTE_BASED':'OBSERVED_SUBSET';
-  return {schema_version:1,engine_version:ENGINE_VERSION,evaluation_mode,provenance:dataset.provenance,source:dataset.source,decision_provenance:dataset.decision_provenance,dataset_fingerprint,config:{...LAB_CONFIG},stages:{discovery:{dates:parts.discovery,coverage:coverage.discovery,quote_evidence:quoteEvidence.discovery,evaluation_mode:dMode,variants:discovery},comparison:{dates:parts.comparison,coverage:coverage.comparison,quote_evidence:quoteEvidence.comparison,evaluation_mode:cMode,variants:comparison},holdout},selected_variant,checkpoint:snapshot(),limitations:[...LIMITATIONS]};
+  const evaluation_mode=candle?'CANDLE_ESTIMATED':modes.every(m=>m==='SIGNAL_ONLY')?'SIGNAL_ONLY':modes.every(m=>m==='QUOTE_BASED')?'QUOTE_BASED':'OBSERVED_SUBSET';
+  return {schema_version:1,engine_version:ENGINE_VERSION,evaluation_mode,provenance:dataset.provenance,source:dataset.source,decision_provenance:dataset.decision_provenance,dataset_fingerprint,config:{...LAB_CONFIG,...(candle?{estimated_slippage_pct:1,estimated_min_adverse_tick:0.05,minute_volume_unit:'contracts_quantity',entry_method:'NEXT_FULL_MINUTE_OPEN',ambiguous_intrabar:'STOP_FIRST',stage_protocol:'FEB_BASELINE_MAR_COMPARE_APR_FROZEN'}:{})},stages:{discovery:{dates:parts.discovery,coverage:coverage.discovery,quote_evidence:quoteEvidence.discovery,evaluation_mode:dMode,variants:discovery},comparison:{dates:parts.comparison,coverage:coverage.comparison,quote_evidence:quoteEvidence.comparison,evaluation_mode:cMode,variants:comparison,...(through==='discovery'?{status:'NOT_RUN'}:{})},holdout},selected_variant,checkpoint:snapshot(),limitations:candle?[
+    'CANDLE_ESTIMATED: hypothetical historical candle-price simulation only. Actual executable verdict is NO_TRADE; not quote-based; no broker fill, spread, depth, or live-performance claim.',
+    'Entries use the next full minute open, exits use recorded minute OHLC with stop-first ambiguity policy, 1% adverse slippage (minimum one tick). Completed-minute total traded quantity is ex-post evidence, not available liquidity at the open/exit time; at least one lot is required for estimated observations but this cannot establish an executable fill.',
+    'Missing or insufficient-volume observations remain unresolved, never fabricated. Planned losses may be exceeded by gaps. Estimated fees and research wallet only; no live promotion.',
+    'February baseline only, March baseline and predeclared candidates, April frozen winner only. All expected calendar sessions and decision opportunities required for eligibility.'
+  ]:[...LIMITATIONS]};
 }

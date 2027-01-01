@@ -10,10 +10,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { validateDataset, partitionDates, runLab, estimateCharges } from '../frontend/src/backtesting/engine.js';
+import { validateDataset, partitionDates, stageCoverage, stageQuoteEvidence, runLab, estimateCharges } from '../frontend/src/backtesting/engine.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const RUNNER_VERSION = 'lab-runner-v1';
+export const RUNNER_VERSION = 'lab-runner-v2';
 const IST_OFFSET = 330 * 60_000;
 const CAP = 2000;
 const PREFERRED = 1000;
@@ -164,7 +164,8 @@ export function buildHistoricalSnapshot(dataset, at) {
   const today=day(at);
   const session=spot.filter(b=>day(b.timestamp)===today);
   const closes=spot.map(r=>r.close);
-  const options=[], observedOptions=[];
+  const options=[], observedOptions=[], estimatedOptions=[];
+  const estimate=dataset.evaluation_mode==='CANDLE_ESTIMATE';
   for(const c of dataset.contracts) {
     if(c.expiry<today) continue;
     const b=c.bars.find(q=>timestamp(q.timestamp)===atMs);
@@ -175,6 +176,12 @@ export function buildHistoricalSnapshot(dataset, at) {
     observedOptions.push({symbol:c.symbol,expiry:c.expiry,strike:c.strike,option_type:c.option_type,
       historical_close:b.close,close_is_not_executable:true,volume:validNum(b.volume)&&b.volume>=0?b.volume:null,
       open_interest:validNum(oi)&&oi>=0?oi:null,open_interest_change:validNum(oi)&&oi>=0&&validNum(priorOi)&&priorOi>=0?round(oi-priorOi):null});
+    if (estimate&&dataset.minute_volume_unit==='contracts_quantity'&&validNum(b.volume)&&b.volume>=c.lot_size) {
+      const adverse=Math.max(0.05,b.close*0.01),price=Math.ceil((b.close+adverse-1e-8)/0.05)*0.05;
+      const cost=price*c.lot_size+estimateCharges(price*c.lot_size,price*c.lot_size);
+      if(cost<=CAP)estimatedOptions.push({symbol:c.symbol,expiry:c.expiry,strike:c.strike,option_type:c.option_type,lot_size:c.lot_size,historical_close:b.close,observed_volume:b.volume,estimate_reference_only:true,estimated_total_cost:round(cost),budget_fit:cost<=PREFERRED?'within_preferred':'within_max',observed_at:b.timestamp});
+    }
+    if (estimate)continue; // never mix quote-backed candidates into candle estimates
     if (!validNum(b.bid)||!validNum(b.ask)||b.bid<=0||b.ask<b.bid ||
       !Number.isInteger(b.ask_qty)||b.ask_qty<c.lot_size||!Number.isInteger(b.bid_qty)||b.bid_qty<c.lot_size) continue;
     const spread=100*(b.ask-b.bid)/((b.ask+b.bid)/2);
@@ -183,6 +190,7 @@ export function buildHistoricalSnapshot(dataset, at) {
     if (cost>CAP || spread>2) continue;
     options.push({symbol:c.symbol,expiry:c.expiry,strike:c.strike,option_type:c.option_type,lot_size:c.lot_size,bid:b.bid,ask:b.ask,bid_qty:b.bid_qty,ask_qty:b.ask_qty,spread_pct:round(spread),estimated_total_cost:round(cost),budget_fit:cost<=PREFERRED?'within_preferred':'within_max',exchange_timestamp:b.timestamp,otm_pts:round(c.option_type==='CE'?c.strike-current.close:current.close-c.strike)});
   }
+  estimatedOptions.sort((a,b)=>Math.abs(a.strike-current.close)-Math.abs(b.strike-current.close)||a.symbol.localeCompare(b.symbol));
   options.sort((a,b)=>Math.abs(a.strike-current.close)-Math.abs(b.strike-current.close)||a.symbol.localeCompare(b.symbol));
   observedOptions.sort((a,b)=>Math.abs(a.strike-current.close)-Math.abs(b.strike-current.close)||a.symbol.localeCompare(b.symbol));
   const observedSubset=observedOptions.slice(0,12);
@@ -204,6 +212,7 @@ export function buildHistoricalSnapshot(dataset, at) {
     market_regime:known.length&&known.every(f=>f.direction===known[0].direction)?known[0].direction:'RANGE_OR_TRANSITION',
     minutes_to_close:Math.max(0,930-localMinute(at)),
     affordable_contracts:options.slice(0,12),
+    ...(estimate?{evaluation_mode:'CANDLE_ESTIMATE',estimated_candidate_contracts:estimatedOptions.slice(0,24),estimated_candidate_limitations:'Observed historical candle close and volume only. Volume does not establish available depth or executable liquidity. No bid/ask/size. Never a live or executable proposal.'}:{}),
     observed_option_candles:observedSubset,
     observed_oi_subset:{scope:'imported_nearby_contract_subset_not_market_pcr',ce_records:counts.CE,pe_records:counts.PE,ce_open_interest:counts.CE?sums.CE:null,pe_open_interest:counts.PE?sums.PE:null,ratio:counts.CE&&counts.PE&&sums.CE>0?round(sums.PE/sums.CE):null},
     limitations:['Historical completed OHLC only. No live spot, no synthetic indicators or quotes. Missing market-wide OI/PCR/VIX/VWAP/Greeks remain unavailable. Supplied option OI/volume/close are explicitly non-executable subset evidence.','No later bars or future outcome supplied to model.']
@@ -222,8 +231,21 @@ hypotheses for an isolated simulator and must never be used for live orders.
 No prediction of certainty or profit. This adapter does not convert historical analyses to live trades.
 `;
 
-function validateVariantConfig(variants) {
-  if (!Array.isArray(variants)||variants.length<2||variants.length>4) throw new Error('Require 2–4 explicitly named variants, including baseline');
+const ESTIMATE_ADAPTER = `
+ISOLATED CANDLE-PRICE ESTIMATE RESEARCH ONLY — no actual or executable order.
+Keep actual verdict NO_TRADE. Hypothetical research_direction may be BUY CE or BUY PE
+only if an exact symbol is present in estimated_candidate_contracts and historical
+completed candle close, observed volume, technical evidence, downside risks and
+budget justify a research hypothesis. Return contract_symbol, recommended_strike,
+entry_price equal to historical_close (reference only, not a quote), positive stop_loss
+below historical_close and target above it. Never invent bid/ask, spread, available
+depth or execution claims. Unknown evidence is UNAVAILABLE. Future observed
+minute bars will be used separately for conservative estimated prices, not supplied
+to you. If no valid plan, research_direction NO_TRADE. Never a live order.
+`;
+
+function validateVariantConfig(variants,{discoveryOnly=false}={}) {
+  if (!Array.isArray(variants)||(discoveryOnly?variants.length!==1:variants.length<2||variants.length>4)) throw new Error(discoveryOnly?'Discovery requires baseline only':'Require 2–4 explicitly named variants, including baseline');
   const ids=new Set();
   for(const v of variants) {
     if(!v||typeof v.id!=='string'||!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(v.id)||['constructor','prototype','__proto__'].includes(v.id)||ids.has(v.id)||typeof v.judge_advice!=='string'||v.judge_advice.length>800) throw new Error('Invalid variant id/advice');
@@ -261,18 +283,20 @@ export async function generateRole(role, system, payload, model, {guard, apiKey,
 
 export function decisionFromJudge(snapshot, judge, variantId, latencySeconds, metadata={}) {
   const research=judge.research_direction;
-  const candidate=snapshot.affordable_contracts.find(c=>c.symbol===judge.contract_symbol && c.option_type===research.slice(-2) && c.strike===judge.recommended_strike);
-  const valid=research!=='NO_TRADE'&&candidate&&validNum(judge.entry_price)&&Math.abs(judge.entry_price-candidate.ask)<0.005&&validNum(judge.stop_loss)&&validNum(judge.target)&&0<judge.stop_loss&&judge.stop_loss<candidate.ask&&candidate.ask<judge.target;
+  const estimate=snapshot.evaluation_mode==='CANDLE_ESTIMATE';
+  const candidate=(estimate?snapshot.estimated_candidate_contracts:snapshot.affordable_contracts).find(c=>c.symbol===judge.contract_symbol && c.option_type===research.slice(-2) && c.strike===judge.recommended_strike);
+  const reference=estimate?candidate?.historical_close:candidate?.ask;
+  const valid=research!=='NO_TRADE'&&candidate&&validNum(reference)&&validNum(judge.entry_price)&&Math.abs(judge.entry_price-reference)<0.005&&validNum(judge.stop_loss)&&validNum(judge.target)&&0<judge.stop_loss&&judge.stop_loss<reference&&reference<judge.target;
   return {timestamp:snapshot.timestamp,available_at:istTimestamp(timestamp(snapshot.timestamp)+latencySeconds*1000),variant_id:variantId,
     verdict:valid?research:'NO_TRADE',contract:valid?candidate.symbol:null,
     stop_loss:valid?judge.stop_loss:0,target:valid?judge.target:0,confidence:judge.confidence,
-    reasoning:(valid||research==='NO_TRADE'?judge.reasoning:'Unexecutable historical model proposal (exact observed contract/ask or price geometry invalid): '+judge.reasoning).slice(0,2000),
-    historical_judge_verdict:'NO_TRADE',research_direction:research,metadata};
+    reasoning:(valid||research==='NO_TRADE'?judge.reasoning:(estimate?'Invalid estimated research proposal (exact observed contract/close or price geometry invalid): ':'Unexecutable historical model proposal (exact observed contract/ask or price geometry invalid): ')+judge.reasoning).slice(0,2000),
+    historical_judge_verdict:'NO_TRADE',...(estimate?{actual_verdict:'NO_TRADE'}:{}),research_direction:research,metadata};
 }
 
 function writeJson(file,value) {
   const temp=file+'.'+crypto.randomUUID()+'.tmp';
-  fs.writeFileSync(temp,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
+  fs.writeFileSync(temp,JSON.stringify(value,null,value.dataset?.evaluation_mode==='CANDLE_ESTIMATE'?0:2)+'\n',{flag:'wx',mode:0o600});
   try{fs.renameSync(temp,file);}catch(e){fs.unlinkSync(temp);throw e;}
 }
 function externalPath(file) {
@@ -297,10 +321,16 @@ function decisionKey(at, variant){return timestamp(at)+':'+variant;}
 
 export async function runGeminiResearch(raw, config, {keyFile,checkpointFile,outputFile, fetchImpl=fetch, clock=()=>new Date(), sleep}={}) {
   if(raw.provenance!=='historical_exact_options')throw new Error('Gemini research requires explicitly sourced historical exact options, not fixture data');
-  validateDataset(raw);
+  let validated=validateDataset(raw);
   if((raw.decisions||[]).length) throw new Error('Start Gemini generation from raw historical data with no existing decisions; use checkpoint to resume');
   const prompts=readCurrentRolePrompts();
-  const variants=validateVariantConfig(config.variants);
+  const estimate=raw.evaluation_mode==='CANDLE_ESTIMATE';
+  const phase=estimate?config.research_phase:'FULL_QUOTE';
+  if(estimate){const partitions=partitionDates(validated);for(const stage of ['discovery','comparison','holdout']){const coverage=stageCoverage(validated,partitions[stage],stage),evidence=stageQuoteEvidence(validated,partitions[stage]);if(!coverage.coverage_complete||evidence.usable_volume_minute_count<=0)throw new Error('Candle estimate requires complete target spot calendar and observed minute quantity in every stage; no request sent');}}
+  validated=null; // do not retain a second copy of the large minute dataset
+  if(estimate&&!['DISCOVERY','COMPARE_HOLDOUT'].includes(phase))throw new Error('Candle-estimated research requires explicit research_phase DISCOVERY or COMPARE_HOLDOUT');
+  if(estimate&&phase==='COMPARE_HOLDOUT'&&config.discovery_reviewed!==true)throw new Error('Explicit completed February discovery review attestation required before candidate freeze');
+  const variants=validateVariantConfig(config.variants,{discoveryOnly:estimate&&phase==='DISCOVERY'});
   assertInteger(config.decision_latency_seconds,1,299,'decision_latency_seconds');
   // Validate provenance/advice before any provider request (including credential-like strings).
   validateDataset({...raw,decision_provenance:{source:'isolated_gemini_historical_research',runner:RUNNER_VERSION,prompt_fingerprint:prompts.fingerprint,models:prompts.models,variants,latency_assumption_seconds:config.decision_latency_seconds,selection_frozen_before_holdout:false}});
@@ -312,13 +342,30 @@ export async function runGeminiResearch(raw, config, {keyFile,checkpointFile,out
   const lock=cp+'.lock';
   const lockFd=fs.openSync(lock,'wx',0o600);
   try {
-  const identity=hash({dataset:raw,variants,latency:config.decision_latency_seconds,prompts:prompts.fingerprint,runner:RUNNER_VERSION});
+  const identity=hash({dataset:raw,...(estimate?{mode:'CANDLE_ESTIMATE'}:{variants}),latency:config.decision_latency_seconds,prompts:prompts.fingerprint,runner:RUNNER_VERSION});
   const resumed=fs.existsSync(cp);
-  const state=resumed?readJson(cp):{schema_version:1,runner_version:RUNNER_VERSION,identity,decisions:[],attempts:[],pending:null,selected_variant:null};
+  const state=resumed?readJson(cp):{schema_version:1,runner_version:RUNNER_VERSION,identity,decisions:[],attempts:[],pending:null,selected_variant:null,discovery_complete:false,frozen_variants:null};
   if(resumed&&state.integrity!==checkpointHash(state))throw new Error('Checkpoint integrity mismatch; no request sent');
   if(state.identity!==identity||state.runner_version!==RUNNER_VERSION||!Array.isArray(state.decisions)||!Array.isArray(state.attempts))throw new Error('Checkpoint mismatch; use a new checkpoint file');
   if(state.pending)throw new Error('An interrupted/failed provider attempt is in checkpoint. No automatic duplicate/retry; inspect locally before starting a separate explicit job.');
   if(state.attempts.some(a=>timestamp(a.timestamp)>=timestamp(config.measured_at)))throw new Error('Resume requires a fresh provider quota measurement after previous attempts; no request sent');
+  if(estimate){
+    if(phase==='DISCOVERY'&&state.frozen_variants)throw new Error('Candidate configuration already frozen; cannot restart discovery');
+    if(phase==='COMPARE_HOLDOUT'){
+      if(!resumed||!state.discovery_complete||!state.discovery_eligible)throw new Error('Complete baseline-only February discovery and review its output first; no provider request sent');
+      if(state.frozen_variants&&hash(state.frozen_variants)!==hash(variants))throw new Error('Candidate variants frozen after February review; cannot change them');
+      // The checkpoint flags are not by themselves proof of a full eligible
+      // discovery. Recompute February from the exact unchanged data and its
+      // baseline records before authorizing even one March model request.
+      const baselineOnly=[{id:'baseline',judge_advice:''}],february=new Set(partitionDates(raw).discovery);
+      const discoveryRecords=state.decisions.filter(d=>february.has(day(d.timestamp)));
+      if(discoveryRecords.some(d=>d.variant_id!=='baseline'))throw new Error('Discovery checkpoint contains a non-baseline February decision');
+      const discoveryCheck=await runLab({...raw,decisions:discoveryRecords,decision_provenance:{source:'isolated_gemini_historical_research',runner:RUNNER_VERSION,prompt_fingerprint:prompts.fingerprint,models:prompts.models,variants:baselineOnly,latency_assumption_seconds:config.decision_latency_seconds,selection_frozen_before_holdout:false}},{through:'discovery'});
+      const discoveryMetrics=discoveryCheck.stages.discovery.variants.baseline?.metrics;
+      if(!discoveryMetrics?.complete||discoveryMetrics.missing_decisions!==0||!(discoveryMetrics.trades>0))throw new Error('February discovery evidence is incomplete or ineligible; no March request sent');
+      state.frozen_variants=variants;saveCheckpoint(cp,state);
+    }
+  }
   const key=keyFromFile(keyPath);
   const done=new Set(state.decisions.map(d=>decisionKey(d.timestamp,d.variant_id)));
   const partitions=partitionDates(raw);
@@ -339,16 +386,30 @@ export async function runGeminiResearch(raw, config, {keyFile,checkpointFile,out
       // Separate calls only; no fallback, no provider retry or parallel budget race.
       const bull=await generateRole('bull',prompts.prompts.bull,snap,prompts.models.bull,opts);
       const bear=await generateRole('bear',prompts.prompts.bear,snap,prompts.models.bear,opts);
-      const judgeSystem=prompts.prompts.judge+'\n'+LAB_ADAPTER+(variant.judge_advice?'\nPredeclared lab-only candidate advisory: '+variant.judge_advice:'');
+      const judgeSystem=prompts.prompts.judge+'\n'+(estimate?ESTIMATE_ADAPTER:LAB_ADAPTER)+(variant.judge_advice?'\nPredeclared lab-only candidate advisory: '+variant.judge_advice:'');
       const judge=await generateRole('judge',judgeSystem,{snapshot:snap,bull,bear},prompts.models.judge,opts);
       state.decisions.push(decisionFromJudge(snap,judge,variant.id,config.decision_latency_seconds,{runner:RUNNER_VERSION,model_config:prompts.models,prompt_fingerprint:prompts.fingerprint,decision_latency_assumption_seconds:config.decision_latency_seconds}));
       state.pending=null;done.add(id);saveCheckpoint(cp,state);
     }
     return true;
   };
-  const trained=await plan(eligible.filter(t=>isTraining.has(day(t))),variants);
+  const provenance=(selectionFrozen)=>({source:'isolated_gemini_historical_research',runner:RUNNER_VERSION,prompt_fingerprint:prompts.fingerprint,models:prompts.models,selection_frozen_before_holdout:selectionFrozen,variants,latency_assumption_seconds:config.decision_latency_seconds});
+  if(estimate&&phase==='DISCOVERY'){
+    const discoveryDays=new Set(partitions.discovery);
+    const doneDiscovery=await plan(eligible.filter(t=>discoveryDays.has(day(t))),variants);
+    if(!doneDiscovery)return {status:'PAUSED_QUOTA',phase:'DISCOVERY',completed_decisions:state.decisions.length,requests_used_this_invocation:guard.total};
+    const dataset={...raw,decisions:state.decisions,decision_provenance:provenance(false)};
+    const discovery=await runLab(dataset,{through:'discovery'});
+    const metrics=discovery.stages.discovery.variants.baseline?.metrics;
+    state.discovery_complete=true;
+    state.discovery_eligible=Boolean(metrics?.complete&&metrics.missing_decisions===0&&metrics.trades>0);saveCheckpoint(cp,state);
+    writeJson(out,{schema_version:1,stage:'DISCOVERY',dataset,result:discovery});
+    return {status:state.discovery_eligible?'DISCOVERY_COMPLETE_REVIEW_REQUIRED':'DISCOVERY_INELIGIBLE_REVIEW_REQUIRED',phase:'DISCOVERY',completed_decisions:state.decisions.length,requests_used_this_invocation:guard.total};
+  }
+  const comparisonDays=new Set(partitions.comparison);
+  const trained=await plan(eligible.filter(t=>estimate?comparisonDays.has(day(t)):isTraining.has(day(t))),variants);
   if(!trained)return {status:'PAUSED_QUOTA',completed_decisions:state.decisions.length,requests_used_this_invocation:guard.total};
-  const comparison=await runLab({...raw,decisions:state.decisions},{through:'comparison'});
+  const comparison=await runLab({...raw,decisions:state.decisions,...(estimate?{decision_provenance:provenance(false)}:{})},{through:'comparison'});
   if(state.selected_variant&&state.selected_variant!==comparison.selected_variant)throw new Error('Checkpoint candidate selection changed; stop before holdout');
   state.selected_variant=comparison.selected_variant;
   if(!state.selected_variant){
@@ -398,7 +459,8 @@ export async function main(argv=process.argv.slice(2)) {
   const dataset=readJson(input);
   if(dataset.provenance!=='historical_exact_options')throw new Error('Real historical exact-option dataset required; synthetic fixtures are tests only');
   const checkpoint=cp&&fs.existsSync(cp)?readJson(cp):undefined;
-  const result=await runLab(dataset,{checkpoint,onProgress:p=>{if(cp)writeJson(cp,p.checkpoint);}});
+  const discoveryOnly=dataset.evaluation_mode==='CANDLE_ESTIMATE'&&dataset.decision_provenance?.variants?.length===1&&dataset.decision_provenance.variants[0].id==='baseline';
+  const result=await runLab(dataset,{through:discoveryOnly?'discovery':'holdout',checkpoint,onProgress:p=>{if(cp)writeJson(cp,p.checkpoint);}});
   writeJson(out,{schema_version:1,dataset,result});
   console.log(JSON.stringify({status:'COMPLETE',provenance:dataset.provenance,selected_variant:result.selected_variant}));
 }
