@@ -3,11 +3,25 @@
  * All timestamps are 5-minute candle CLOSE times in explicit IST (+05:30).
  * Quotes are observed at that timestamp, not inferred from OHLC. One long option lot only.
  */
-export const ENGINE_VERSION = '1.0.0';
-export const LAB_CONFIG = Object.freeze({ initial_capital:5000, position_max:2000, preferred_position:1000, daily_risk_max:700, spread_max_pct:2, interval_minutes:5, entry_cutoff:'15:15', tick_size:0.05, adverse_ticks:1, fee_version:'papertrade-nifty-2026-04' });
-const IST = 19800000, STEP=300000, Q4_START='2026-10-01', Q4_END='2026-12-31';
-const inTargetQuarter=(timestamp)=>dateOf(timestamp)>=Q4_START&&dateOf(timestamp)<=Q4_END;
-const LIMITS={spot:10000,contracts:1000,optionBars:120000,decisions:50000,variants:8};
+export const ENGINE_VERSION = '1.1.0';
+// NSE F&O normal calendar for the agreed period, including the Union Budget
+// Sunday session on 1 February 2026 (NSE/FAOP/72352).
+export const LAB_PERIOD = Object.freeze({start:'2026-02-01',end:'2026-04-30',label:'February–April 2026',stage_months:Object.freeze({discovery:'2026-02',comparison:'2026-03',holdout:'2026-04'}),special_sessions:Object.freeze(['2026-02-01']),holidays:Object.freeze(['2026-03-03','2026-03-26','2026-03-31','2026-04-03','2026-04-14']),calendar_version:'nse-fo-feb-apr-2026-FAOP72352'});
+export const LAB_CONFIG = Object.freeze({ initial_capital:5000, position_max:2000, preferred_position:1000, daily_risk_max:700, spread_max_pct:2, interval_minutes:5, entry_cutoff:'15:15', tick_size:0.05, adverse_ticks:1, fee_version:'papertrade-nifty-2026-04',calendar_version:LAB_PERIOD.calendar_version });
+const IST = 19800000, STEP=300000;
+const inTargetPeriod=(timestamp)=>dateOf(timestamp)>=LAB_PERIOD.start&&dateOf(timestamp)<=LAB_PERIOD.end;
+export function isExpectedSessionDate(date){
+  if(typeof date!=='string'||date<LAB_PERIOD.start||date>LAB_PERIOD.end||LAB_PERIOD.holidays.includes(date))return false;
+  if(LAB_PERIOD.special_sessions.includes(date))return true;
+  const parsed=new Date(date+'T00:00:00Z');if(!Number.isFinite(parsed.getTime())||parsed.toISOString().slice(0,10)!==date)return false;
+  const dow=parsed.getUTCDay();return dow!==0&&dow!==6;
+}
+export function expectedSessionDates(stage){
+  if(stage!=null&&!Object.hasOwn(LAB_PERIOD.stage_months,stage))throw new Error('Invalid calendar stage');
+  const dates=[];for(let t=Date.parse(LAB_PERIOD.start);t<=Date.parse(LAB_PERIOD.end);t+=86400000){const date=new Date(t).toISOString().slice(0,10);if(isExpectedSessionDate(date)&&(!stage||date.startsWith(LAB_PERIOD.stage_months[stage])))dates.push(date);}
+  return dates;
+}
+const LIMITS={spot:10000,contracts:2500,optionBars:120000,decisions:50000,variants:8};
 const LIMITATIONS=[
   'Historical results are hypothetical. No live brokerage execution, live wallet access, or auto-promotion.',
   'Every fill uses imported exact-contract bid/ask and displayed quantity at a 5-minute close. Candle-only data yields SIGNAL_ONLY with no fill performance. Partial quote evidence yields observed-subset results and cannot select a candidate. One adverse tick and estimated charges do not guarantee actual fills.',
@@ -15,7 +29,7 @@ const LIMITATIONS=[
   'The lab uses a conservative cash-constrained research wallet and gross-loss daily ₹700 risk budget; live continuous-paper deficit behavior and broker execution are not enabled here.',
   'The fee schedule mirrors the current NIFTY paper model (2026-04 rates) as a fixed estimate; historical statutory costs may differ.',
   'Only recorded point-in-time decisions are replayed. Importers must attest that model/decision evidence was generated without future data; file provenance and timestamps cannot prove authenticity.',
-  'Real partitions: October 2026 discovery, November comparison, December untouched holdout. Every imported date requires all 75 regular-session 5-minute closes (09:20–15:30 IST) for eligibility. Imported dates are not a claim of complete monthly coverage. Each stage has an independent ₹5,000 research wallet. Selection uses earlier partitions only.'
+  'Real partitions: February 2026 discovery, March comparison, April untouched holdout. Eligibility requires every expected session and all 75 five-minute closes (09:20–15:30 IST), including the official Sunday 1 February Budget session and excluding the listed NSE F&O holidays. Missing dates/slots remain incomplete; no synthetic recovery. Each stage has an independent ₹5,000 research wallet.'
 ];
 const num=(v)=>typeof v==='number'&&Number.isFinite(v);
 const pos=(v)=>num(v)&&v>0;
@@ -32,7 +46,7 @@ function parseTime(t,label){
 }
 function canonicalTime(n){const iso=new Date(n+IST).toISOString();return iso.slice(0,n%1000?23:19)+'+05:30';}
 function parseDate(d,label){assert(typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d),`${label}: invalid expiry/date`);parseTime(d+'T00:00:00+05:30',label); return d;}
-function parseBars(rows,label,{quote=false,expiry,targetQuarter=false}={}){
+function parseBars(rows,label,{quote=false,expiry,targetPeriod=false}={}){
   assert(Array.isArray(rows)&&rows.length>0,`${label}: nonempty bars required`);
   let last=-Infinity; return rows.map((r,i)=>{
     const name=`${label}[${i}]`;
@@ -40,9 +54,11 @@ function parseBars(rows,label,{quote=false,expiry,targetQuarter=false}={}){
     const ts=parseTime(r.timestamp,name); const timestamp=canonicalTime(ts);
     assert(ts>last,`${name}: rows must be strictly chronological without duplicates`);last=ts;
     assert(ts%STEP===0&&timeOf(timestamp)>='09:20'&&timeOf(timestamp)<='15:30',`${name}: expected completed 5-minute close from 09:20 to 15:30 IST`);
-    const dow=new Date(ts+IST).getUTCDay(); assert(dow!==0&&dow!==6,`${name}: weekend bars invalid for regular NIFTY replay`);
+    const dow=new Date(ts+IST).getUTCDay();
+    assert(!targetPeriod||inTargetPeriod(timestamp),`${name}: observation outside agreed February–April 2026 period`);
+    if(targetPeriod)assert(isExpectedSessionDate(dateOf(timestamp)),`${name}: not an NSE F&O trading session (weekend or holiday)`);
+    else assert(dow!==0&&dow!==6,`${name}: weekend bars invalid for test-only regular NIFTY replay`);
     assert(!expiry||dateOf(timestamp)<=expiry,`${name}: option bar after exact contract expiry`);
-    assert(!targetQuarter||inTargetQuarter(timestamp),`${name}: observation outside agreed October–December 2026 period`);
     const {open,high,low,close}=r;
     assert([open,high,low,close].every(pos)&&high>=Math.max(open,close)&&low<=Math.min(open,close)&&high>=low,`${name}: invalid OHLC`);
     const out={timestamp,open,high,low,close};
@@ -94,9 +110,9 @@ export function validateDataset(raw,{allowFixture=false}={}){
   assert(typeof raw.source==='string'&&raw.source.trim().length>0&&raw.source.length<=500,'Required source (nonempty, max 500 chars)');
   assert(Array.isArray(raw.spot)&&raw.spot.length<=LIMITS.spot,'NIFTY spot input exceeds 10,000 bars or is missing');
   const real=raw.provenance==='historical_exact_options';
-  const spot=parseBars(raw.spot,'spot',{targetQuarter:real});
+  const spot=parseBars(raw.spot,'spot',{targetPeriod:real});
   partitionDates({provenance:raw.provenance,spot});
-  assert(Array.isArray(raw.contracts)&&raw.contracts.length>0&&raw.contracts.length<=LIMITS.contracts,'Exact option contracts required (max 1,000)');
+  assert(Array.isArray(raw.contracts)&&raw.contracts.length>0&&raw.contracts.length<=LIMITS.contracts,'Exact option contracts required (max 2,500)');
   const bySymbol=new Map(); let optionBarCount=0;
   const contracts=raw.contracts.map((c,i)=>{
     const label=`contracts[${i}]`; assert(c&&typeof c==='object',`${label}: invalid contract`);
@@ -105,14 +121,14 @@ export function validateDataset(raw,{allowFixture=false}={}){
     assert(['CE','PE'].includes(option_type)&&symbol.endsWith(option_type)&&pos(strike)&&int(lot_size)&&lot_size<=5000,`${label}: strike, option type and actual lot size required`);
     assert(!bySymbol.has(symbol),`${label}: duplicate contract symbol`);
     assert(Array.isArray(c.bars),`${label}: missing bars`); optionBarCount+=c.bars.length; assert(optionBarCount<=LIMITS.optionBars,'Option input exceeds 120,000 bars');
-    const bars=parseBars(c.bars,label+'.bars',{quote:true,expiry,targetQuarter:real}); const out={symbol,expiry,strike,option_type,lot_size,bars}; bySymbol.set(symbol,out);return out;
+    const bars=parseBars(c.bars,label+'.bars',{quote:true,expiry,targetPeriod:real}); const out={symbol,expiry,strike,option_type,lot_size,bars}; bySymbol.set(symbol,out);return out;
   });
   const spotTimes=new Set(spot.map(b=>b.timestamp)); let lastDecision=-Infinity; const unique=new Set(); const variants=new Set();
   const rawDecisions=raw.decisions??[]; assert(Array.isArray(rawDecisions)&&rawDecisions.length<=LIMITS.decisions,'Decision input exceeds 50,000 rows or is invalid');
   const decisions=rawDecisions.map((d,i)=>{
     const label=`decisions[${i}]`;assert(d&&typeof d==='object',`${label}: invalid decision`);
     const decisionTime=parseTime(d.timestamp,label), available=parseTime(d.available_at,label+'.available_at');const timestamp=canonicalTime(decisionTime);
-    assert(!real||inTargetQuarter(canonicalTime(available)),`${label}: decision availability outside agreed October–December 2026 period`);
+    assert(!real||inTargetPeriod(canonicalTime(available)),`${label}: decision availability outside agreed February–April 2026 period`);
     assert(decisionTime>=lastDecision,`${label}: decisions must be chronological`);lastDecision=decisionTime;
     assert(spotTimes.has(timestamp),`${label}: decision must refer to an imported completed spot candle`);
     assert(available>=decisionTime,`${label}: decision cannot be available before its evidence`);
@@ -136,13 +152,14 @@ export function validateDataset(raw,{allowFixture=false}={}){
 }
 /** Partition by complete date, independent of any verdict or price outcome. */
 export function partitionDates(raw){
-  const dates=[...new Set(raw.spot.map(b=>dateOf(b.timestamp)))].sort();assert(dates.length>=3,'At least three trading dates required');
+  const dates=[...new Set(raw.spot.map(b=>dateOf(b.timestamp)))].sort();
   if(raw.provenance==='historical_exact_options'){
-    assert(dates.every(d=>d>=Q4_START&&d<=Q4_END),'Real lab spot dates must fall in the agreed October–December 2026 period');
-    const split={discovery:dates.filter(d=>d.startsWith('2026-10-')),comparison:dates.filter(d=>d.startsWith('2026-11-')),holdout:dates.filter(d=>d.startsWith('2026-12-'))};
-    assert(Object.values(split).every(a=>a.length>0),'Real historical replay requires imported trading dates in October (discovery), November (comparison) and December (untouched holdout) 2026');
-    return split;
+    assert(dates.length>0,'At least one imported trading date required');
+    assert(dates.every(d=>d>=LAB_PERIOD.start&&d<=LAB_PERIOD.end),'Real lab spot dates must fall in the agreed February–April 2026 period');
+    assert(dates.every(isExpectedSessionDate),'Real lab spot dates must be NSE F&O trading sessions (weekend or holiday invalid)');
+    return Object.fromEntries(Object.entries(LAB_PERIOD.stage_months).map(([stage,month])=>[stage,dates.filter(d=>d.startsWith(month))]));
   }
+  assert(dates.length>=3,'At least three trading dates required');
   const n=dates.length, d=Math.max(1,Math.floor(n*.5)), c=Math.max(1,Math.min(n-d-1,Math.floor(n*.25)));
   return {discovery:dates.slice(0,d),comparison:dates.slice(d,d+c),holdout:dates.slice(d+c)};
 }
@@ -164,10 +181,18 @@ function quoteEligibility(b,qty,side){
   return null;
 }
 function executionPrice(b,side){const tick=LAB_CONFIG.tick_size,price=side==='BUY'?b.ask:b.bid;return round(side==='BUY'?Math.ceil((price+tick*LAB_CONFIG.adverse_ticks-1e-8)/tick)*tick:Math.floor((price-tick*LAB_CONFIG.adverse_ticks+1e-8)/tick)*tick);}
-/** Coverage is evaluated only for actually imported dates, not for absent exchange sessions. */
-export function stageCoverage(dataset,dates){
+/** Real coverage uses the complete agreed NSE calendar, including wholly missing dates. */
+export function stageCoverage(dataset,dates,stage){
+  let expectedDates=dates;
+  if(dataset.provenance==='historical_exact_options'){
+    const key=stage??Object.keys(LAB_PERIOD.stage_months).find(k=>dates[0]?.startsWith(LAB_PERIOD.stage_months[k]));
+    assert(key!=null,'Specify a stage for coverage of an empty real month');
+    expectedDates=expectedSessionDates(key);
+  }
   const actual=new Set(dataset.spot.map(b=>b.timestamp));let missing=0,interiorMissing=0;const samples=[];
-  for(const date of dates){
+  const observedDates=expectedDates.filter(date=>dataset.spot.some(b=>dateOf(b.timestamp)===date));
+  const missingDates=expectedDates.filter(date=>!observedDates.includes(date));
+  for(const date of expectedDates){
     const observed=dataset.spot.filter(b=>dateOf(b.timestamp)===date);
     const first=observed[0]?.timestamp,last=observed.at(-1)?.timestamp;
     for(let minute=9*60+20;minute<=15*60+30;minute+=5){
@@ -175,8 +200,8 @@ export function stageCoverage(dataset,dates){
       if(!actual.has(t)){missing++;if(first&&last&&t>first&&t<last)interiorMissing++;if(samples.length<100)samples.push(t);}
     }
   }
-  const expected=75*dates.length,observed=expected-missing;
-  return {expected_spot_closes:expected,observed_spot_closes:observed,missing_spot_closes:missing,missing_interior_spot_closes:interiorMissing,spot_coverage_pct:expected?observed/expected:0,coverage_complete:missing===0,missing_spot_close_samples:samples};
+  const expected=75*expectedDates.length,observed=expected-missing;
+  return {expected_sessions:expectedDates.length,observed_sessions:observedDates.length,missing_sessions:missingDates.length,expected_session_dates:expectedDates,observed_session_dates:observedDates,missing_session_dates:missingDates,expected_spot_closes:expected,observed_spot_closes:observed,missing_spot_closes:missing,missing_interior_spot_closes:interiorMissing,spot_coverage_pct:expected?observed/expected:0,coverage_complete:missing===0,missing_spot_close_samples:samples};
 }
 /** Quote coverage counts actual supplied option observation rows, not a fabricated chain grid. */
 export function stageQuoteEvidence(dataset,dates){
@@ -194,8 +219,8 @@ function summarizeSignals(spot,decisions){
   }
   return {...counts,no_trade:counts.executable_no_trade};
 }
-function simulateVariant(dataset,dates,variant){
-  const coverage=stageCoverage(dataset,dates),quoteEvidence=stageQuoteEvidence(dataset,dates);
+function simulateVariant(dataset,dates,variant,stage){
+  const coverage=stageCoverage(dataset,dates,stage),quoteEvidence=stageQuoteEvidence(dataset,dates);
   const dateSet=new Set(dates), decisions=new Map(dataset.decisions.filter(d=>d.variant_id===variant&&dateSet.has(dateOf(d.timestamp))).map(d=>[d.timestamp,d]));
   const contracts=new Map(dataset.contracts.map(c=>[c.symbol,{...c,barMap:new Map(c.bars.map(b=>[b.timestamp,b]))}]));
   const spot=dataset.spot.filter(b=>dateSet.has(dateOf(b.timestamp))),signals=summarizeSignals(spot,decisions);
@@ -269,7 +294,7 @@ export function selectCandidate(discovery,comparison){
 /** Replay a versioned dataset in independent research stages. `through:'comparison'` never runs holdout. */
 export function runLab(raw,{checkpoint=null,onProgress,through='holdout',allowFixture=false}={}){
   assert(['comparison','holdout'].includes(through),'Invalid run stage');const dataset=validateDataset(raw,{allowFixture});assert(dataset.decisions.length>0,'No recorded decisions. Import genuine point-in-time decisions generated by the isolated runner; no model called by browser.');
-  const parts=partitionDates(dataset),coverage={discovery:stageCoverage(dataset,parts.discovery),comparison:stageCoverage(dataset,parts.comparison),holdout:stageCoverage(dataset,parts.holdout)},quoteEvidence={discovery:stageQuoteEvidence(dataset,parts.discovery),comparison:stageQuoteEvidence(dataset,parts.comparison),holdout:stageQuoteEvidence(dataset,parts.holdout)},trainingDates=new Set([...parts.discovery,...parts.comparison]);
+  const parts=partitionDates(dataset),coverage={discovery:stageCoverage(dataset,parts.discovery,'discovery'),comparison:stageCoverage(dataset,parts.comparison,'comparison'),holdout:stageCoverage(dataset,parts.holdout,'holdout')},quoteEvidence={discovery:stageQuoteEvidence(dataset,parts.discovery),comparison:stageQuoteEvidence(dataset,parts.comparison),holdout:stageQuoteEvidence(dataset,parts.holdout)},trainingDates=new Set([...parts.discovery,...parts.comparison]);
   const ids=[...new Set(dataset.decisions.filter(d=>trainingDates.has(dateOf(d.timestamp))).map(d=>d.variant_id))].sort();assert(ids.length>0,'No pre-holdout variant decisions');
   const dataset_fingerprint=fingerprint(dataset),config_signature=fingerprint({config:LAB_CONFIG,through});
   const tasks=[...ids.map(id=>({stage:'discovery',id})),...ids.map(id=>({stage:'comparison',id}))];
@@ -289,17 +314,17 @@ export function runLab(raw,{checkpoint=null,onProgress,through='holdout',allowFi
   for(let j=0;j<tasks.length;j++){
     const {stage,id}=tasks[j],key=`${stage}:${id}`;
     if(j<completed){
-      const verified=simulateVariant(dataset,parts[stage],id);
+      const verified=simulateVariant(dataset,parts[stage],id,stage);
       assert(stringify(results[key])===stringify(verified),'Checkpoint completed result does not match deterministic dataset replay');
       results[key]=verified;continue;
     }
-    results[key]=simulateVariant(dataset,parts[stage],id);completed=j+1;progress();
+    results[key]=simulateVariant(dataset,parts[stage],id,stage);completed=j+1;progress();
   }
   const stageMap=stage=>Object.fromEntries(ids.map(id=>[id,results[`${stage}:${id}`]]));
   const discovery=stageMap('discovery'),comparison=stageMap('comparison');const selected_variant=selectCandidate(discovery,comparison);
   let holdout={dates:parts.holdout,coverage:coverage.holdout,quote_evidence:quoteEvidence.holdout,evaluation_mode:quoteEvidence.holdout.evaluation_mode,selected_variant,metrics:null,trades:[],events:[],status:through==='comparison'?'NOT_RUN':!selected_variant?'BLOCKED_NO_COMPARABLE_CANDIDATE':'PENDING'};
   if(through==='holdout'){
-    if(selected_variant){const run=simulateVariant(dataset,parts.holdout,selected_variant);holdout={...holdout,...run,evaluation_mode:run.metrics.evaluation_mode,status:run.metrics.complete&&run.metrics.missing_decisions===0?'COMPLETED':'INCOMPLETE'};}
+    if(selected_variant){const run=simulateVariant(dataset,parts.holdout,selected_variant,'holdout');holdout={...holdout,...run,evaluation_mode:run.metrics.evaluation_mode,status:run.metrics.complete&&run.metrics.missing_decisions===0?'COMPLETED':'INCOMPLETE'};}
     if(completed>tasks.length){assert(stringify(results.holdout)===stringify(holdout),'Checkpoint holdout result does not match deterministic dataset replay');results.holdout=holdout;}
     else {results.holdout=holdout;completed=total;progress();}
   }

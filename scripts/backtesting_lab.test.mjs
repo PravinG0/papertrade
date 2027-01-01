@@ -56,11 +56,11 @@ test('actual provider request shape uses role model only, explicit header and JS
   assert.equal(captured.opts.redirect,'error');
 });
 function mockDataset(){
-  const t='2026-10-01T09:20:00+05:30',future='2026-10-01T09:25:00+05:30';
+  const t='2026-02-02T09:20:00+05:30',future='2026-02-02T09:25:00+05:30';
   const bar=(timestamp,price)=>({timestamp,open:price,high:price+1,low:price-1,close:price});
   return {t,future,dataset:{spot:[bar(t,25000),bar(future,99999)],contracts:[
-    {symbol:'NIFTY06OCT2625250CE',expiry:'2026-10-06',strike:25250,option_type:'CE',lot_size:65,bars:[{...bar(t,20),bid:19.9,ask:20,bid_qty:65,ask_qty:65},{...bar(future,100),bid:99,ask:100,bid_qty:999,ask_qty:999}]},
-    {symbol:'NIFTY06OCT2624750PE',expiry:'2026-10-06',strike:24750,option_type:'PE',lot_size:65,bars:[{...bar(t,20),bid:19.9,ask:20,ask_qty:65,open_interest:1000,volume:25}]}
+    {symbol:'NIFTY03FEB2625250CE',expiry:'2026-02-03',strike:25250,option_type:'CE',lot_size:65,bars:[{...bar(t,20),bid:19.9,ask:20,bid_qty:65,ask_qty:65},{...bar(future,100),bid:99,ask:100,bid_qty:999,ask_qty:999}]},
+    {symbol:'NIFTY03FEB2624750PE',expiry:'2026-02-03',strike:24750,option_type:'PE',lot_size:65,bars:[{...bar(t,20),bid:19.9,ask:20,ask_qty:65,open_interest:1000,volume:25}]}
   ]}};
 }
 test('historical snapshot test fixture reveals no future price or quote; missing indicators and displayed size fail closed',()=>{
@@ -76,27 +76,27 @@ test('historical snapshot test fixture reveals no future price or quote; missing
 });
 test('recorded Judge never creates a live verdict; valid research plan yields only delayed hypothetical decision',()=>{
   const {dataset,t}=mockDataset(),snapshot=buildHistoricalSnapshot(dataset,t);
-  const judge={verdict:'NO_TRADE',research_direction:'BUY CE',contract_symbol:'NIFTY06OCT2625250CE',recommended_strike:25250,entry_price:20,stop_loss:15,target:25,confidence:7,reasoning:'TEST ONLY'};
+  const judge={verdict:'NO_TRADE',research_direction:'BUY CE',contract_symbol:'NIFTY03FEB2625250CE',recommended_strike:25250,entry_price:20,stop_loss:15,target:25,confidence:7,reasoning:'TEST ONLY'};
   const d=decisionFromJudge(snapshot,judge,'baseline',30);
   assert.equal(d.historical_judge_verdict,'NO_TRADE');assert.equal(d.verdict,'BUY CE');
-  assert.equal(d.available_at,'2026-10-01T09:20:30+05:30');assert.equal(d.contract,judge.contract_symbol);
+  assert.equal(d.available_at,'2026-02-02T09:20:30+05:30');assert.equal(d.contract,judge.contract_symbol);
   const bad=decisionFromJudge(snapshot,{...judge,entry_price:21},'baseline',30);
   assert.equal(bad.verdict,'NO_TRADE');assert.equal(bad.contract,null);assert.match(bad.reasoning,/Unexecutable/);
 });
 
-test('isolated runner pauses at clean quota boundary, requires fresh measurement, freezes winner before December; mocked provider only',async()=>{
+test('isolated runner pauses at clean quota boundary, requires fresh measurement, does not enter holdout when required exchange sessions are missing; mocked provider only',async()=>{
   const fs=await import('node:fs');const os=await import('node:os');const path=await import('node:path');
   const {runGeminiResearch}=await import('./backtesting_lab.mjs');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lab-runner-test-'));
   const keyFile=path.join(dir,'fake-key'),checkpointFile=path.join(dir,'checkpoint.json'),outputFile=path.join(dir,'result.json');
   fs.writeFileSync(keyFile,'TEST_ONLY_FAKE_KEY_12345678901234567890',{mode:0o600});
-  const dates=['2026-10-01','2026-11-02','2026-12-01'];
+  const dates=['2026-02-02','2026-03-02','2026-04-01'];
   const times=Array.from({length:75},(_,i)=>{const min=560+i*5;return String(Math.floor(min/60)).padStart(2,'0')+':'+String(min%60).padStart(2,'0')+':00';});
   const bars=dates.flatMap(date=>times.map((t,i)=>({timestamp:date+'T'+t+'+05:30',open:25000+i,high:25001+i,low:24999+i,close:25000+i})));
   // Completely artificial unit-test observations; not presented as real historical data.
-  const symbol='NIFTY31DEC2625000CE';
+  const symbol='NIFTY28APR2625000CE';
   const option=dates.flatMap(date=>times.map((t,i)=>{const price=i<2?20:25;return{timestamp:date+'T'+t+'+05:30',open:price,high:price+.1,low:price-.1,close:price,bid:price-.05,ask:price,bid_qty:65,ask_qty:65};}));
-  const raw={schema_version:1,provenance:'historical_exact_options',source:'TEST HARNESS ONLY — synthetic observations for mocked orchestration, never real results',spot:bars,contracts:[{symbol,expiry:'2026-12-31',strike:25000,option_type:'CE',lot_size:65,bars:option}],decisions:[]};
+  const raw={schema_version:1,provenance:'historical_exact_options',source:'TEST HARNESS ONLY — synthetic observations for mocked orchestration, never real results',spot:bars,contracts:[{symbol,expiry:'2026-04-28',strike:25000,option_type:'CE',lot_size:65,bars:option}],decisions:[]};
   let now=outside.getTime();
   const cfg=()=>({...config(new Date(now)),max_total_requests:300,remaining_by_model:{[models.bull]:1000,[models.judge]:1000},reserve_by_model:{[models.bull]:10,[models.judge]:10},decision_latency_seconds:30,variants:[{id:'baseline',judge_advice:''},{id:'candidate',judge_advice:'Consider support bounce risk.'}]});
   const calls=[];
@@ -116,12 +116,11 @@ test('isolated runner pauses at clean quota boundary, requires fresh measurement
     await assert.rejects(runGeminiResearch(raw,first,opts),/fresh provider quota measurement/);assert.equal(calls.length,3);
     let complete;
     for(let i=0;i<5;i++){now+=1000;complete=await runGeminiResearch(raw,cfg(),opts);if(complete.status!=='PAUSED_QUOTA')break;}
-    assert.equal(complete.status,'COMPLETE');assert.equal(complete.selected_variant,'baseline');
-    assert.equal(calls.filter(c=>c.at.startsWith('2026-12')&&c.judge).length,70);
-    assert.equal(calls.some(c=>c.at.startsWith('2026-12')&&c.candidate),false);
+    assert.equal(complete.status,'BLOCKED_NO_COMPARABLE_CANDIDATE');
+    assert.equal(calls.some(c=>c.at.startsWith('2026-04')),false);
     const result=JSON.parse(fs.readFileSync(outputFile,'utf8'));
-    assert.equal(result.result.stages.holdout.status,'COMPLETED');
-    assert.equal(result.dataset.decision_provenance.selection_frozen_before_holdout,true);
+    assert.equal(result.result.selected_variant,null);
+    assert.equal(result.dataset.decision_provenance.selection_frozen_before_holdout,false);
     assert.equal(JSON.stringify(result).includes('TEST_ONLY_FAKE_KEY'),false);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

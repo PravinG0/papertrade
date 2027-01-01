@@ -1,4 +1,4 @@
-import { validateDataset } from './engine.js';
+import { validateDataset, partitionDates, stageCoverage, stageQuoteEvidence, LAB_PERIOD } from './engine.js';
 
 export const HISTORICAL_TEMPLATE = {
   schema_version: 1,
@@ -8,8 +8,7 @@ export const HISTORICAL_TEMPLATE = {
   contracts: [],
   decisions: [],
 };
-const START = '2026-10-01';
-const END = '2026-12-31';
+const { start: START, end: END } = LAB_PERIOD;
 
 // Production browser inputs are deliberately restricted to actual user-supplied
 // historical data. Fixture helpers remain isolated to automated engine tests.
@@ -22,10 +21,21 @@ export function validateHistoricalLabInput(raw, { requireDecisions = true } = {}
   if (!dataset.spot.every(b => inRange(b.timestamp)) ||
       !dataset.contracts.every(c => c.bars.every(b => inRange(b.timestamp))) ||
       !dataset.decisions.every(d => inRange(d.timestamp) && inRange(d.available_at))) {
-    throw new Error('All spot, option, decision and decision-availability timestamps must fall within 1 October – 31 December 2026.');
+    throw new Error('All spot, option, decision and decision-availability timestamps must fall within 1 February – 30 April 2026.');
   }
   if (requireDecisions && !dataset.decisions.length) {
     throw new Error('No recorded point-in-time decisions. Generate historical decisions using the isolated configured runner before importing.');
   }
   return dataset;
+}
+
+// Preview evidence only. No replay, fill calculations, or AI calls.
+export function summarizeHistoricalCoverage(dataset) {
+  const parts = partitionDates(dataset);
+  return Object.fromEntries(Object.entries(parts).map(([id, dates]) => [id, {
+    dates,
+    coverage: stageCoverage(dataset, dates, id),
+    quote_evidence: stageQuoteEvidence(dataset, dates),
+    recorded_decisions: dataset.decisions.filter(d => dates.includes(d.timestamp.slice(0, 10))).length,
+  }]));
 }

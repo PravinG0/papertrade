@@ -27,9 +27,9 @@ const { chromium } = require('playwright');
     await page.getByRole('heading', { name: 'Backtesting Lab', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Run replay', exact: true }).isDisabled(), true);
     assert.equal(await page.getByText('Awaiting verified historical input', { exact: true }).count(), 1);
-    assert.equal(await page.getByText('October · Baseline & discovery', { exact: true }).count(), 1);
-    assert.equal(await page.getByText('November · Candidate comparison', { exact: true }).count(), 1);
-    assert.equal(await page.getByText('December · Final holdout', { exact: true }).count(), 1);
+    assert.equal(await page.getByText('February · Baseline & discovery', { exact: true }).count(), 1);
+    assert.equal(await page.getByText('March · Candidate comparison', { exact: true }).count(), 1);
+    assert.equal(await page.getByText('April · Final holdout', { exact: true }).count(), 1);
     assert.equal(await page.getByRole('button', { name: /demo|fixture/i }).count(), 0);
     await page.getByLabel('Import backtesting dataset JSON').setInputFiles({
       name: 'invalid-fixture.json',
@@ -38,6 +38,17 @@ const { chromium } = require('playwright');
     });
     await page.getByRole('alert').getByText(/Only real/).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Run replay', exact: true }).isDisabled(), true);
+    // Test-only candle shape with no recorded decisions or bid/ask/depth.
+    const bar = timestamp => ({timestamp,open:100,high:101,low:99,close:100});
+    const dataOnly = {schema_version:1,provenance:'historical_exact_options',source:'Automated test only',
+      spot:['2026-02-02','2026-03-02','2026-04-01'].map(d=>bar(d+'T09:20:00+05:30')),
+      contracts:[{symbol:'NIFTY30APR2625000CE',expiry:'2026-04-30',strike:25000,option_type:'CE',lot_size:65,
+        bars:[bar('2026-04-01T09:20:00+05:30')]}],decisions:[]};
+    await page.getByLabel('Import backtesting dataset JSON').setInputFiles({name:'test-only.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(dataOnly))});
+    await page.getByText(/Market data imported for coverage preview only/).waitFor();
+    assert.equal(await page.getByRole('button', {name:'Run replay',exact:true}).isDisabled(),true);
+    assert.equal(await page.getByText(/0 recorded AI decisions. No replay results/).count(),3);
+    assert.equal(await page.getByText(/Net P&L/).count(),0);
     const downloadPromise = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Download empty template', exact: true }).click();
     const download = await downloadPromise;

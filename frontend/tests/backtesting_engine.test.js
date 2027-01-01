@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validateDataset as validate, partitionDates, runLab as run, estimateCharges, LAB_CONFIG, selectCandidate} from '../src/backtesting/engine.js';
+import {validateDataset as validate, partitionDates, runLab as run, estimateCharges, LAB_CONFIG, LAB_PERIOD, expectedSessionDates, isExpectedSessionDate, stageCoverage, selectCandidate} from '../src/backtesting/engine.js';
 import {createFixtureDataset} from './fixtures/backtesting_fixture.js';
 const validateDataset=(raw)=>validate(raw,{allowFixture:true});
 const runLab=(raw,options={})=>run(raw,{...options,allowFixture:true});
@@ -87,13 +87,16 @@ test('resumable versioned checkpoint rejects changed dataset/config and tampered
 });
 
 
-test('real Q4 target partitions use exact calendar months, not outcome-dependent dates',()=>{
-  const raw={provenance:'historical_exact_options',spot:['2026-10-01','2026-10-05','2026-11-02','2026-12-01'].map(d=>({timestamp:d+'T09:20:00+05:30'}))};
-  assert.deepEqual(partitionDates(raw),{discovery:['2026-10-01','2026-10-05'],comparison:['2026-11-02'],holdout:['2026-12-01']});
-  assert.throws(()=>partitionDates({...raw,spot:raw.spot.filter(b=>!b.timestamp.startsWith('2026-11'))}),/October.*November.*December/);
-  assert.throws(()=>partitionDates({...raw,spot:[...raw.spot,{timestamp:'2027-01-01T09:20:00+05:30'}]}),/agreed October/);
+test('real period partitions use February, March, April and official NSE session calendar',()=>{
+  const raw={provenance:'historical_exact_options',spot:['2026-02-01','2026-02-02','2026-03-02','2026-04-01'].map(d=>({timestamp:d+'T09:20:00+05:30'}))};
+  assert.deepEqual(partitionDates(raw),{discovery:['2026-02-01','2026-02-02'],comparison:['2026-03-02'],holdout:['2026-04-01']});
+  assert.deepEqual(partitionDates({...raw,spot:raw.spot.filter(b=>!b.timestamp.startsWith('2026-03'))}).comparison,[]);
+  assert.throws(()=>partitionDates({...raw,spot:[...raw.spot,{timestamp:'2026-05-01T09:20:00+05:30'}]}),/agreed February/);
+  assert.throws(()=>partitionDates({...raw,spot:[...raw.spot,{timestamp:'2026-03-03T09:20:00+05:30'}]}),/holiday/);
+  assert.equal(expectedSessionDates().length,60);assert.equal(expectedSessionDates('discovery').length,21);assert.equal(expectedSessionDates('comparison').length,19);assert.equal(expectedSessionDates('holdout').length,20);
+  assert.equal(isExpectedSessionDate('2026-02-01'),true);assert.equal(isExpectedSessionDate('2026-02-08'),false);assert.equal(isExpectedSessionDate('2026-02-07'),false);
+  for(const holiday of LAB_PERIOD.holidays)assert.equal(isExpectedSessionDate(holiday),false);
 });
-
 
 test('bounded decision provenance is retained, whitelisted and participates in checkpoint fingerprint',()=>{
   const d=clone();const noMeta=runLab(d);assert.equal(noMeta.decision_provenance.source,'synthetic_fixture_test_only');
@@ -106,12 +109,14 @@ test('bounded decision provenance is retained, whitelisted and participates in c
 
 // Internal fabricated records for coverage validation only; never exposed in production.
 function internalQuarterFixture(){
-  const d=clone();const mapping={'2026-12-28':'2026-10-01','2026-12-29':'2026-10-05','2026-12-30':'2026-11-02','2026-12-31':'2026-12-01'};
+  const d=clone();const mapping={'2026-12-28':'2026-02-01','2026-12-29':'2026-02-02','2026-12-30':'2026-03-02','2026-12-31':'2026-04-01'};
   const change=(obj)=>({...obj,timestamp:mapping[obj.timestamp.slice(0,10)]+obj.timestamp.slice(10)});
   d.provenance='historical_exact_options';d.source='TEST HARNESS ONLY fabricated observations, not real data';
   d.spot=d.spot.map(change);d.contracts[0].bars=d.contracts[0].bars.map(change);d.decisions=d.decisions.map(x=>({...change(x),available_at:mapping[x.available_at.slice(0,10)]+x.available_at.slice(10)}));
-  for(const date of Object.values(mapping))for(let minute=9*60+50;minute<=15*60+30;minute+=5){
+  const known=new Set(d.spot.map(x=>x.timestamp));
+  for(const date of expectedSessionDates())for(let minute=9*60+20;minute<=15*60+30;minute+=5){
     const timestamp=`${date}T${String(Math.floor(minute/60)).padStart(2,'0')}:${String(minute%60).padStart(2,'0')}:00+05:30`;
+    if(known.has(timestamp))continue;
     d.spot.push({timestamp,open:25020,high:25025,low:25015,close:25020});
     d.contracts[0].bars.push({timestamp,open:20,high:20.2,low:19.8,close:20,bid:20,ask:20.05,bid_qty:65,ask_qty:65});
     for(const variant_id of ['baseline','candidate_a'])d.decisions.push({timestamp,available_at:timestamp,variant_id,verdict:'NO_TRADE'});
@@ -119,20 +124,25 @@ function internalQuarterFixture(){
   const byTime=(a,b)=>a.timestamp.localeCompare(b.timestamp);d.spot.sort(byTime);d.contracts[0].bars.sort(byTime);d.decisions.sort(byTime);return d;
 }
 
-test('real import rejects option observations or decision availability outside Q4',()=>{
-  let d=internalQuarterFixture();d.contracts[0].bars.push({...d.contracts[0].bars.at(-1),timestamp:'2027-01-01T09:20:00+05:30'});
-  assert.throws(()=>validate(d),/observation outside agreed October/);
-  d=internalQuarterFixture();d.decisions.at(-1).available_at='2027-01-01T09:20:00+05:30';assert.throws(()=>validate(d),/decision availability outside agreed October/);
-  d=internalQuarterFixture();const r=validate(d);assert.equal(r.decision_provenance.source,'user_imported_recorded_decisions');
+test('real import rejects option observations or decision availability outside February–April and non-session bars',()=>{
+  let d=internalQuarterFixture();d.contracts[0].bars.push({...d.contracts[0].bars.at(-1),timestamp:'2026-05-01T09:20:00+05:30'});
+  assert.throws(()=>validate(d),/observation outside agreed February/);
+  d=internalQuarterFixture();d.decisions.at(-1).available_at='2026-05-01T09:20:00+05:30';assert.throws(()=>validate(d),/decision availability outside agreed February/);
+  d=internalQuarterFixture();const r=validate(d);assert.equal(r.decision_provenance.source,'user_imported_recorded_decisions');assert.equal(r.spot[0].timestamp,'2026-02-01T09:20:00+05:30');
+  d=internalQuarterFixture();d.contracts[0].bars.push({...d.contracts[0].bars.at(-1),timestamp:'2026-03-03T09:20:00+05:30'});d.contracts[0].bars.sort((a,b)=>a.timestamp.localeCompare(b.timestamp));assert.throws(()=>validate(d),/weekend or holiday/);
+  d=internalQuarterFixture();d.spot.push({...d.spot[0],timestamp:'2026-02-08T09:20:00+05:30'});d.spot.sort((a,b)=>a.timestamp.localeCompare(b.timestamp));assert.throws(()=>validate(d),/weekend or holiday/);
 });
 
-test('real imported-date coverage is explicit, complete eligible, missing interior or edges partial/ineligible',()=>{
+test('real expected-session coverage is explicit, complete eligible, missing interior, edges or whole dates partial/ineligible',()=>{
   let d=internalQuarterFixture(),r=run(d);
-  assert.equal(r.stages.discovery.coverage.expected_spot_closes,150);assert.equal(r.stages.discovery.coverage.observed_spot_closes,150);assert.equal(r.stages.discovery.coverage.coverage_complete,true);assert.equal(r.stages.holdout.status,'COMPLETED');
-  const gap='2026-10-01T10:00:00+05:30';d.spot=d.spot.filter(b=>b.timestamp!==gap);d.decisions=d.decisions.filter(x=>x.timestamp!==gap);r=run(d);
+  assert.equal(r.stages.discovery.coverage.expected_spot_closes,1575);assert.equal(r.stages.discovery.coverage.observed_spot_closes,1575);assert.equal(r.stages.discovery.coverage.coverage_complete,true);assert.equal(r.stages.holdout.status,'COMPLETED');
+  const gap='2026-02-01T10:00:00+05:30';d.spot=d.spot.filter(b=>b.timestamp!==gap);d.decisions=d.decisions.filter(x=>x.timestamp!==gap);r=run(d);
   assert.equal(r.stages.discovery.coverage.missing_spot_closes,1);assert.equal(r.stages.discovery.coverage.missing_interior_spot_closes,1);assert.equal(r.stages.discovery.coverage.coverage_complete,false);assert.equal(r.stages.discovery.variants.baseline.metrics.complete,false);assert.equal(r.selected_variant,null);assert.equal(r.stages.holdout.status,'BLOCKED_NO_COMPARABLE_CANDIDATE');
-  d=internalQuarterFixture();d.spot=d.spot.filter(b=>b.timestamp!=='2026-12-01T15:30:00+05:30');d.decisions=d.decisions.filter(x=>x.timestamp!=='2026-12-01T15:30:00+05:30');r=run(d);
+  d=internalQuarterFixture();d.spot=d.spot.filter(b=>b.timestamp!=='2026-04-01T15:30:00+05:30');d.decisions=d.decisions.filter(x=>x.timestamp!=='2026-04-01T15:30:00+05:30');r=run(d);
   assert.ok(r.selected_variant);assert.equal(r.stages.holdout.coverage.missing_spot_closes,1);assert.equal(r.stages.holdout.coverage.missing_interior_spot_closes,0);assert.equal(r.stages.holdout.status,'INCOMPLETE');
+  d=internalQuarterFixture();d.spot=d.spot.filter(b=>!b.timestamp.startsWith('2026-02-02'));d.decisions=d.decisions.filter(x=>!x.timestamp.startsWith('2026-02-02'));r=run(d);
+  assert.equal(r.stages.discovery.coverage.expected_sessions,21);assert.equal(r.stages.discovery.coverage.observed_sessions,20);assert.equal(r.stages.discovery.coverage.missing_sessions,1);assert.deepEqual(r.stages.discovery.coverage.missing_session_dates,['2026-02-02']);assert.equal(r.stages.discovery.coverage.missing_spot_closes,75);assert.equal(r.selected_variant,null);
+  d=internalQuarterFixture();d.spot=d.spot.filter(b=>!b.timestamp.startsWith('2026-03'));d.decisions=d.decisions.filter(x=>!x.timestamp.startsWith('2026-03'));const normalized=validate(d),parts=partitionDates(normalized);assert.deepEqual(parts.comparison,[]);const empty=stageCoverage(normalized,parts.comparison,'comparison');assert.equal(empty.expected_sessions,19);assert.equal(empty.missing_sessions,19);assert.equal(empty.missing_spot_closes,1425);r=run(d);assert.equal(r.selected_variant,null);
 });
 
 test('checkpoint with forged checksum still rejected by deterministic replay comparison',()=>{

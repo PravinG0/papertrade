@@ -4,7 +4,7 @@ import {
   FileJson, FlaskConical, FolderOpen, LockKeyhole, Pause, Play,
   RefreshCw, ShieldCheck, Sparkles, Upload,
 } from 'lucide-react';
-import { validateHistoricalLabInput, HISTORICAL_TEMPLATE } from '../backtesting/historicalInput.js';
+import { validateHistoricalLabInput, summarizeHistoricalCoverage, HISTORICAL_TEMPLATE } from '../backtesting/historicalInput.js';
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const INR = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 });
@@ -12,9 +12,9 @@ const panel = 'rounded-xl border border-slate-800 bg-white shadow-sm';
 const primaryButton = 'inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg bg-cyan-600 px-3 py-2 text-xs font-bold text-white hover:bg-cyan-700 disabled:cursor-not-allowed disabled:opacity-50';
 const secondaryButton = 'inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50';
 const stageInfo = [
-  { id: 'discovery', number: '01', label: 'October · Baseline & discovery', description: 'Compare recorded candidate variants on imported October 2026 sessions.' },
-  { id: 'comparison', number: '02', label: 'November · Candidate comparison', description: 'Evaluate candidates on imported November 2026 sessions and freeze the selection.' },
-  { id: 'holdout', number: '03', label: 'December · Final holdout', description: 'Evaluate only the frozen candidate on imported December 2026 sessions. No retuning.' },
+  { id: 'discovery', number: '01', label: 'February · Baseline & discovery', description: 'Compare recorded candidate variants on imported February 2026 sessions.' },
+  { id: 'comparison', number: '02', label: 'March · Candidate comparison', description: 'Evaluate candidates on imported March 2026 sessions and freeze the selection.' },
+  { id: 'holdout', number: '03', label: 'April · Final holdout', description: 'Evaluate only the frozen candidate on imported April 2026 sessions. No retuning.' },
 ];
 
 function money(value) {
@@ -80,9 +80,10 @@ function Metrics({ metrics, signalOnly = false }) {
     ))}
   </dl></>;
 }
-function StageCard({ info, stage, selected, signalOnly }) {
+export function StageCard({ info, stage, preview, selected, signalOnly }) {
   signalOnly = signalOnly || stage?.evaluation_mode === 'SIGNAL_ONLY';
   const variants = stage?.variants ?? {};
+  const evidence = stage || preview;
   return (
     <article className={panel + ' p-4 min-w-0'}>
       <div className="flex gap-2.5 items-start">
@@ -93,10 +94,11 @@ function StageCard({ info, stage, selected, signalOnly }) {
         </div>
         {stage && info.id !== 'holdout' && <CheckCircle2 size={17} className="text-emerald-600 shrink-0" aria-label="Stage evaluated" />}{stage && info.id === 'holdout' && <span className="text-[10px] font-bold uppercase shrink-0 text-slate-400">{String(stage.status || '').replaceAll('_',' ')}</span>}
       </div>
-      <p className="mt-3 border-y border-slate-800 py-2 text-xs text-slate-400 font-medium">{windowLabel(stage?.dates)}</p>
+      <p className="mt-3 border-y border-slate-800 py-2 text-xs text-slate-400 font-medium">{evidence && !evidence.dates?.length ? "No sessions imported" : windowLabel(evidence?.dates)}</p>
       {stage?.evaluation_mode && <p className="mt-2 text-[10px] font-bold uppercase tracking-wide text-cyan-600">{String(stage.evaluation_mode).replaceAll('_', ' ')}</p>}
-      {stage?.quote_evidence && <p className="mt-1 text-[11px] text-slate-400">Quote + size evidence: {number(stage.quote_evidence.observed_quote_size_count)}/{number(stage.quote_evidence.option_observations)} option observations · {number(stage.quote_evidence.missing_quote_size_count)} missing.</p>}
-      {stage?.coverage && <div className="text-[11px] mt-2 text-slate-400"><strong>Imported-date spot coverage:</strong> {percent(stage.coverage.spot_coverage_pct)} ({number(stage.coverage.observed_spot_closes)}/{number(stage.coverage.expected_spot_closes)} expected closes; {number(stage.coverage.missing_spot_closes)} missing). {stage.coverage.coverage_complete === false && <span className="font-semibold text-amber-700">Incomplete — selection blocked.</span>} This is not whole-month coverage.</div>}
+      {evidence?.quote_evidence && <p className="mt-1 text-[11px] text-slate-400">Quote + size evidence: {number(evidence.quote_evidence.observed_quote_size_count)}/{number(evidence.quote_evidence.option_observations)} option observations · {number(evidence.quote_evidence.missing_quote_size_count)} missing.</p>}
+      {evidence?.coverage && <div className="text-[11px] mt-2 text-slate-400"><strong>Expected-session spot coverage:</strong> {percent(evidence.coverage.spot_coverage_pct)} ({number(evidence.coverage.observed_spot_closes)}/{number(evidence.coverage.expected_spot_closes)} expected closes; {number(evidence.coverage.missing_spot_closes)} missing). {evidence.coverage.coverage_complete === false && <span className="font-semibold text-amber-700">Incomplete — selection blocked.</span>} {evidence.coverage.expected_sessions != null ? <> Expected sessions: {number(evidence.coverage.expected_sessions)} · imported: {number(evidence.coverage.observed_sessions)} · missing: {number(evidence.coverage.missing_sessions)}.</> : <>This is not whole-month coverage.</>}</div>}
+      {preview && !stage && <p className="text-xs font-semibold text-amber-700 mt-2">Data coverage preview only · {number(preview.recorded_decisions)} recorded AI decisions. No replay results.</p>}
       <div className="mt-3 space-y-3">
         {info.id === 'holdout' && stage ? <>
           <p className="text-xs font-bold text-slate-300">Frozen variant: <span className="text-cyan-600">{stage.selected_variant ?? 'None — no comparable candidate'}</span></p>
@@ -108,7 +110,7 @@ function StageCard({ info, stage, selected, signalOnly }) {
             </h4>
             <Metrics metrics={value.metrics} signalOnly={signalOnly} />
           </section>
-        )) : <p className="py-3 text-xs text-slate-400">Run the lab to calculate this stage.</p>}
+        )) : <p className="py-3 text-xs text-slate-400">{preview ? "No evaluation yet." : "Run the lab to calculate this stage."}</p>}
       </div>
     </article>
   );
@@ -172,6 +174,7 @@ function AuditTable({ result }) {
 
 export default function BacktestingLab() {
   const [dataset, setDataset] = useState(null);
+  const [coveragePreview, setCoveragePreview] = useState(null);
   const [filename, setFilename] = useState('');
   const [checkpoint, setCheckpoint] = useState(null);
   const [result, setResult] = useState(null);
@@ -205,6 +208,7 @@ export default function BacktestingLab() {
     if (!file) return;
     resetRun();
     setDataset(null);
+    setCoveragePreview(null);
     setFilename('');
     setStatus('loading');
     try {
@@ -212,7 +216,8 @@ export default function BacktestingLab() {
       // Runner envelopes include an audit result; never trust imported metrics.
       // Extract only original data and recompute via the isolated worker.
       const raw = imported?.schema_version === 1 && imported.dataset && imported.result ? imported.dataset : imported;
-      validateHistoricalLabInput(raw, { requireDecisions: false });
+      const validated = validateHistoricalLabInput(raw, { requireDecisions: false });
+      setCoveragePreview(summarizeHistoricalCoverage(validated));
       setDataset(raw);
       setFilename(file.name);
       setStatus(raw.decisions?.length ? 'ready' : 'needs decisions');
@@ -313,7 +318,7 @@ export default function BacktestingLab() {
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
           <section className={panel + ' p-4 space-y-4'}>
             <div className="flex items-center gap-2"><FileJson className="text-cyan-600" size={18} /><h2 className="text-sm font-bold">1. Load research data</h2></div>
-            <p className="text-xs text-slate-400">Import actual NIFTY spot candles, exact option contracts and recorded point-in-time decisions for 1 Oct – 31 Dec 2026. A configured offline-runner JSON envelope is also supported; this lab recomputes metrics. Files remain in this browser.</p>
+            <p className="text-xs text-slate-400">Import actual NIFTY spot candles, exact option contracts and recorded point-in-time decisions for 1 Feb – 30 Apr 2026. A configured offline-runner JSON envelope is also supported; this lab recomputes metrics. Files remain in this browser.</p>
             <label className="block rounded-xl border-2 border-dashed border-slate-800 bg-slate-950 p-4 text-center cursor-pointer hover:bg-slate-900">
               <Upload size={22} className="text-cyan-600 mx-auto" />
               <span className="block mt-2 text-sm font-semibold">Choose dataset JSON</span>
@@ -322,7 +327,7 @@ export default function BacktestingLab() {
             </label>
             <div className="rounded-lg border px-3 py-2.5 text-xs bg-cyan-950 border-cyan-800 text-cyan-700">
               <p className="font-bold">{fileLabel}</p>
-              {dataset && <><p className="mt-1 break-all">{filename}</p><p className="mt-1 break-words">Source: {dataset.source || 'Not provided'} · Coverage: {sessions[0]} to {sessions[sessions.length - 1]} · {sessions.length} imported sessions · {dataset.spot?.length ?? 0} spot bars · {dataset.contracts?.length ?? 0} exact contracts · {dataset.decisions?.length ?? 0} decisions</p><p className="mt-1">October: {sessions.filter(date => date.startsWith('2026-10')).length} · November: {sessions.filter(date => date.startsWith('2026-11')).length} · December: {sessions.filter(date => date.startsWith('2026-12')).length} sessions. Coverage and uploaded provenance are not independently verified.</p></>}
+              {dataset && <><p className="mt-1 break-all">{filename}</p><p className="mt-1 break-words">Source: {dataset.source || 'Not provided'} · Coverage: {sessions[0]} to {sessions[sessions.length - 1]} · {sessions.length} imported sessions · {dataset.spot?.length ?? 0} spot bars · {dataset.contracts?.length ?? 0} exact contracts · {dataset.decisions?.length ?? 0} decisions</p><p className="mt-1">February: {sessions.filter(date => date.startsWith('2026-02')).length} · March: {sessions.filter(date => date.startsWith('2026-03')).length} · April: {sessions.filter(date => date.startsWith('2026-04')).length} sessions. Coverage and uploaded provenance are not independently verified.</p></>}
             </div>
             <div className="flex flex-wrap gap-2">
               <button type="button" onClick={() => saveJSON(HISTORICAL_TEMPLATE, 'backtesting-empty-schema-v1.json')} disabled={busy} className={secondaryButton}><Download size={14} /> Download empty template</button>
@@ -332,7 +337,7 @@ export default function BacktestingLab() {
               <summary className="cursor-pointer text-xs font-semibold text-cyan-600">Dataset schema & requirements</summary>
               <div className="mt-3 text-[11px] text-slate-400 space-y-2">
                 <p><strong>Schema v1:</strong> provenance, source, spot[], contracts[], decisions[]. Historical data must identify its source and actual option contracts, not index-only prices.</p>
-                <p><strong>Time:</strong> timestamp in ISO 8601 with +05:30 timezone; each bar is timestamped at its completed 5-minute close. Dates must fall within 1 Oct – 31 Dec 2026, with at least one imported session in each month. All expected completed 5-minute closes for each imported date must be present for comparable evaluation. Whole-month coverage is not assumed.</p>
+                <p><strong>Time:</strong> timestamp in ISO 8601 with +05:30 timezone; each bar is timestamped at its completed 5-minute close. Dates must fall within 1 Feb – 30 Apr 2026, Partial data can be previewed. Comparable evaluation requires the expected exchange sessions and all expected completed 5-minute closes; missing sessions or bars remain visible.</p>
                 <p><strong>Contract:</strong> symbol, expiry (YYYY-MM-DD), strike, option_type (CE/PE), lot_size and bars[] with OHLC plus recorded bid/ask and bid_qty/ask_qty for executable evidence. Missing quote/depth is never fabricated. Candle-only files can support signal research, not simulated trade performance.</p>
                 <p><strong>Decision:</strong> timestamp, available_at, variant_id, verdict (BUY CE / BUY PE / NO_TRADE), exact contract symbol, stop_loss, target, optionally research_direction (BUY CE / BUY PE / NO_TRADE, separate from executable verdict), confidence and reasoning. No future observations.</p>
               </div>
@@ -347,7 +352,7 @@ export default function BacktestingLab() {
               <div role="progressbar" aria-label="Replay progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progressPct)} className="mt-2 h-2 rounded-full bg-slate-800 overflow-hidden"><div className="h-full bg-cyan-600 rounded-full transition-all" style={{ width: `${progressPct}%` }} /></div>
               <p className="mt-2 text-xs text-slate-400">{progress ? `${progress.completed}/${progress.total} simulation units` : checkpoint ? 'Checkpoint loaded. Identity is checked on resume.' : 'Progress is checkpointed at completed simulation boundaries.'}</p>
             </div>
-            {dataset && !readyToRun && <p className="text-xs text-amber-700 font-semibold">Market data imported. Recorded point-in-time decisions are missing; replay is not ready.</p>}
+            {dataset && !readyToRun && <p className="text-xs text-amber-700 font-semibold">Market data imported for coverage preview only. No recorded AI decisions; replay remains blocked until they are imported. No simulated trades or performance metrics.</p>}
             {error && <p role="alert" className="p-3 border rounded-lg bg-rose-950 border-rose-800 text-rose-600 text-xs flex gap-2 items-start"><CircleAlert size={15} className="shrink-0" /><span>{error}</span></p>}
             <div className="flex flex-wrap gap-2">
               <button type="button" className={primaryButton} disabled={!readyToRun || busy} onClick={() => run(false)}><Play size={14} /> {checkpoint ? 'Restart replay' : 'Run replay'}</button>
@@ -375,7 +380,7 @@ export default function BacktestingLab() {
             {provenance.models && <p className="mt-1">Models: Bull {provenance.models.bull || 'Unknown'} · Bear {provenance.models.bear || 'Unknown'} · Judge {provenance.models.judge || 'Unknown'}</p>}
             {provenance.prompt_fingerprint && <p className="mt-1 font-mono text-[10px]">Prompt fingerprint: {provenance.prompt_fingerprint}</p>}
           </div>}
-          <div className="grid gap-3 xl:grid-cols-3">{stageInfo.map(info => <StageCard key={info.id} info={info} stage={savedStages[info.id]} selected={result?.selected_variant} signalOnly={signalOnly} />)}</div>
+          <div className="grid gap-3 xl:grid-cols-3">{stageInfo.map(info => <StageCard key={info.id} info={info} stage={savedStages[info.id]} preview={coveragePreview?.[info.id]} selected={result?.selected_variant} signalOnly={signalOnly} />)}</div>
         </section>
         {result && <AuditTable key={result.dataset_fingerprint} result={result} />}
         <section className={panel + ' p-4'}>
