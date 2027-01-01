@@ -3,7 +3,7 @@ from datetime import datetime
 from quant_engine import number, option_validation, expected_starts, parse_time, nifty_ws_research_only
 
 CAPITAL = 5000.
-POSITION_MAX = 1500.
+POSITION_MAX = 2000.
 POSITION_PREFERRED = 1000.
 MAX_DAILY_LOSS = 700.
 MAX_DAILY_TRADES = 3  # legacy isolated wallet / non-NIFTY profiles
@@ -94,7 +94,7 @@ def validate_candidate(snapshot, proposal, quote, now, bounds, fee_fn, all_gemin
     reasons.extend(check['reasons'])
     cost=entry*qty+fee_fn(entry*qty,entry*qty)
     metrics=check['metrics']; loss=metrics.get('net_risk'); gain=metrics.get('net_target')
-    if cost>POSITION_MAX: reasons.append('One real lot plus estimated charges exceeds ₹1,500 position budget.')
+    if cost>POSITION_MAX: reasons.append(f'One real lot plus estimated charges exceeds ₹{POSITION_MAX:,.0f} position budget.')
     if loss is None or not 0<loss<=MAX_DAILY_LOSS: reasons.append('Estimated risk exceeds emergency budget or cannot be calculated.')
     elif loss > MAX_DAILY_LOSS/3: warnings.append('Planned loss consumes more than one-third of daily emergency budget; smaller risk preferred.')
     bid=number(quote.get('bid'))
@@ -135,7 +135,7 @@ def main_wallet_entry_rejection(*, order, fill_price, cash, existing_rows, now, 
         premium=entry*qty
         cost=premium+fee_fn(premium,premium)
         if not math.isfinite(cost) or cost>POSITION_MAX:
-            return '₹5,000 main wallet: position cost including charges exceeds ₹1,500.'
+            return f'₹5,000 main wallet: position cost including charges exceeds ₹{POSITION_MAX:,.0f}.'
         if cost>cash and not continuous_paper:
             return '₹5,000 main wallet: insufficient available cash including charges.'
         if any(r.status=='ACTIVE' for r in existing_rows):

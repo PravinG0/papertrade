@@ -998,7 +998,7 @@ export default function DebateArena({
       {isAuthenticated && mainSmallWallet && (
         <section aria-label="Main paper wallet safeguards" className="rounded-2xl border border-[#dbe3ee] bg-white p-4 text-sm text-slate-700">
           <h3 className="font-bold text-ink">₹5,000 Main Paper Wallet</h3>
-          <p>Paper only · ₹1,500 maximum position cost including estimated charges · 3 entries/day · ₹700 daily emergency risk budget · one open position maximum.</p>
+          <p>Paper only · ₹2,000 maximum position cost including estimated charges · 3 entries/day · ₹700 daily emergency risk budget · one open position maximum.</p>
         </section>
       )}
       {isAuthenticated && !mainSmallWallet && (
@@ -1054,7 +1054,7 @@ export default function DebateArena({
             </>;
           })() : walletLoadState !== 'unavailable' && <p role="status" className="text-xs text-slate-600">Loading paper wallet…</p>}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 border-t border-[#dbe3ee] pt-3 text-xs text-slate-700">
-            <div><strong className="text-ink">₹1,500</strong> max position cost</div>
+            <div><strong className="text-ink">₹2,000</strong> max position cost</div>
             <div><strong className="text-ink">3</strong> trades/day maximum</div>
             <div><strong className="text-ink">₹700</strong> daily emergency risk limit</div>
           </div>
